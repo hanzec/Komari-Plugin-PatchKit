@@ -4,10 +4,13 @@ const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
-const { engine } = require('../plugin/lib/engine')
-const { routes } = require('../plugin/lib/api')
-const apt = require('../contracts/apt.json')
-const doctor = require('../contracts/doctor.json')
+const plugin = process.env.PATCHKIT_PLUGIN_DIR || path.resolve(__dirname, '../build/plugin')
+const { engine } = require(path.join(plugin, 'lib/engine'))
+const { routes } = require(path.join(plugin, 'lib/api'))
+const deployment = require(path.join(plugin, 'lib/deployment'))
+const apt = require('./fixtures/apt.json')
+const doctor = require('./fixtures/doctor.json')
+const error = require('./fixtures/error.json')
 const A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 const B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
 const USER = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
@@ -15,9 +18,7 @@ const principal = { type: 'user', user_uuid: USER, roles: ['admin'], is_api_key:
 const origin = 'https://monitor.example.org'
 const prefix = '/api/patchkit/v1'
 const body = { nodes: [A], action: 'scan' }
-const executable = '/opt/komari-patchkit/patchkit'
-const expectedCommand = (action) =>
-  `if [ -x ${executable} ]; then exec ${executable} ${action}; else exec /usr/bin/python3 -I ${executable}.pyz ${action}; fi`
+const expectedCommand = (action) => `/opt/komari/patchkit/patchkit ${action}`
 
 function harness(t) {
   let ms = Date.parse('2026-01-01T00:00:00Z')
@@ -45,7 +46,7 @@ function harness(t) {
         const client = params.clients[0]
         assert.equal(params.wait_seconds, 0)
         assert.equal(params.clients.length, 1)
-        assert.ok([expectedCommand('scan'), expectedCommand('doctor')].includes(params.command))
+        assert.ok(params.command && [expectedCommand('scan'), expectedCommand('doctor'), deployment.command].includes(params.command))
         const task_id = String(tasks.length + 1).padStart(16, '0')
         tasks.push({
           command: params.command,
@@ -128,6 +129,57 @@ function harness(t) {
     },
   }
 }
+
+test('deploy requires explicit confirmation and accepts no command, URL or path', async (t) => {
+  const h = harness(t)
+  const input = { nodes: [A], confirmed: true }
+  const request = (data, ...args) => h.request('/deployments', data, ...args)
+  assert.equal((await request(input)).status, 403)
+  await h.request('/nodes')
+  assert.equal((await request(input, { ...principal, roles: [] })).status, 403)
+  assert.equal((await request(input, principal, { origin: 'https://other.invalid' })).status, 403)
+  assert.equal((await request({ ...input, nodes: [USER] })).status, 403)
+  for (const data of [
+    { nodes: [A] }, { ...input, confirmed: 1 }, { ...input, confirmed: false },
+    { ...input, url: 'other' }, { ...input, path: 'other' }, { ...input, command: 'anything' },
+    { ...input, nodes: [A, A] },
+  ]) assert.equal((await request(data)).status, 400)
+  assert.equal((await h.request('/scans', { nodes: [A], action: 'deploy' })).status, 400)
+  assert.equal((await request(input, principal, {}, { url: 'other' })).status, 400)
+  assert.throws(() => h.svc.enqueue([A], 'deploy', USER, 'schedule', new Map()), /INVALID_REQUEST/)
+  await h.tick()
+  assert.equal(h.tasks.length, 0)
+  if (!deployment.digest) assert.equal((await request(input)).error, 'DEPLOY_UNAVAILABLE')
+})
+
+test('deploy shares the node lock, survives reload and never creates a scan snapshot',
+  { skip: !deployment.digest }, async (t) => {
+    const h = harness(t)
+    await h.request('/nodes')
+    const result = await h.request('/deployments', { nodes: [A], confirmed: true })
+    assert.equal(result.status, 202)
+    await h.tick()
+    const task = h.tasks[0]
+    assert.match(deployment.digest, /^[0-9a-f]{64}$/)
+    assert.ok(task.command.includes(deployment.digest))
+    assert.ok(task.command.includes('/opt/komari/patchkit'))
+    const busy = await h.request('/scans', body)
+    assert.equal(h.svc.run(busy.run_id)[0].error, 'BUSY')
+    h.reload()
+    h.complete(task, 'PATCHKIT-DEPLOY/1 OK ' + deployment.digest + '\n')
+    await h.tick(2500)
+    assert.equal(h.svc.run(result.run_id)[0].status, 'success')
+    const node = h.svc.describe(h.nodes[A])
+    assert.equal(node.doctor, null)
+    assert.equal(node.latest, null)
+    assert.equal(h.tasks.length, 1)
+    await h.request('/nodes')
+    const second = await h.request('/deployments', { nodes: [A], confirmed: true })
+    await h.tick()
+    h.complete(h.tasks[1], 'PATCHKIT-DEPLOY/1 OK ' + '0'.repeat(64))
+    await h.tick(2500)
+    assert.equal(h.svc.run(second.run_id)[0].error, 'DEPLOY_FAILED')
+  })
 
 test('admin session, CSRF, origin, node scope, body allowlist and field redaction', async (t) => {
   const h = harness(t)
@@ -226,6 +278,11 @@ test('last good snapshot survives errors, duplicate results, disabled agent and 
   await h.tick(2000)
   for (const [code, corrupt] of [
     ['INVALID_RESULT', (task) => h.complete(task, 'PATCHKIT/1 {"private-token"}')],
+    ['START_FAILED', (task) => h.complete(task, '/opt/komari/patchkit/patchkit: not found', 127)],
+    ...['TIMEOUT', 'BUS_UNAVAILABLE', 'SERVICE_UNAVAILABLE', 'TRANSACTION_FAILED'].map((code) => [
+      code,
+      (task) => h.complete(task, { ...error, error: { code, message: 'private-text' } }, 1),
+    ]),
     ['REMOTE_DISABLED', (task) => h.complete(task, 'Remote control is disabled.', -1)],
     ['DUPLICATE_RESULT', (task) => task.results.push(task.results[0])],
     ['TASK_MISMATCH', (task) => task.clients.push(B)],
@@ -327,7 +384,7 @@ test('bad storage is quarantined and an empty exec response cannot succeed', asy
 
 test('managed configuration drives timing, concurrency and opt-out after reload', async (t) => {
   const h = harness(t)
-  const manifest = require('../plugin/komari-plugin.json')
+  const manifest = require(path.join(plugin, 'komari-plugin.json'))
   assert.equal(manifest.configuration.type, 'managed')
   const { policy } = await h.request('/nodes')
   for (const [key, value] of Object.entries(policy)) {

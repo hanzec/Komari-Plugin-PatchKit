@@ -1,0 +1,187 @@
+#include "protocol.hpp"
+
+#include <algorithm>
+#include <ctime>
+
+namespace patchkit {
+using nlohmann::json;
+
+namespace {
+constexpr std::string_view prefix = "PATCHKIT/1 ";
+constexpr std::size_t max_bytes = 64 * 1024;
+
+struct Error {
+    const char* code;
+    const char* message;
+};
+
+constexpr Error errors[] = {
+    {"BUS_UNAVAILABLE", "无法连接系统 D-Bus。"},
+    {"SERVICE_UNAVAILABLE", "无法读取 PackageKit 服务状态。"},
+    {"BACKEND_UNSUPPORTED", "暂不支持此 PackageKit 后端。"},
+    {"QUERY_UNSUPPORTED", "后端不支持 GetUpdates 查询。"},
+    {"NOT_AUTHORIZED", "当前运行身份未获查询授权。"},
+    {"TRANSACTION_FAILED", "PackageKit 查询事务失败。"},
+    {"PACKAGE_INVALID", "PackageKit 返回的包标识无效或不适合回传。"},
+    {"TIMEOUT", "采集器查询超时。"},
+    {"INVALID_ACTION", "仅支持 doctor 和 scan。"},
+};
+
+Error lookup(std::string_view code) {
+    for (auto error : errors) {
+        if (code == error.code) return error;
+    }
+    return {"INTERNAL_ERROR", "采集器内部错误。"};
+}
+
+bool valid_field(std::string_view field, bool repository = false) {
+    if (field.size() > 512 || (field.empty() && !repository)) return false;
+    if (repository && field.find("//") != std::string_view::npos) return false;
+    constexpr std::string_view allowed =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._+:~^%-";
+    for (char c : field) {
+        if (repository && c == '/') continue;
+        if (allowed.find(c) == std::string_view::npos) return false;
+    }
+    return true;
+}
+
+std::string take_field(std::string_view& id) {
+    const auto end = id.find(';');
+    if (end == std::string_view::npos || !valid_field(id.substr(0, end))) {
+        throw Failure("PACKAGE_INVALID");
+    }
+    const auto field = id.substr(0, end);
+    id.remove_prefix(end + 1);
+    return std::string(field);
+}
+
+std::string timestamp() {
+    const auto now = std::time(nullptr);
+    std::tm utc{};
+    char buffer[21];
+    if (!gmtime_r(&now, &utc) || !std::strftime(buffer, sizeof buffer, "%Y-%m-%dT%H:%M:%SZ", &utc)) {
+        throw Failure("INTERNAL_ERROR");
+    }
+    return buffer;
+}
+
+std::string encode(const std::string& action, const std::string& backend, json payload,
+                   const Failure* failure) {
+    const bool valid_action = action == "doctor" || action == "scan";
+    const bool valid_backend = supported_backend(backend);
+    if (!failure && !valid_action) throw Failure("INVALID_ACTION");
+    if (!failure && !valid_backend) throw Failure("BACKEND_UNSUPPORTED");
+    if (!payload.is_object()) throw Failure("INTERNAL_ERROR");
+
+    payload["schema"] = 1;
+    payload["collector_version"] = PATCHKIT_VERSION;
+    payload["action"] = valid_action ? action : "invalid";
+    payload["status"] = failure ? "error" : "ok";
+    payload["backend"] = valid_backend ? json(backend) : json(nullptr);
+    payload["collected_at"] = timestamp();
+    if (failure) {
+        const auto error = lookup(failure->what());
+        payload["error"] = {{"code", error.code}, {"message", error.message}};
+    } else {
+        payload["error"] = nullptr;
+    }
+
+    if (payload.contains("packages")) {
+        auto& packages = payload.at("packages");
+        if (!packages.is_array()) throw Failure("INTERNAL_ERROR");
+        auto rows = std::exchange(packages, json::array());
+        // Reserve the full envelope, LF, and "false" (one byte longer than "true").
+        payload["truncated"] = false;
+        std::size_t size = prefix.size() + payload.dump().size() + 1;
+        for (auto& row : rows) {
+            size += row.dump().size() + (packages.empty() ? 0 : 1);
+            if (size > max_bytes) {
+                payload["truncated"] = true;
+                break;
+            }
+            packages.push_back(std::move(row));
+        }
+    }
+
+    auto wire = std::string(prefix) + payload.dump() + '\n';
+    if (wire.size() > max_bytes) throw Failure("INTERNAL_ERROR");
+    return wire;
+}
+} // namespace
+
+Failure::Failure(std::string_view code) : std::runtime_error(lookup(code).code) {}
+
+bool supported_backend(std::string_view backend) {
+    return backend == "apt" || backend == "aptcc" || backend == "dnf" || backend == "dnf5";
+}
+
+void Inventory::candidate(const std::string& id, bool security) {
+    std::string_view remaining(id);
+    const auto name = take_field(remaining);
+    const auto version = take_field(remaining);
+    const auto arch = take_field(remaining);
+    if (!valid_field(remaining, true)) throw Failure("PACKAGE_INVALID");
+
+    // Only identical full IDs are duplicates. Security evidence is sticky.
+    const auto [entry, inserted] = index_.emplace(id, rows_.size());
+    if (inserted) {
+        rows_.push_back(json{
+            {"id", id}, {"name", name}, {"arch", arch}, {"candidate", version},
+            {"installed", json::array()}, {"restart", nullptr},
+            {"classification", "unknown"}, {"evidence", "packagekit.info.unmarked"},
+        });
+    }
+    if (security) {
+        auto& row = rows_.at(entry->second);
+        row["classification"] = "security";
+        row["evidence"] = "packagekit.info.security";
+    }
+}
+
+void Inventory::installed(const std::string& name, const std::string& arch, const std::string& version) {
+    if (!valid_field(version)) return;
+    auto& versions = versions_[{name, arch}];
+    if (std::find(versions.begin(), versions.end(), version) == versions.end()) {
+        versions.push_back(version);
+    }
+}
+
+void Inventory::restart(const std::string& id, const std::string& value) {
+    const auto entry = index_.find(id);
+    if (entry == index_.end()) return;
+    const bool valid = value == "none" || value == "application" || value == "session" ||
+                       value == "system" || value == "security-session" || value == "security-system";
+    rows_.at(entry->second)["restart"] = valid ? json(value) : json(nullptr);
+}
+
+json Inventory::finish(bool reboot_flag) {
+    std::size_t marked = 0;
+    for (auto& row : rows_) {
+        const auto versions = versions_.find({row.at("name").get<std::string>(),
+                                              row.at("arch").get<std::string>()});
+        if (versions != versions_.end()) row["installed"] = versions->second;
+        if (row.at("classification") == "security") ++marked;
+    }
+    const auto total = rows_.size();
+    index_.clear();
+    versions_.clear();
+    return {
+        {"counts", {{"updates", total}, {"security_marked", marked}, {"unclassified", total - marked}}},
+        {"packages", std::exchange(rows_, json::array())},
+        {"truncated", false},
+        {"reboot_required", reboot_flag ? json(true) : json(nullptr)},
+        {"reboot_source", reboot_flag ? json("/run/reboot-required") : json(nullptr)},
+        {"metadata_refreshed_at", nullptr},
+    };
+}
+
+std::string frame(const std::string& action, const std::string& backend, json payload) {
+    return encode(action, backend, std::move(payload), nullptr);
+}
+
+std::string frame(const std::string& action, const std::string& backend, const Failure& failure) {
+    return encode(action, backend, json::object(), &failure);
+}
+
+} // namespace patchkit

@@ -1,0 +1,34 @@
+# Fixed Komari Agent task, parameterized only by the release build.
+set -eu
+exec 2>/dev/null
+PATH=/usr/local/bin:/usr/bin:/bin
+export PATH
+umask 077
+fail() {
+    printf 'PATCHKIT-DEPLOY/1 %s\n' "$1"
+    exit 1
+}
+[ "$(uname -s):$(uname -m)" = Linux:x86_64 ] || fail DEPLOY_UNSUPPORTED
+[ "$(id -u)" = 0 ] || fail DEPLOY_PERMISSION
+dir=/opt/komari/patchkit
+for parent in /opt /opt/komari "$dir"; do
+    [ ! -L "$parent" ] || fail DEPLOY_PERMISSION
+    if [ ! -e "$parent" ]; then
+        mkdir -m 0755 "$parent" || fail DEPLOY_PERMISSION
+    fi
+    [ -d "$parent" ] && [ "$(stat -c %u "$parent")" = 0 ] || fail DEPLOY_PERMISSION
+    mode=$(stat -c %a "$parent") || fail DEPLOY_PERMISSION
+    [ "$((0$mode & 022))" = 0 ] || fail DEPLOY_PERMISSION
+done
+target="$dir/patchkit"
+[ ! -L "$target" ] && { [ ! -e "$target" ] || [ -f "$target" ]; } || fail DEPLOY_PERMISSION
+tmp=$(mktemp "$dir/.patchkit.XXXXXXXX") || fail DEPLOY_PERMISSION
+trap 'rm -f -- "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+url='https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v@VERSION@/patchkit-linux-amd64'
+curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 75 --output "$tmp" "$url" || fail DEPLOY_DOWNLOAD
+printf '%s  %s\n' '@DIGEST@' "$tmp" | sha256sum -c --status - || fail DEPLOY_CHECKSUM
+chmod 0755 "$tmp" || fail DEPLOY_PERMISSION
+[ "$("$tmp" --version)" = '@VERSION@' ] || fail DEPLOY_FAILED
+mv -Tf -- "$tmp" "$target" || fail DEPLOY_FAILED
+printf 'PATCHKIT-DEPLOY/1 OK @DIGEST@\n'

@@ -1,0 +1,13 @@
+# Only a build containing the matching collector can issue a deployment.
+set(DIGEST "")
+set(command "")
+if(DEFINED COLLECTOR)
+    file(SHA256 "${COLLECTOR}" DIGEST)
+    file(READ "${TEMPLATE}" template)
+    string(CONFIGURE "${template}" command @ONLY)
+    string(STRIP "${command}" command)
+    string(REPLACE "\\" "\\\\" command "${command}")
+    string(REPLACE "\"" "\\\"" command "${command}")
+    string(REPLACE "\n" "\\n" command "${command}")
+endif()
+file(WRITE "${OUTPUT}" "module.exports = { digest: '${DIGEST}', command: \"${command}\" }\n")

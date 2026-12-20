@@ -1,0 +1,17 @@
+{
+  "compilerOptions": {
+    "target": "ES2020",
+    "module": "CommonJS",
+    "moduleDetection": "legacy",
+    "rootDir": ".",
+    "outDir": "../../build/plugin",
+    "lib": ["ES2020"],
+    "types": [],
+    "strict": true,
+    "noEmitOnError": true,
+    "allowJs": true,
+    "checkJs": false,
+    "forceConsistentCasingInFileNames": true
+  },
+  "include": ["script.ts", "lib/**/*.ts", "lib/**/*.js", "pages/app.js"]
+}

@@ -2,11 +2,13 @@
 
 const test = require('node:test')
 const assert = require('node:assert/strict')
-const { parse } = require('../plugin/lib/protocol')
-const apt = require('../contracts/apt.json')
-const dnf = require('../contracts/dnf.json')
-const doctor = require('../contracts/doctor.json')
-const error = require('../contracts/error.json')
+const path = require('node:path')
+const plugin = process.env.PATCHKIT_PLUGIN_DIR || path.resolve(__dirname, '../build/plugin')
+const { parse } = require(path.join(plugin, 'lib/protocol'))
+const apt = require('./fixtures/apt.json')
+const dnf = require('./fixtures/dnf.json')
+const doctor = require('./fixtures/doctor.json')
+const error = require('./fixtures/error.json')
 
 function frame(value) {
   return 'PATCHKIT/1 ' + JSON.stringify(value) + '\n'
@@ -19,7 +21,10 @@ function reject(value, code = 'INVALID_RESULT', exitCode = 0, action = 'scan') {
 
 test('APT and DNF fixtures retain versions, architecture, reboot evidence and unknowns', () => {
   for (const value of [apt, dnf, doctor]) {
+    assert.equal(value.collector_version, '0.1.1')
     assert.deepEqual(parse(frame(value), 0, value.action), value)
+    const legacy = { ...value, collector_version: '0.1.0' }
+    assert.deepEqual(parse(frame(legacy), 0, legacy.action), legacy)
   }
   const flag = { ...apt, reboot_required: true, reboot_source: '/run/reboot-required' }
   assert.deepEqual(parse(frame(flag), 0, 'scan'), flag)
@@ -57,9 +62,14 @@ test('wire limit applies to UTF-8 bytes, including line endings', () => {
 
 test('failures expose only known codes and require nonzero exit', () => {
   reject('Remote control is disabled.', 'REMOTE_DISABLED', -1)
-  reject("python3: can't open file: [redacted]", 'START_FAILED', 2)
+  reject('/opt/komari/patchkit/patchkit: not found', 'START_FAILED', 127)
+  assert.equal(error.collector_version, '0.1.1')
   reject(error, 'EXIT_MISMATCH')
-  reject({ ...error, error: { code: 'GI_MISSING', message: 'private text' } }, 'GI_MISSING', 1)
+  for (const code of ['BUS_UNAVAILABLE', 'SERVICE_UNAVAILABLE', 'TIMEOUT', 'TRANSACTION_FAILED']) {
+    reject({ ...error, error: { code, message: 'private text' } }, code, 1)
+  }
+  const legacy = { ...error, collector_version: '0.1.0' }
+  reject({ ...legacy, error: { code: 'GI_MISSING', message: 'private text' } }, 'GI_MISSING', 1)
   reject({ ...error, error: { code: 'attacker controlled', message: 'private' } }, 'INVALID_RESULT', 1)
   reject(apt, 'EXIT_MISMATCH', 1)
   reject(apt, 'EXIT_MISMATCH', '0')

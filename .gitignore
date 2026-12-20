@@ -1,4 +1,7 @@
 .work/
+build/
+vcpkg_installed/
+CMakeUserPresets.json
 dist/
 __pycache__/
 *.py[cod]

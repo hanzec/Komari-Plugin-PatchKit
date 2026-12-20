@@ -1,18 +1,23 @@
-"""Exercise the Linux amd64 PyInstaller collector and zipapp via real Komari.
+"""Exercise the native Linux amd64 collector via real Komari.
 
 Run after building dist/, from a machine with a local Docker daemon and access
 to the Ubuntu and Rocky repositories. No host paths, sockets or buses mounted.
+Only the release download is simulated. The v0.1.0 Python reference is built
+temporarily for comparison with the installed collector.
 """
 
 import argparse
+import hashlib
 import http.cookiejar
 import json
 import os
 import secrets
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.request
+import zipapp
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
@@ -20,9 +25,29 @@ from pathlib import Path
 DIST = Path(__file__).resolve().parents[1] / "dist"
 PLUGIN = DIST / "komari-plugin-patchkit.zip"
 BINARY = DIST / "patchkit-linux-amd64"
-ARCHIVE = DIST / "patchkit.pyz"
-REMOTE = "/opt/komari-patchkit/patchkit"
-REFERENCE = "/opt/komari-patchkit/reference.pyz"
+SOURCE = Path(__file__).resolve().parent / "reference"
+VERSION = "0.1.1"
+INSTALL_DIR = "/opt/komari/patchkit"
+REMOTE = INSTALL_DIR + "/patchkit"
+RELEASE_URL = f"https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v{VERSION}/{BINARY.name}"
+# The real release does not exist yet during CI. Serve the staged binary only
+# for the exact production curl invocation, inside each disposable node.
+CURL_SHIM = r"""#!/bin/sh
+set -eu
+[ "$#" -eq 11 ]
+[ "$1" = -q ] && [ "$2" = -fsSL ] || exit 2
+[ "$3" = --proto ] && [ "$4" = '=https' ] || exit 2
+[ "$5" = --proto-redir ] && [ "$6" = '=https' ] || exit 2
+[ "$7" = --max-time ] && [ "$8" = 75 ] || exit 2
+[ "$9" = --output ]
+case "${10}" in /opt/komari/patchkit/.patchkit.????????) ;; *) exit 2 ;; esac
+[ -f "${10}" ] && [ ! -L "${10}" ] || exit 2
+[ "${11}" = "@URL@" ]
+printf '%s\n' "${11}" >> /run/patchkit-downloads
+cp /run/patchkit-release "${10}"
+""".replace("@URL@", RELEASE_URL)
+REFERENCE = "/tmp/reference.pyz"
+NATIVE = "/run/patchkit-native"
 PREFIX = "patchkit/v1/"
 IMAGES = {
     "apt": ("ubuntu:24.04",
@@ -37,11 +62,12 @@ def check(condition, message):
         raise RuntimeError(message)
 
 
-def docker(*args, token=None, timeout=180):
+def docker(*args, token=None, timeout=180, exit_code=0):
     env = dict(os.environ, AGENT_TOKEN=token) if token else None
     run = subprocess.run(["docker", *args], env=env, timeout=timeout, encoding="utf-8",
                          errors="replace", capture_output=True)
-    check(run.returncode == 0, f"docker {args[0]} failed: {run.stderr[-1000:] or run.stdout[-500:]}")
+    check(run.returncode == exit_code,
+          f"docker {args[0]} exited {run.returncode}: {run.stderr[-1000:] or run.stdout[-500:]}")
     return run.stdout.strip()
 
 
@@ -123,8 +149,11 @@ class Api:
         self.csrf = result["csrf"]
         return result
 
-    def run(self, action, ids):
-        submission = self.request(PREFIX + "scans", {"action": action, "nodes": ids}, status=202)
+    def run(self, action, ids, error=None):
+        if action == "deploy":
+            submission = self.request(PREFIX + "deployments", {"nodes": ids, "confirmed": True}, status=202)
+        else:
+            submission = self.request(PREFIX + "scans", {"action": action, "nodes": ids}, status=202)
         run_id = submission["run_id"]
 
         def finished():
@@ -133,7 +162,10 @@ class Api:
             if not all(row["finished_at"] for row in entries):
                 return False
             for row in entries:
-                check(row["status"] == "success" and row["task_id"], f"{action} failed: {row}")
+                check(row["action"] == action and row["run_id"] == run_id and row["task_id"],
+                      f"Wrong task identity: {row}")
+                check(row["status"] == ("failed" if error else "success") and row["error"] == error,
+                      f"Unexpected {action} result: {row}")
             return True
 
         wait_for(f"Agent {action}", finished, timeout=150)
@@ -150,24 +182,62 @@ class Api:
         raise RuntimeError("Unbounded pagination")
 
 
-def setup_node(container, command, agent):
+def setup_node(container, command, agent, fixtures):
     print(f"Installing dependencies in {container}", flush=True)
     docker("exec", container, "sh", "-ec", command, timeout=900)
     docker("exec", container, "sh", "-ec",
-           "dbus-uuidgen --ensure; mkdir -p /run/dbus /opt/komari-patchkit; dbus-daemon --system --fork")
+           "dbus-uuidgen --ensure; mkdir -p /run/dbus; dbus-daemon --system --fork")
     docker("cp", agent, container + ":/usr/local/bin/agent")
-    docker("cp", BINARY, container + ":" + REMOTE)
-    docker("exec", container, "chmod", "755", "/usr/local/bin/agent", REMOTE)
-    # Keep the fallback path absent so the Agent cannot silently skip the binary.
-    docker("cp", ARCHIVE, container + ":" + REFERENCE)
-    docker("exec", container, "chmod", "644", REFERENCE)
+    docker("cp", fixtures / "curl", container + ":/usr/local/bin/curl")
+    docker("cp", BINARY, container + ":/run/patchkit-release")
+    docker("cp", fixtures / "reference.pyz", container + ":" + REFERENCE)
+    docker("exec", container, "chmod", "755", "/usr/local/bin/agent", "/usr/local/bin/curl")
+    docker("exec", container, "chmod", "644", REFERENCE, "/run/patchkit-release")
+    docker("exec", container, "test", "!", "-e", REMOTE)
 
 
-def local(container, action, *command):
-    frame = docker("exec", container, *command, action)
+def verify_install(container, digest, attempts):
+    downloads = docker("exec", container, "cat", "/run/patchkit-downloads").splitlines()
+    check(downloads == [RELEASE_URL] * attempts, f"{container}: unexpected release downloads")
+    modes = docker("exec", container, "stat", "-c", "%u:%g:%a", INSTALL_DIR, REMOTE).splitlines()
+    check(modes == ["0:0:755", "0:0:755"], f"{container}: incorrect installation permissions: {modes}")
+    check(docker("exec", container, "ls", "-A", INSTALL_DIR) == "patchkit", "Unexpected install leftovers")
+    check(docker("exec", container, "sha256sum", REMOTE).split()[0] == digest,
+          f"{container}: installed binary differs from release")
+
+
+def isolate_native(container):
+    # Isolate the native client without removing libraries used by packagekitd
+    # or the test reference. Only the container's own bus socket is shared.
+    deps = docker("exec", container, "ldd", REMOTE)
+    for unwanted in ("not found", "libpackagekit", "libpython", "libgirepository"):
+        check(unwanted not in deps, f"{container}: unexpected runtime dependencies: {deps}")
+    libs = [word for word in deps.split() if word.startswith("/")]
+    docker("exec", container, "mkdir", "-p", NATIVE + "/run/dbus", NATIVE + "/dev")
+    docker("exec", container, "touch", NATIVE + "/dev/null")
+    docker("exec", container, "cp", "-L", "--parents", REMOTE, *libs,
+           "/etc/passwd", "/etc/group", "/var/lib/dbus/machine-id", NATIVE)
+    docker("exec", container, "ln", "-s", "../run", NATIVE + "/var/run")
+    docker("exec", container, "sh", "-ec",
+           'if [ -f /run/reboot-required ]; then touch "$1/run/reboot-required"; fi', "sh", NATIVE)
+    for action in ("doctor", "scan"):
+        local(container, action, "chroot", NATIVE, REMOTE, error="BUS_UNAVAILABLE")
+    socket = "/run/dbus/system_bus_socket"
+    docker("exec", container, "ln", socket, NATIVE + socket)
+
+
+def local(container, action, *command, error=None):
+    frame = docker("exec", container, *command, action, timeout=100 if not error else 10,
+                   exit_code=1 if error else 0)
     check(frame.startswith("PATCHKIT/1 ") and "\n" not in frame, "Invalid collector frame")
     payload = json.loads(frame.split(" ", 1)[1])
-    check(payload["status"] == "ok", f"Collector {action} failed")
+    check(payload["action"] == action and payload["schema"] == 1, "Wrong collector envelope")
+    if error:
+        check(payload["status"] == "error" and payload["error"]["code"] == error
+              and "counts" not in payload and "packages" not in payload,
+              f"{container}: expected {error} for {action}, got {payload}")
+    else:
+        check(payload["status"] == "ok", f"Collector {action} failed")
     return payload
 
 
@@ -178,13 +248,15 @@ def package_signatures(rows):
 
 def compare(container, action):
     baseline = local(container, action, "/usr/bin/python3", "-I", REFERENCE)
-    binary = local(container, action, REMOTE)
+    binary = local(container, action, "chroot", NATIVE, REMOTE)
+    check(baseline["collector_version"] == "0.1.0" and binary["collector_version"] == VERSION,
+          f"{container}: wrong reference or native version")
     for key, value in baseline.items():
-        if key not in ("collected_at", "packages"):
-            check(binary[key] == value, f"{container} {action}: PyInstaller/zipapp {key} mismatch")
+        if key not in ("collected_at", "collector_version", "packages"):
+            check(binary[key] == value, f"{container} {action}: native/reference {key} mismatch")
     if action == "scan":
         check(package_signatures(binary["packages"]) == package_signatures(baseline["packages"]),
-              f"{container}: PyInstaller/zipapp packages differ")
+              f"{container}: native/reference packages differ")
     return binary
 
 
@@ -192,6 +264,19 @@ def verify(api, containers):
     ids = list(containers)
     wait_for("Agent connections", lambda: sorted(n["uuid"] for n in api.nodes()["nodes"] if n["online"])
              == sorted(ids))
+    digest = hashlib.sha256(BINARY.read_bytes()).hexdigest()
+    api.run("deploy", ids)
+    for container in containers.values():
+        verify_install(container, digest, 1)
+        docker("exec", container, "sh", "-ec", "printf corrupt > /run/patchkit-release")
+    api.run("deploy", ids, error="DEPLOY_CHECKSUM")
+    for container in containers.values():
+        verify_install(container, digest, 2)
+        isolate_native(container)
+    for node in api.nodes()["nodes"]:
+        check(node["doctor"] is None and node["latest"] is None, "Deployment wrote a diagnostic or scan")
+    print("Agent install verified on both nodes, bad checksum preserved the installed release", flush=True)
+
     for action in ("doctor", "scan"):
         with ThreadPoolExecutor(max_workers=2) as pool:
             expected = dict(zip(ids, pool.map(lambda c: compare(c, action), containers.values())))
@@ -208,21 +293,12 @@ def verify(api, containers):
             if action == "scan":
                 rows = api.packages(uid, run_id)
                 check(package_signatures(rows) == package_signatures(baseline["packages"]),
-                      f"{node['name']}: remote PyInstaller packages differ")
+                      f"{node['name']}: remote native packages differ")
                 history = api.request(PREFIX + f"nodes/{uid}/history")["entries"]
-                check([e["action"] for e in history] == ["scan", "doctor"], "Incomplete history")
-            print(node["name"], action, "PyInstaller, zipapp and Agent matched",
+                check([e["action"] for e in history] == ["scan", "doctor", "deploy", "deploy"],
+                      "Incomplete deployment and scan history")
+            print(node["name"], action, "isolated native client, v0.1.0 reference and Agent matched",
                   actual.get("counts", actual.get("packagekit_version")), flush=True)
-
-    # Simulate an existing installation with only the original zipapp available.
-    for container in containers.values():
-        docker("exec", container, "chmod", "644", REMOTE)
-        docker("exec", container, "mv", REFERENCE, REMOTE + ".pyz")
-    fallback_id = api.run("doctor", ids)
-    for node in api.nodes()["nodes"]:
-        check(node["doctor"]["snapshot_id"] == fallback_id and node["doctor"]["backend"] == node["name"],
-              f"{node['name']}: Agent zipapp fallback failed")
-    print("Agent zipapp fallback passed on both nodes", flush=True)
 
 
 def main():
@@ -230,10 +306,13 @@ def main():
     parser.add_argument("--server", required=True, type=Path, help="Komari 1.7.0 Linux amd64 executable")
     parser.add_argument("--agent", required=True, type=Path, help="Komari Agent 1.7.0 Linux amd64 executable")
     args = parser.parse_args()
-    for path in (args.server, args.agent, PLUGIN, BINARY, ARCHIVE):
+    for path in (args.server, args.agent, PLUGIN, BINARY, SOURCE / "__main__.py"):
         check(path.is_file(), f"Missing {path}")
     network = "patchkit-test-" + secrets.token_hex(6)
-    with ExitStack() as cleanup:
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
+        fixtures = Path(tmp)
+        (fixtures / "curl").write_bytes(CURL_SHIM.encode())
+        zipapp.create_archive(SOURCE, fixtures / "reference.pyz", filter=lambda path: path.suffix == ".py")
         net_id = docker("network", "create", network)
         cleanup.callback(docker, "network", "rm", net_id)
 
@@ -252,14 +331,16 @@ def main():
         api.install()
         nodes = {name: launch(name, image) for name, (image, _) in IMAGES.items()}
         with ThreadPoolExecutor(max_workers=2) as pool:
-            jobs = [pool.submit(setup_node, node, IMAGES[name][1], args.agent) for name, node in nodes.items()]
+            jobs = [pool.submit(setup_node, node, IMAGES[name][1], args.agent, fixtures)
+                    for name, node in nodes.items()]
             for job in jobs:
                 job.result()
         containers = {}
         for name, node in nodes.items():
             registration = api.request("admin/client/add", {"name": name})
             containers[registration["uuid"]] = node
-            docker("exec", "-d", "-e", "AGENT_TOKEN", node, "agent", "-e", f"http://{server}:25774",
+            docker("exec", "-d", "-e", "AGENT_TOKEN", "-e", "PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                   node, "agent", "-e", f"http://{server}:25774",
                    "--disable-auto-update", "--custom-ipv4", "127.0.0.1", "--custom-ipv6", "::1",
                    token=registration["token"])
         verify(api, containers)

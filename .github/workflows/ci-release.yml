@@ -26,29 +26,21 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: '24'
-          package-manager-cache: false
-
       - name: Match release tag to plugin version
         if: github.ref_type == 'tag'
         run: |
-          version=$(jq -er '.version' plugin/komari-plugin.json)
+          version=$(jq -er '.version' src/plugin/komari-plugin.json)
           if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ || "$GITHUB_REF_NAME" != "v$version" ]]; then
             echo "::error::Expected a stable vMAJOR.MINOR.PATCH tag matching komari-plugin.json"
             exit 1
           fi
 
-      - name: Run collector and plugin tests
-        run: |
-          python -B -m unittest discover -s tests -v
-          node --check plugin/pages/app.js
-          node --test tests/*.test.js
+      - name: Check v0.1.0 compatibility reference
+        run: python -B -m unittest discover -s tests -v
 
-      - name: Build plugin and PyInstaller collector
+      - name: Build and test C++ collector and TypeScript plugin with CMake
         run: |
-          python tools/build.py
+          cmake -P cmake/Build.cmake
           (cd dist && sha256sum --strict --check SHA256SUMS)
 
       - name: Verify Komari 1.7.0 server and agent
@@ -62,13 +54,13 @@ jobs:
           e30eb797f02c5850b6ba04d792e405ce5fb4ba12a8b0fb3d8bae7b71ed982187  komari-agent
           SUMS
 
-      - name: Test actual plugin upload and remote scans
+      - name: Test plugin upload, remote deployment, checksum rejection and scans
         run: python tests/integration.py --server "$RUNNER_TEMP/komari" --agent "$RUNNER_TEMP/komari-agent"
 
       - name: Stage release notes
         run: |
-          test -s RELEASE.md
-          cp RELEASE.md dist/
+          test -s docs/RELEASE.md
+          cp docs/RELEASE.md dist/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: patchkit-linux-amd64
@@ -104,5 +96,5 @@ jobs:
           fi
           gh release create "$GITHUB_REF_NAME" --verify-tag \
             --title "Komari PatchKit $GITHUB_REF_NAME" --notes-file RELEASE.md \
-            komari-plugin-patchkit.zip patchkit-linux-amd64 patchkit.pyz \
+            komari-plugin-patchkit.zip patchkit-linux-amd64 packagekit-source.tar.gz \
             release.json SHA256SUMS THIRD-PARTY-NOTICES.txt
