@@ -1,0 +1,108 @@
+name: PatchKit CI and release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build and test on Ubuntu 24.04 and Rocky Linux 9
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Match release tag to plugin version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(jq -er '.version' plugin/komari-plugin.json)
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ || "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Expected a stable vMAJOR.MINOR.PATCH tag matching komari-plugin.json"
+            exit 1
+          fi
+
+      - name: Run collector and plugin tests
+        run: |
+          python -B -m unittest discover -s tests -v
+          node --check plugin/pages/app.js
+          node --test tests/*.test.js
+
+      - name: Build plugin and PyInstaller collector
+        run: |
+          python tools/build.py
+          (cd dist && sha256sum --strict --check SHA256SUMS)
+
+      - name: Verify Komari 1.7.0 server and agent
+        working-directory: ${{ runner.temp }}
+        run: |
+          base=https://github.com/komari-monitor
+          curl -fsSL --retry 4 "$base/komari/releases/download/1.7.0/komari-linux-amd64" -o komari
+          curl -fsSL --retry 4 "$base/komari-agent/releases/download/1.7.0/komari-agent-linux-amd64" -o komari-agent
+          sha256sum --strict --check <<'SUMS'
+          86d29588d92c0346caf2cdc90c325f4912d18d6813a5a39109769b3850bf1a4d  komari
+          e30eb797f02c5850b6ba04d792e405ce5fb4ba12a8b0fb3d8bae7b71ed982187  komari-agent
+          SUMS
+
+      - name: Test actual plugin upload and remote scans
+        run: python tests/integration.py --server "$RUNNER_TEMP/komari" --agent "$RUNNER_TEMP/komari-agent"
+
+      - name: Stage release notes
+        run: |
+          test -s RELEASE.md
+          cp RELEASE.md dist/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: patchkit-linux-amd64
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    name: Publish tested assets
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: patchkit-linux-amd64
+          path: dist/
+      - name: Verify artifacts and create GitHub Release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum --strict --check SHA256SUMS
+          test "v$(jq -er '.version' release.json)" = "$GITHUB_REF_NAME"
+          test "$(gh api "repos/$GH_REPO/commits/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "::error::A release already exists for this tag"
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag \
+            --title "Komari PatchKit $GITHUB_REF_NAME" --notes-file RELEASE.md \
+            komari-plugin-patchkit.zip patchkit-linux-amd64 patchkit.pyz \
+            release.json SHA256SUMS THIRD-PARTY-NOTICES.txt

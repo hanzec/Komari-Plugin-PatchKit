@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "collector_version": "0.1.0",
+  "action": "doctor",
+  "status": "ok",
+  "backend": "apt",
+  "collected_at": "2026-01-15T07:59:00Z",
+  "packagekit_version": "1.2.8",
+  "capabilities": {
+    "query": true,
+    "refresh": "unknown",
+    "detail": true,
+    "simulate": "unknown",
+    "install": "unknown"
+  },
+  "error": null
+}

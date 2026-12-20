@@ -1,0 +1,124 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Komari PatchKit 0.1.0 · PATCHKIT/1",
+  "description": "单行协议头之后的 JSON。插件另校验退出码、动作、完整包 ID、ID 唯一性、分类计数和截断关系。",
+  "type": "object",
+  "required": ["schema", "collector_version", "collected_at", "action", "status", "backend", "error"],
+  "properties": {
+    "schema": { "const": 1 },
+    "collector_version": { "const": "0.1.0" },
+    "collected_at": { "$ref": "#/$defs/time" },
+    "action": { "enum": ["scan", "doctor", "invalid"] },
+    "status": { "enum": ["ok", "error"] },
+    "backend": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/backend" }] },
+    "error": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/error" }] }
+  },
+  "oneOf": [
+    {
+      "properties": {
+        "status": { "const": "error" },
+        "error": { "$ref": "#/$defs/error" }
+      }
+    },
+    {
+      "required": ["packagekit_version", "capabilities"],
+      "properties": {
+        "action": { "const": "doctor" },
+        "status": { "const": "ok" },
+        "backend": { "$ref": "#/$defs/backend" },
+        "error": { "type": "null" },
+        "packagekit_version": { "type": "string", "pattern": "^[0-9]{1,10}\\.[0-9]{1,10}\\.[0-9]{1,10}$" },
+        "capabilities": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["query", "refresh", "detail", "simulate", "install"],
+          "properties": {
+            "query": { "const": true },
+            "refresh": { "const": "unknown" },
+            "detail": { "enum": [true, false, "unknown"] },
+            "simulate": { "const": "unknown" },
+            "install": { "const": "unknown" }
+          }
+        }
+      }
+    },
+    {
+      "required": ["metadata_refreshed_at", "counts", "reboot_required", "truncated", "packages"],
+      "properties": {
+        "action": { "const": "scan" },
+        "status": { "const": "ok" },
+        "backend": { "$ref": "#/$defs/backend" },
+        "error": { "type": "null" },
+        "metadata_refreshed_at": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/time" }] },
+        "reboot_required": { "enum": [true, null] },
+        "reboot_source": { "enum": ["/run/reboot-required", null] },
+        "counts": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["updates", "security_marked", "unclassified"],
+          "properties": {
+            "updates": { "$ref": "#/$defs/count" },
+            "security_marked": { "$ref": "#/$defs/count" },
+            "unclassified": { "$ref": "#/$defs/count" }
+          }
+        },
+        "truncated": { "type": "boolean" },
+        "packages": { "type": "array", "items": { "$ref": "#/$defs/package" } }
+      },
+      "if": { "properties": { "reboot_required": { "const": true } } },
+      "then": {
+        "required": ["reboot_source"],
+        "properties": { "reboot_source": { "const": "/run/reboot-required" } }
+      },
+      "else": { "properties": { "reboot_source": { "type": "null" } } }
+    }
+  ],
+  "unevaluatedProperties": false,
+  "$defs": {
+    "time": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"
+    },
+    "backend": { "enum": ["apt", "aptcc", "dnf", "dnf5"] },
+    "count": { "type": "integer", "minimum": 0, "maximum": 2147483647 },
+    "atom": { "type": "string", "pattern": "^[A-Za-z0-9._+:~^%-]{1,512}$" },
+    "package": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "arch", "candidate", "installed", "classification", "evidence"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^([A-Za-z0-9._+:~^%-]{1,512};){3}[A-Za-z0-9._+:~^%/-]{0,512}$",
+          "not": { "pattern": "//" }
+        },
+        "name": { "$ref": "#/$defs/atom" },
+        "arch": { "$ref": "#/$defs/atom" },
+        "candidate": { "$ref": "#/$defs/atom" },
+        "installed": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/atom" } },
+        "classification": { "enum": ["security", "unknown"] },
+        "evidence": { "enum": ["packagekit.info.security", "packagekit.info.unmarked"] },
+        "restart": { "enum": [null, "none", "application", "session", "system", "security-session", "security-system"] }
+      },
+      "if": { "properties": { "classification": { "const": "security" } } },
+      "then": { "properties": { "evidence": { "const": "packagekit.info.security" } } },
+      "else": { "properties": { "evidence": { "const": "packagekit.info.unmarked" } } }
+    },
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message"],
+      "properties": {
+        "code": {
+          "enum": [
+            "GI_MISSING", "TYPELIB_MISSING", "BUS_UNAVAILABLE", "SERVICE_UNAVAILABLE",
+            "BACKEND_UNSUPPORTED", "QUERY_UNSUPPORTED", "NOT_AUTHORIZED", "TRANSACTION_FAILED",
+            "PACKAGE_INVALID", "TIMEOUT", "INTERNAL_ERROR", "INVALID_ACTION"
+          ]
+        },
+        "message": { "type": "string", "maxLength": 256 }
+      }
+    }
+  }
+}

@@ -1,0 +1,176 @@
+'use strict'
+
+// PATCHKIT/1. Never pass agent output, exception text or error.message to the UI.
+const BACKENDS = ['apt', 'aptcc', 'dnf', 'dnf5']
+const ERRORS = [
+  'GI_MISSING',
+  'TYPELIB_MISSING',
+  'BUS_UNAVAILABLE',
+  'SERVICE_UNAVAILABLE',
+  'BACKEND_UNSUPPORTED',
+  'QUERY_UNSUPPORTED',
+  'NOT_AUTHORIZED',
+  'TRANSACTION_FAILED',
+  'PACKAGE_INVALID',
+  'TIMEOUT',
+  'INTERNAL_ERROR',
+  'INVALID_ACTION',
+]
+const RESTART = [null, 'none', 'application', 'session', 'system', 'security-session', 'security-system']
+const BASE = ['schema', 'collector_version', 'action', 'status', 'backend', 'collected_at', 'error']
+
+function check(valid, code) {
+  if (!valid) throw new Error(code || 'INVALID_RESULT')
+}
+
+function fields(obj, required, optional) {
+  check(obj !== null && typeof obj === 'object' && !Array.isArray(obj))
+  const keys = Object.keys(obj)
+  check(required.every((key) => keys.indexOf(key) >= 0))
+  check(keys.every((key) => required.indexOf(key) >= 0 || key === optional))
+}
+
+function timestamp(value) {
+  check(typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(value))
+  const date = new Date(value)
+  check(!isNaN(date.getTime()) && date.toISOString() === value.slice(0, -1) + '.000Z')
+}
+
+function atom(value) {
+  return typeof value === 'string' && /^[A-Za-z0-9._+:~^%-]{1,512}$/.test(value)
+}
+
+function validatePackage(pkg, seen) {
+  fields(pkg, ['id', 'name', 'arch', 'candidate', 'installed', 'classification', 'evidence'], 'restart')
+  check(typeof pkg.id === 'string' && atom(pkg.name) && atom(pkg.arch) && atom(pkg.candidate))
+  const parts = pkg.id.split(';')
+  check(parts.length === 4 && parts[0] === pkg.name && parts[1] === pkg.candidate && parts[2] === pkg.arch)
+  check(/^[A-Za-z0-9._+:~^%/-]{0,512}$/.test(parts[3]) && parts[3].indexOf('//') < 0)
+  check(!seen.has(pkg.id))
+  seen.add(pkg.id)
+  check(Array.isArray(pkg.installed) && pkg.installed.every(atom))
+  check(new Set(pkg.installed).size === pkg.installed.length)
+  check(pkg.restart === undefined || RESTART.indexOf(pkg.restart) >= 0)
+  check(
+    (pkg.classification === 'security' && pkg.evidence === 'packagekit.info.security') ||
+      (pkg.classification === 'unknown' && pkg.evidence === 'packagekit.info.unmarked')
+  )
+}
+
+function validateScan(data) {
+  fields(
+    data,
+    BASE.concat(['metadata_refreshed_at', 'counts', 'reboot_required', 'truncated', 'packages']),
+    'reboot_source'
+  )
+  if (data.metadata_refreshed_at !== null) timestamp(data.metadata_refreshed_at)
+  check(
+    (data.reboot_required === true && data.reboot_source === '/run/reboot-required') ||
+      (data.reboot_required === null && data.reboot_source == null)
+  )
+  check(typeof data.truncated === 'boolean' && Array.isArray(data.packages))
+  const counts = data.counts
+  fields(counts, ['updates', 'security_marked', 'unclassified'])
+  for (const key of Object.keys(counts)) {
+    check(Number.isInteger(counts[key]) && counts[key] >= 0 && counts[key] <= 2147483647)
+  }
+  check(counts.updates === counts.security_marked + counts.unclassified)
+  const length = data.packages.length
+  check(data.truncated ? length < counts.updates : length === counts.updates)
+  const seen = new Set()
+  let marked = 0
+  for (const pkg of data.packages) {
+    validatePackage(pkg, seen)
+    if (pkg.classification === 'security') marked++
+  }
+  // For truncated results each visible subtotal must fit its declared total.
+  check(marked <= counts.security_marked && length - marked <= counts.unclassified)
+}
+
+function validateDoctor(data) {
+  fields(data, BASE.concat(['packagekit_version', 'capabilities']))
+  check(
+    typeof data.packagekit_version === 'string' &&
+      /^\d{1,10}\.\d{1,10}\.\d{1,10}$/.test(data.packagekit_version)
+  )
+  const caps = data.capabilities
+  fields(caps, ['query', 'refresh', 'detail', 'simulate', 'install'])
+  check(caps.query === true && (typeof caps.detail === 'boolean' || caps.detail === 'unknown'))
+  check(caps.refresh === 'unknown' && caps.simulate === 'unknown' && caps.install === 'unknown')
+}
+
+function countKeys(value) {
+  if (!value || typeof value !== 'object') return 0
+  const keys = Object.keys(value)
+  let count = Array.isArray(value) ? 0 : keys.length
+  for (const key of keys) count += countKeys(value[key])
+  return count
+}
+
+// Bound nesting before JSON.parse and reject duplicate keys, even escaped ones.
+function decode(source) {
+  let quoted = false,
+    depth = 0,
+    members = 0
+  for (let i = 0; i < source.length; i++) {
+    const c = source[i]
+    if (quoted && c === '\\') i++
+    else if (c === '"') quoted = !quoted
+    else if (!quoted) {
+      if (c === '{' || c === '[') check(++depth <= 4)
+      if (c === '}' || c === ']') depth--
+      if (c === ':') members++
+    }
+  }
+  let data
+  try {
+    data = JSON.parse(source)
+  } catch (_) {
+    throw new Error('INVALID_RESULT')
+  }
+  check(data && typeof data === 'object' && countKeys(data) === members)
+  return data
+}
+
+function parse(output, exitCode, action) {
+  check(action === 'scan' || action === 'doctor', 'ACTION_MISMATCH')
+  check(Number.isInteger(exitCode), 'EXIT_MISMATCH')
+  check(typeof output === 'string', 'MISSING_RESULT')
+  check(output.length <= 65536, 'OUTPUT_TOO_LARGE')
+  if (/[^\x00-\x7f]/.test(output)) {
+    let size
+    try {
+      size = encodeURIComponent(output).replace(/%../g, '_').length
+    } catch (_) {
+      throw new Error('INVALID_RESULT')
+    }
+    check(size <= 65536, 'OUTPUT_TOO_LARGE')
+  }
+  if (exitCode === -1 && output.trim() === 'Remote control is disabled.') {
+    throw new Error('REMOTE_DISABLED')
+  }
+  const frames = output.split(/\r?\n/).filter((line) => line.indexOf('PATCHKIT/') === 0)
+  check(frames.length, exitCode === 0 ? 'MISSING_RESULT' : 'START_FAILED')
+  check(frames.length === 1, 'DUPLICATE_RESULT')
+  check(frames[0].indexOf('PATCHKIT/1 ') === 0, 'UNSUPPORTED_PROTOCOL')
+  const data = decode(frames[0].slice('PATCHKIT/1 '.length))
+  check(data.schema === 1 && data.collector_version === '0.1.0', 'UNSUPPORTED_PROTOCOL')
+  check(data.action === action, 'ACTION_MISMATCH')
+  timestamp(data.collected_at)
+  if (data.status === 'error') {
+    check(exitCode !== 0, 'EXIT_MISMATCH')
+    fields(data, BASE)
+    check(data.backend === null || BACKENDS.indexOf(data.backend) >= 0)
+    fields(data.error, ['code', 'message'])
+    check(ERRORS.indexOf(data.error.code) >= 0)
+    check(typeof data.error.message === 'string' && data.error.message.length <= 256)
+    throw new Error(data.error.code)
+  }
+  check(exitCode === 0, 'EXIT_MISMATCH')
+  check(data.status === 'ok' && data.error === null && BACKENDS.indexOf(data.backend) >= 0)
+  if (action === 'scan') validateScan(data)
+  else validateDoctor(data)
+  return data
+}
+
+module.exports = { parse }

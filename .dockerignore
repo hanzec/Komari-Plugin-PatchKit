@@ -1,0 +1,7 @@
+**
+!collector/
+!collector/*.py
+!tools/
+!tools/patchkit.spec
+!tools/requirements-build.txt
+!tools/Dockerfile

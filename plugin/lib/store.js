@@ -1,0 +1,135 @@
+'use strict'
+const fs = require('fs')
+const path = require('path')
+const { uuid, runId, taskId } = require('./identity')
+const { parse } = require('./protocol')
+
+function validRun(run, id) {
+  return (
+    run.id === id &&
+    runId(id) &&
+    uuid(run.actor) &&
+    ['doctor', 'scan'].includes(run.action) &&
+    ['manual', 'schedule'].includes(run.source) &&
+    Number.isFinite(run.created) &&
+    Array.isArray(run.entries) &&
+    run.entries.length > 0 &&
+    run.entries.every(
+      (e) =>
+        uuid(e.uuid) &&
+        ['pending', 'sending', 'waiting', 'success', 'skipped', 'failed', 'unknown', 'timeout'].includes(
+          e.status
+        ) &&
+        (e.task_id === null || taskId(e.task_id)) &&
+        (!['sending', 'waiting'].includes(e.status) || Number.isFinite(e.deadline)) &&
+        (e.status !== 'waiting' || taskId(e.task_id))
+    )
+  )
+}
+
+function store(root, now) {
+  const file = (name) => path.join(root, name)
+  const nodeFile = (id, name) => {
+    if (!uuid(id) || !(runId(name) || name === 'latest' || name === 'doctor')) throw new Error('Invalid key')
+    return 'nodes/' + id + '/' + name + '.json'
+  }
+  for (const dir of ['runs', 'nodes', 'audit']) fs.mkdirSync(file(dir), { recursive: true })
+
+  // Writes are synchronous on Komari's single plugin event loop. No awaits
+  // between reading current state, committing a transition and releasing a lock.
+  function write(name, data) {
+    const dest = file(name)
+    fs.writeFileSync(dest + '.tmp', JSON.stringify({ version: 1, data }), 'utf8')
+    fs.renameSync(dest + '.tmp', dest)
+  }
+  function read(name, valid) {
+    const dest = file(name)
+    if (!fs.existsSync(dest)) return null
+    const raw = fs.readFileSync(dest, 'utf8')
+    try {
+      const doc = JSON.parse(raw)
+      if (doc.version === 1 && valid(doc.data)) return doc.data
+    } catch (_) {
+      /* quarantine below */
+    }
+    fs.renameSync(dest, dest + '.corrupt-' + now())
+    console.error('PatchKit: 已隔离损坏或不兼容的文件 ' + name)
+    return null
+  }
+  function audit(event, fields) {
+    const at = new Date(now()).toISOString()
+    const line = JSON.stringify(Object.assign({ version: 1, at, event }, fields))
+    fs.appendFileSync(file('audit/' + at.slice(0, 10) + '.jsonl'), line + '\n', 'utf8')
+  }
+  function snapshot(id, name) {
+    return read(nodeFile(id, name), (data) => {
+      if (
+        data.uuid !== id ||
+        !runId(data.id) ||
+        (runId(name) && data.id !== name) ||
+        !Number.isFinite(data.received)
+      )
+        return false
+      parse('PATCHKIT/1 ' + JSON.stringify(data.payload), 0, name === 'doctor' ? 'doctor' : 'scan')
+      return true
+    })
+  }
+  function saveSnapshot(id, run, payload, received) {
+    const name = run.action === 'scan' ? 'latest' : 'doctor'
+    const prev = snapshot(id, name)
+    const snap = { uuid: id, id: run.id, received, payload }
+    fs.mkdirSync(file('nodes/' + id), { recursive: true })
+    if (name === 'latest') write(nodeFile(id, run.id), snap)
+    if (!prev || prev.id <= run.id) write(nodeFile(id, name), snap)
+    return snap
+  }
+  function runs() {
+    const result = []
+    for (const name of fs.readdirSync(file('runs')).sort()) {
+      if (!/^\d{16}\.json$/.test(name)) continue
+      const r = read('runs/' + name, (run) => validRun(run, name.slice(0, 16)))
+      if (r) result.push(r)
+    }
+    return result
+  }
+  function save(run) {
+    if (!validRun(run, run.id)) throw new Error('Invalid run')
+    write('runs/' + run.id + '.json', run)
+  }
+  function remove(run) {
+    for (const e of run.entries) {
+      const snap = file(nodeFile(e.uuid, run.id))
+      if (fs.existsSync(snap)) fs.unlinkSync(snap)
+    }
+    fs.unlinkSync(file('runs/' + run.id + '.json'))
+  }
+  function pruneAudit(before) {
+    for (const name of fs.readdirSync(file('audit'))) {
+      if (/^\d{4}-\d{2}-\d{2}\.jsonl$/.test(name) && name.slice(0, 10) < before) {
+        fs.unlinkSync(file('audit/' + name))
+      }
+    }
+  }
+  function schedules() {
+    return (
+      read('schedule.json', (data) =>
+        Object.keys(data).every(
+          (key) => uuid(key) && uuid(data[key].actor) && Number.isFinite(data[key].next)
+        )
+      ) || {}
+    )
+  }
+  return {
+    runs,
+    save,
+    remove,
+    snapshot,
+    saveSnapshot,
+    audit,
+    pruneAudit,
+    schedules,
+    saveSchedules: (data) => write('schedule.json', data),
+  }
+}
+
+module.exports = { store }
