@@ -10,74 +10,118 @@
 </head>
 <body>
   <main>
-    <header class="line">
-      <svg class="logo" viewBox="0 0 40 40" aria-hidden="true">
-        <path d="M20 3 35 11 20 19 5 11Z" fill="currentColor" opacity=".2"/>
-        <path d="M20 3 35 11 20 19 5 11ZM5 11V28L20 37V19M12.5 7 27.5 15M35 11V18M26 28l4 4 7-9"/>
-      </svg>
-      <div>
-        <h1>补丁管理</h1>
-        <p class="meta">PatchKit v0.1 · 更新盘点</p>
+    <header class="pageHead">
+      <div class="brand">
+        <span class="logoMark" aria-hidden="true">
+          <svg class="logo" viewBox="0 0 40 40">
+            <path d="M20 3 35 11 20 19 5 11Z" fill="currentColor" opacity=".18"/>
+            <path d="M20 3 35 11 20 19 5 11ZM5 11V28L20 37V19M12.5 7 27.5 15M35 11V18M26 28l4 4 7-9"/>
+          </svg>
+        </span>
+        <div class="brandText">
+          <h1>补丁管理</h1>
+          <p class="meta">PatchKit · 更新盘点</p>
+        </div>
       </div>
-      <span class="push meta" id="refreshed"></span>
-      <button id="refresh" title="仅刷新列表，不下发任务">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 4v6h-6M3 20v-6h6M21 10a9 9 0 0 0-17-2M3 14a9 9 0 0 0 17 2"/></svg>
-        刷新列表
-      </button>
+      <div class="line headMeta">
+        <span class="meta liveState" id="refreshed"><span class="liveDot" aria-hidden="true"></span><span id="refreshedText"></span></span>
+        <button id="refresh" type="button" title="仅刷新列表，不下发任务">
+          <svg class="refreshIcon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 4v6h-6M3 20v-6h6M21 10a9 9 0 0 0-17-2M3 14a9 9 0 0 0 17 2"/></svg>
+          刷新列表
+        </button>
+      </div>
     </header>
     <div id="warning" role="alert" class="notice bad" hidden></div>
     <div id="submitError" role="alert" class="notice line bad" hidden></div>
     <section class="metrics" aria-label="按状态筛选节点">
-      <button data-filter="all" class="blue" disabled>
-        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.5M7 17.5h.5"/></svg>
-        全部节点<strong>—</strong>
+      <button type="button" data-filter="all" class="blue" aria-pressed="true" disabled>
+        <div class="metricTop">
+          <span class="metricLabel">全部节点</span>
+          <span class="metricIcon" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.5M7 17.5h.5"/></svg>
+          </span>
+        </div>
+        <strong class="metricValue">—</strong>
+        <span class="metricSub" hidden></span>
       </button>
-      <button data-filter="error" class="bad" disabled>
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4a2.3 2.3 0 0 1 4 0l8 14a2 2 0 0 1-2 3H4a2 2 0 0 1-2-3ZM12 9v5M12 17v.2"/></svg>
-        任务异常<strong>—</strong>
+      <button type="button" data-filter="error" class="bad" aria-pressed="false" disabled>
+        <div class="metricTop">
+          <span class="metricLabel">任务异常</span>
+          <span class="metricIcon" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="M10 4a2.3 2.3 0 0 1 4 0l8 14a2 2 0 0 1-2 3H4a2 2 0 0 1-2-3ZM12 9v5M12 17v.2"/></svg>
+          </span>
+        </div>
+        <strong class="metricValue">—</strong>
+        <span class="metricSub" hidden></span>
       </button>
-      <button data-filter="stale" class="warn" disabled>
-        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M12 6v6l4 2"/></svg>
-        采集过期<strong>—</strong>
+      <button type="button" data-filter="stale" class="warn" aria-pressed="false" disabled>
+        <div class="metricTop">
+          <span class="metricLabel">采集过期</span>
+          <span class="metricIcon" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M12 6v6l4 2"/></svg>
+          </span>
+        </div>
+        <strong class="metricValue">—</strong>
+        <span class="metricSub" hidden></span>
       </button>
-      <button data-filter="security" class="purple" disabled>
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3.5 5v6q0 7 8.5 11 8.5-4 8.5-11V5ZM12 7v5M12 16v.1"/></svg>
-        有安全更新<strong>—</strong>
+      <button type="button" data-filter="security" class="purple" aria-pressed="false" disabled>
+        <div class="metricTop">
+          <span class="metricLabel">有安全更新</span>
+          <span class="metricIcon" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="M12 2 3.5 5v6q0 7 8.5 11 8.5-4 8.5-11V5ZM12 7v5M12 16v.1"/></svg>
+          </span>
+        </div>
+        <strong class="metricValue">—</strong>
+        <span class="metricSub" hidden></span>
       </button>
     </section>
-    <div id="progress" class="notice line blue" hidden>
-      <span id="progressText" role="status"></span>
-      <button class="link push" id="results">查看进度</button>
-      <button class="link" id="dismiss">收起</button>
+    <div id="progress" class="notice progressBanner blue" hidden>
+      <div class="line progressTop">
+        <span id="progressIcon" class="noticeIcon" aria-hidden="true"></span>
+        <span id="progressText" role="status"></span>
+        <div class="line progressActions push">
+          <button type="button" class="link" id="results">查看进度</button>
+          <button type="button" class="link" id="dismiss">收起</button>
+        </div>
+      </div>
+      <div id="progressBar" class="progressBar" aria-hidden="true" hidden></div>
     </div>
     <section class="panel" aria-labelledby="listTitle">
-      <div class="line toolbar">
-        <h2 id="listTitle">节点清单</h2>
-        <span id="selection" class="meta" role="status">请先勾选节点</span>
-        <button class="link" id="clear" hidden>清空</button>
+      <div class="line toolbar" id="toolbar">
+        <div class="line titleMeta">
+          <h2 id="listTitle">节点清单</h2>
+          <span class="selectionState" id="selectionState">
+            <span id="selection" role="status">请先勾选节点</span>
+            <button type="button" class="link" id="clear" hidden>清空</button>
+          </span>
+        </div>
         <div class="line actions push">
-          <button id="deploy" aria-haspopup="dialog" aria-controls="drawer" disabled>
+          <div class="actionGroup">
+            <button type="button" id="schedule" disabled>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4M17 3v4M3 10h18M7 15h3M14 15h3"/></svg>
+              定时扫描
+            </button>
+            <button type="button" id="doctor" disabled>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM5 12h3l2-4 4 8 2-4h3"/></svg>
+              节点自检
+            </button>
+            <button type="button" class="primary" id="scan" disabled>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8V5a2 2 0 0 1 2-2h3M16 3h3a2 2 0 0 1 2 2v3M21 16v3a2 2 0 0 1-2 2h-3M8 21H5a2 2 0 0 1-2-2v-3M2 12h20"/></svg>
+              检查更新
+            </button>
+          </div>
+          <span class="actionDivider" aria-hidden="true"></span>
+          <button type="button" id="deploy" class="deployBtn" aria-haspopup="dialog" aria-controls="drawer" disabled>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12M7 10l5 5 5-5M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4"/></svg>
             安装采集器
-          </button>
-          <button id="schedule" disabled>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4M17 3v4M3 10h18M7 15h3M14 15h3"/></svg>
-            定时扫描
-          </button>
-          <button id="doctor" disabled>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM5 12h3l2-4 4 8 2-4h3"/></svg>
-            节点自检
-          </button>
-          <button class="primary" id="scan" disabled>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 8V5a2 2 0 0 1 2-2h3M16 3h3a2 2 0 0 1 2 2v3M21 16v3a2 2 0 0 1-2 2h-3M8 21H5a2 2 0 0 1-2-2v-3M2 12h20"/></svg>
-            检查更新
           </button>
         </div>
       </div>
       <div class="line filters">
-        <label class="search">
+        <label class="search" id="searchWrap">
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
-          <input id="search" type="search" placeholder="搜索节点名称或 UUID" aria-label="搜索节点名称或 UUID">
+          <input id="search" type="search" placeholder="搜索节点名称或 UUID" aria-label="搜索节点名称或 UUID" autocomplete="off">
+          <kbd class="searchHint" aria-hidden="true">/</kbd>
         </label>
         <select id="group" aria-label="按分组筛选"><option value="">全部分组</option></select>
         <select id="status" aria-label="按状态筛选">
@@ -90,32 +134,53 @@
           <option value="scheduled">定时扫描</option>
           <option value="offline">离线</option>
         </select>
+        <button type="button" class="link resetBtn" id="resetFilters" hidden>重置筛选</button>
         <select id="sort" class="push" aria-label="节点排序">
           <option value="priority">异常优先</option>
           <option value="updates">更新数从多到少</option>
           <option value="name">节点名称升序</option>
         </select>
       </div>
-      <table id="nodes" aria-labelledby="listTitle">
-        <thead><tr>
-          <th class="check"><label><input id="all" type="checkbox" aria-label="全选本页" disabled><span>全选本页</span></label></th>
-          <th>节点</th><th>后端</th><th>可更新</th><th>已标记安全</th><th>需重启</th><th>最近扫描成功</th><th>本次状态</th><th aria-label="查看详情"></th>
-        </tr></thead>
-        <tbody id="rows"></tbody>
-      </table>
-      <div id="empty" role="status">正在读取节点…</div>
+      <div class="tableWrap">
+        <table id="nodes" aria-labelledby="listTitle">
+          <thead><tr>
+            <th class="check"><label><input id="all" type="checkbox" aria-label="全选本页" disabled><span>全选本页</span></label></th>
+            <th class="sortable" aria-sort="none"><button type="button" class="sortBtn" data-sort="name">节点<svg class="sortIcon" viewBox="0 0 16 16" aria-hidden="true"><path d="m5 6 3-3 3 3M5 10l3 3 3-3"/></svg></button></th>
+            <th>后端</th>
+            <th class="num sortable" aria-sort="none"><button type="button" class="sortBtn" data-sort="updates">可更新<svg class="sortIcon" viewBox="0 0 16 16" aria-hidden="true"><path d="m5 6 3-3 3 3M5 10l3 3 3-3"/></svg></button></th>
+            <th class="num">已标记安全</th>
+            <th>需重启</th>
+            <th>最近扫描成功</th>
+            <th>本次状态</th>
+            <th class="arrowCol" aria-label="查看详情"></th>
+          </tr></thead>
+          <tbody id="rows">
+            <tr class="skelRow" aria-hidden="true"><td></td><td colspan="8"><div class="skelBar w40"></div><div class="skelBar w20 sm"></div></td></tr>
+            <tr class="skelRow" aria-hidden="true"><td></td><td colspan="8"><div class="skelBar w32"></div><div class="skelBar w16 sm"></div></td></tr>
+            <tr class="skelRow" aria-hidden="true"><td></td><td colspan="8"><div class="skelBar w36"></div><div class="skelBar w24 sm"></div></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div id="empty" role="status" hidden></div>
       <div class="line footer" id="pagination"></div>
     </section>
-    <p class="meta footnote">统计取自各节点最近一次成功扫描。安全标记由发行版后端提供，未标记的包仍可能包含安全修复。</p>
+    <p class="meta footnote">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M12 10.5v5.5M12 7.5v.2"/></svg>
+      <span>统计取自各节点最近一次成功扫描。安全标记由发行版后端提供，未标记的包仍可能包含安全修复。</span>
+    </p>
   </main>
   <dialog id="drawer" aria-labelledby="title">
     <div class="line drawerHead">
-      <h2 id="title"></h2>
-      <button class="push icon" id="close" aria-label="关闭" autofocus>
+      <div class="drawerTitleWrap">
+        <h2 id="title"></h2>
+        <p class="meta" id="drawerSub" hidden></p>
+      </div>
+      <button type="button" class="push icon" id="close" aria-label="关闭" autofocus>
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
       </button>
     </div>
     <div id="body"></div>
+    <div id="drawerFoot" class="line drawerFoot" hidden></div>
   </dialog>
 </body>
 </html>
