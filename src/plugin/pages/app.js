@@ -9,7 +9,7 @@ let inventory = [],
   page = 1,
   csrf,
   posting = false
-let policy
+let policy, workerDownloadUrl
 let batch,
   timer,
   refreshId = 0,
@@ -37,14 +37,15 @@ const errors = {
   DEPLOY_UNAVAILABLE: '当前插件缺少配套采集器的构建信息，请使用 GitHub Release 中的插件包。',
   DEPLOY_UNSUPPORTED: '仅支持在 Linux amd64 节点上安装采集器。',
   DEPLOY_PERMISSION: '请检查 Komari Agent 的 root 权限、安装目录的所有者和写入权限。',
-  DEPLOY_DOWNLOAD: '下载采集器失败，请确认节点已安装 curl 且能访问 GitHub Release。',
+  DEPLOY_INVALID_PREFIX: '下载地址无效。请在插件设置中填写有效的 HTTPS 下载目录，或清空「Worker 二进制下载地址前缀」以恢复默认值。',
+  DEPLOY_DOWNLOAD: '下载采集器失败，请确认节点已安装 curl，并能访问配置的下载地址和对应版本文件。',
   DEPLOY_CHECKSUM: '采集器未通过 SHA-256 校验，已停止安装。',
-  DEPLOY_FAILED: '采集器安装失败，请检查节点运行库、目标目录和磁盘空间。',
-  START_FAILED: '采集器未正常启动，请检查架构、运行库、采集器路径及执行权限。',
+  DEPLOY_FAILED: '采集器安装失败，请检查节点架构、目标目录和磁盘空间。',
+  START_FAILED: '采集器未能启动。请先勾选节点并点击「安装采集器」，或检查安装路径和执行权限。',
   GI_MISSING: '旧版采集器无法加载 PyGObject，请升级为原生采集器。',
   TYPELIB_MISSING: '旧版采集器缺少 PackageKitGlib 类型库，请升级为原生采集器。',
-  BUS_UNAVAILABLE: '无法连接系统 D-Bus。',
-  SERVICE_UNAVAILABLE: 'PackageKit 服务不可用。',
+  BUS_UNAVAILABLE: '无法连接系统 D-Bus，请检查节点上的系统总线和 Agent 的访问权限。',
+  SERVICE_UNAVAILABLE: '无法读取 PackageKit 服务状态，请确认节点已安装 PackageKit，且系统 D-Bus 能激活该服务。',
   BACKEND_UNSUPPORTED: '暂不支持当前 PackageKit 后端。',
   QUERY_UNSUPPORTED: '当前后端不支持查询更新。',
   NOT_AUTHORIZED: 'PackageKit 拒绝了 Agent 的请求。',
@@ -53,7 +54,7 @@ const errors = {
   TIMEOUT: '采集器执行超时。',
   INTERNAL_ERROR: '采集器发生内部错误。',
   INVALID_ACTION: '采集器不支持此操作。',
-  OUTPUT_TOO_LARGE: '回包超过 64 KiB。',
+  OUTPUT_TOO_LARGE: '回包超过任务的大小上限，请检查节点输出及插件设置中的「单节点回包上限」。',
   MISSING_RESULT: '没有收到有效的采集结果。',
   DUPLICATE_RESULT: '收到重复结果。',
   UNSUPPORTED_PROTOCOL: '采集器或协议版本不兼容。',
@@ -268,6 +269,7 @@ async function refresh() {
     if (id !== refreshId) return
     inventory = data.nodes
     policy = data.policy
+    workerDownloadUrl = data.workerDownloadUrl
     csrf = data.csrf
     const group = $('group').value
     const groups = [...new Set(inventory.map((n) => n.group))].sort()
@@ -398,6 +400,11 @@ function showDeployment() {
   // Freeze the exact targets shown here, even if a background refresh reorders the list.
   const targets = inventory.filter((n) => selected.has(n.uuid))
   if (!targets.length || posting || !csrf) return
+  const url = workerDownloadUrl
+  if (!url) {
+    drawer(actionNames.deploy, el('p', 'notice warn', errors.DEPLOY_INVALID_PREFIX))
+    return
+  }
   const list = el('ul', 'schedule deployTargets')
   for (const n of targets) {
     const state = n.online === false ? '离线，将跳过' : n.online ? '在线' : '连接未知'
@@ -405,6 +412,7 @@ function showDeployment() {
   }
   const cancel = button('取消', () => $('drawer').close(), 'push')
   const confirm = button('确认安装', () => {
+    if (url !== workerDownloadUrl) return showDeployment()
     cancel.disabled = true
     confirm.disabled = true
     confirm.textContent = '正在提交…'
@@ -412,12 +420,14 @@ function showDeployment() {
   }, 'primary')
   drawer(
     actionNames.deploy,
-    el('p', '', 'Komari Agent 将从 GitHub Release 下载与本插件配套的 Linux amd64 采集器，校验 SHA-256 后写入以下路径。'),
+    el('p', '', 'Komari Agent 将从以下地址下载 Linux amd64 采集器。'),
+    el('code', 'notice', url),
+    el('p', '', '校验 SHA-256 和版本号后，采集器将安装到以下路径。'),
     el('div', 'notice warn',
       el('code', 'deployPath', '/opt/komari/patchkit/patchkit'),
       'Agent 需要 root 权限。此路径下已有的采集器会被替换。'
     ),
-    el('p', '', '仅安装采集器，不安装依赖，也不更新系统软件包。安装后请运行「节点自检」。'),
+    el('p', '', '此操作仅安装采集器。查询更新还需要节点提供系统 D-Bus 和 PackageKit 服务。安装后请运行「节点自检」。'),
     el('h3', 'deployTitle', '目标节点 · ' + targets.length + ' 台'),
     list,
     el('div', 'line', cancel, confirm)
@@ -601,7 +611,7 @@ function showNode(n) {
       )
       if (s.truncated)
         content.append(
-          el('p', 'notice warn', '清单超过 64 KiB，明细已截断。统计包含全部更新，筛选仅覆盖已返回的包。')
+          el('p', 'notice warn', '清单达到回包上限，明细已截断。统计包含全部更新，筛选仅覆盖已返回的包。可在插件设置中提高上限后重新扫描。')
         )
       const select = el('select', 'push')
       select.setAttribute('aria-label', '按安全标记筛选软件包')

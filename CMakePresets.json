@@ -4,13 +4,14 @@
   "configurePresets": [
     {
       "name": "release",
-      "displayName": "Linux native collector and Komari plugin",
+      "displayName": "Static Linux musl collector and Komari plugin",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build",
       "toolchainFile": "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
         "PATCHKIT_BUILD_COLLECTOR": "ON",
+        "PATCHKIT_STATIC_MUSL": "ON",
         "VCPKG_MANIFEST_INSTALL": "ON"
       }
     },

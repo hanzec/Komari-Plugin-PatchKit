@@ -1,0 +1,21 @@
+# 插件与任务
+
+按[插件指南](../../../../src/plugin/AGENTS.md)定位模块。以下 `lib/` 和 `pages/` 相对 `src/plugin/`，其余路径相对仓库根目录。
+
+## 从设置到执行
+
+1. 在 `src/plugin/komari-plugin.json` 核对托管字段的键、类型、默认值和帮助。保存后 Komari 会重载插件。表单读写通过宿主管理，`lib/engine.js` 的 `ready()` 首次读取配置。
+2. 区分全局策略和在途任务必须保持的值。会改变远程命令或解析条件的设置，在 `enqueue()` 固定到批次，在 `lib/store.js` 处理旧记录缺字段的情况。派发与轮询都使用 `commandFor()`。
+3. 页面需要的数据从 `lib/api.ts` 显式投影，核对 `contracts.d.ts`、`host.d.ts` 和 `pages/app.js`。浏览器只收到展示需要的字段。验证保存重载、刷新、无效值和默认值恢复。
+4. 出现 `TASK_MISMATCH` 时，将原生任务的 ID、完整命令、目标节点和结果归属与原批次逐项比较。等待中的任务继续轮询，发送中丢失 ID 的任务保留不确定状态。先核实实际执行结果再决定是否重试。
+
+## 远程安装
+
+- 从 `workerDownloadPrefix` 沿 `lib/download.js`、`cmake/Deployment.cmake`、`src/plugin/deploy.sh.in` 追到 Agent 的 curl 参数。默认前缀取自清单，版本路径由构建生成。管理页显示 `GET /nodes` 的 `workerDownloadUrl`。`POST /deployments` 仅提交目标和确认标志。
+- 配置写入、批次读盘和命令构造都需考虑数据来源。无效前缀只阻止安装。命令保存在宿主任务历史中，不能带入凭据。切换镜像时保留 HTTPS、固定版本、内嵌摘要和原子替换。
+- 区分两种排队状态。插件内的 `pending` 尚未派发，宿主返回 `queued_clients` 时已有任务 ID，插件按 `waiting` 轮询。两者都沿用提交时的前缀。回归时在 [双节点用例](../../../../tests/plugin.test.js) 中查找 `queued and in-flight downloads`，核对重载前后两个节点和新批次的实际命令。
+- 用 `tests/plugin.test.js` 覆盖旧批次、已下发与排队节点、错误配置、未授权请求和页面刷新后的预览。排查下载错误时按[部署说明](../../../../doc/deployment.md)区分缺少构建摘要、网络或证书不可达、文件校验失败和采集器自检失败。
+
+## 快照与页面
+
+用节点 UUID 和快照 ID 跟踪原生结果、`saveSnapshot()`、历史分页与筛选。旧成功结果仍可查看时，页面也应显示最新失败原因。清单截断时区分完整计数与可见行数。管理页面确认对话框要列出实际目标，异步刷新不能在用户不知情时切换目标或下载源。

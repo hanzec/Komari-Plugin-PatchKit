@@ -2,14 +2,26 @@
 
 const { inventory, taskId, fail } = require('./identity')
 const { store } = require('./store')
-const { parse } = require('./protocol')
+const { parse, MIN_OUTPUT_KIB, MAX_OUTPUT_KIB, DEFAULT_OUTPUT_KIB } = require('./protocol')
 const deployment = require('./deployment')
+const { workerPrefix, workerCommand } = require('./download')
 
 const COMMANDS = {
   scan: '/opt/komari/patchkit/patchkit scan',
   doctor: '/opt/komari/patchkit/patchkit doctor',
-  deploy: deployment.command,
 }
+
+function commandFor(run) {
+  if (run.action === 'deploy') return workerCommand(run.workerDownloadPrefix)
+  const command = COMMANDS[run.action]
+  // Runs saved by the previous plugin used the unprefixed command. Preserve
+  // their exact identity when polling. Older collectors ignore this variable.
+  if (run.maxOutputKiB === undefined) return command
+  const size = run.maxOutputKiB
+  if (!Number.isInteger(size) || size < MIN_OUTPUT_KIB || size > MAX_OUTPUT_KIB) fail(400, 'INVALID_REQUEST')
+  return 'PATCHKIT_MAX_OUTPUT_KIB=' + size + ' ' + command
+}
+
 const HOUR = 3600000
 const POLL = [2000, 5000, 10000, 15000]
 const iso = (t) => (t == null ? null : new Date(t).toISOString())
@@ -26,6 +38,7 @@ function policy(config) {
     intervalHours: bounded('intervalHours', 6, 1, 168),
     jitterMinutes: bounded('jitterMinutes', 15, 0, 60),
     concurrency: bounded('concurrency', 5, 1, 5),
+    maxOutputKiB: bounded('maxOutputKiB', DEFAULT_OUTPUT_KIB, MIN_OUTPUT_KIB, MAX_OUTPUT_KIB),
     staleHours: bounded('staleHours', 12, 1, 720),
     historyDays: bounded('historyDays', 30, 1, 365),
     auditDays: bounded('auditDays', 90, 1, 365),
@@ -90,7 +103,13 @@ function engine(server, root, clock) {
       }
       if (changed) db.saveSchedules(updated)
       schedule = updated
-      settings = { policy: next, origin: config.origin }
+      const prefix = workerPrefix(config.workerDownloadPrefix)
+      settings = {
+        policy: next,
+        origin: config.origin,
+        workerDownloadPrefix: prefix,
+        workerDownloadUrl: prefix === null ? null : prefix + deployment.assetPath,
+      }
     }
     return settings
   }
@@ -155,6 +174,7 @@ function engine(server, root, clock) {
     if (stopped) fail(503, 'RPC_UNAVAILABLE')
     if (action === 'deploy') {
       if (source !== 'manual') fail(400, 'INVALID_REQUEST')
+      if (!settings.workerDownloadPrefix) fail(503, 'DEPLOY_INVALID_PREFIX')
       if (!deployment.digest) fail(503, 'DEPLOY_UNAVAILABLE')
     } else if (action !== 'scan' && action !== 'doctor') fail(400, 'INVALID_REQUEST')
     const created = now()
@@ -175,7 +195,10 @@ function engine(server, root, clock) {
       }
     })
     const run = { id, action, actor, source, created, entries }
-    if (action === 'deploy') run.digest = deployment.digest
+    if (action === 'deploy') {
+      run.digest = deployment.digest
+      run.workerDownloadPrefix = settings.workerDownloadPrefix
+    } else run.maxOutputKiB = settings.policy.maxOutputKiB
     db.save(run)
     index(run)
     db.audit('submitted', { actor, source, action, run_id: id, nodes: ids })
@@ -239,7 +262,7 @@ function engine(server, root, clock) {
     try {
       task = await server.call('admin:exec', {
         clients: [e.uuid],
-        command: COMMANDS[run.action],
+        command: commandFor(run),
         wait_seconds: 0,
       })
     } catch (err) {
@@ -285,7 +308,7 @@ function engine(server, root, clock) {
     if (
       !task ||
       task.task_id !== e.task_id ||
-      task.command !== COMMANDS[run.action] ||
+      task.command !== commandFor(run) ||
       !Array.isArray(task.clients) ||
       task.clients.length !== 1 ||
       task.clients[0] !== e.uuid ||
@@ -323,7 +346,7 @@ function engine(server, root, clock) {
     }
     let payload
     try {
-      payload = parse(row.result, row.exit_code, run.action)
+      payload = parse(row.result, row.exit_code, run.action, run.maxOutputKiB ?? MIN_OUTPUT_KIB)
     } catch (err) {
       return finish(run, e, 'failed', /^[A-Z_]+$/.test(err.message) ? err.message : 'INVALID_RESULT')
     }

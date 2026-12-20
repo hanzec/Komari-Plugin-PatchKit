@@ -2,7 +2,8 @@
 const fs = require('fs')
 const path = require('path')
 const { uuid, runId, taskId } = require('./identity')
-const { parse } = require('./protocol')
+const { validStoredPrefix } = require('./download')
+const { validateSnapshot, MIN_OUTPUT_KIB, MAX_OUTPUT_KIB } = require('./protocol')
 
 function validRun(run, id) {
   return (
@@ -10,8 +11,11 @@ function validRun(run, id) {
     runId(id) &&
     uuid(run.actor) &&
     (['doctor', 'scan'].includes(run.action) ||
-      (run.action === 'deploy' && run.source === 'manual' && /^[0-9a-f]{64}$/.test(run.digest))) &&
+      (run.action === 'deploy' && run.source === 'manual' && /^[0-9a-f]{64}$/.test(run.digest) &&
+        validStoredPrefix(run.workerDownloadPrefix))) &&
     ['manual', 'schedule'].includes(run.source) &&
+    (run.maxOutputKiB === undefined ||
+      (Number.isInteger(run.maxOutputKiB) && run.maxOutputKiB >= MIN_OUTPUT_KIB && run.maxOutputKiB <= MAX_OUTPUT_KIB)) &&
     Number.isFinite(run.created) &&
     Array.isArray(run.entries) &&
     run.entries.length > 0 &&
@@ -71,7 +75,9 @@ function store(root, now) {
         !Number.isFinite(data.received)
       )
         return false
-      parse('PATCHKIT/1 ' + JSON.stringify(data.payload), 0, name === 'doctor' ? 'doctor' : 'scan')
+      // Expanded records on disk can be larger than the original compact wire
+      // frame, and the administrator can reduce the limit between scans.
+      validateSnapshot(data.payload, name === 'doctor' ? 'doctor' : 'scan')
       return true
     })
   }

@@ -8,9 +8,12 @@ const plugin = process.env.PATCHKIT_PLUGIN_DIR || path.resolve(__dirname, '../bu
 const { engine } = require(path.join(plugin, 'lib/engine'))
 const { routes } = require(path.join(plugin, 'lib/api'))
 const deployment = require(path.join(plugin, 'lib/deployment'))
-const apt = require('./fixtures/apt.json')
-const doctor = require('./fixtures/doctor.json')
-const error = require('./fixtures/error.json')
+const { workerPrefix, workerCommand } = require(path.join(plugin, 'lib/download'))
+const defaultPrefix = 'https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download'
+const mirror = 'https://worker.example.org:8443/komari/patchkit'
+const apt = require('../doc/examples/apt.json')
+const doctor = require('../doc/examples/doctor.json')
+const error = require('../doc/examples/error.json')
 const A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 const B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
 const USER = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
@@ -18,7 +21,7 @@ const principal = { type: 'user', user_uuid: USER, roles: ['admin'], is_api_key:
 const origin = 'https://monitor.example.org'
 const prefix = '/api/patchkit/v1'
 const body = { nodes: [A], action: 'scan' }
-const expectedCommand = (action) => `/opt/komari/patchkit/patchkit ${action}`
+const expectedCommand = (action, kib = 4096) => `PATCHKIT_MAX_OUTPUT_KIB=${kib} /opt/komari/patchkit/patchkit ${action}`
 
 function harness(t) {
   let ms = Date.parse('2026-01-01T00:00:00Z')
@@ -46,7 +49,11 @@ function harness(t) {
         const client = params.clients[0]
         assert.equal(params.wait_seconds, 0)
         assert.equal(params.clients.length, 1)
-        assert.ok(params.command && [expectedCommand('scan'), expectedCommand('doctor'), deployment.command].includes(params.command))
+        if (!deployment.command || !params.command.includes('PATCHKIT-DEPLOY/1')) {
+          assert.match(params.command, /^PATCHKIT_MAX_OUTPUT_KIB=[1-9]\d{1,3} \/opt\/komari\/patchkit\/patchkit (scan|doctor)$/)
+        } else {
+          assert.ok([deployment.command, deployment.command.replace(defaultPrefix, mirror)].includes(params.command))
+        }
         const task_id = String(tasks.length + 1).padStart(16, '0')
         tasks.push({
           command: params.command,
@@ -100,7 +107,7 @@ function harness(t) {
     Object.assign(task.results[0], {
       exit_code: exit,
       finished_at: new Date(ms).toISOString(),
-      result: typeof payload === 'string' ? payload : 'PATCHKIT/1 ' + JSON.stringify(payload) + '\n',
+      result: typeof payload === 'string' ? payload : 'PATCHKIT/' + payload.schema + ' ' + JSON.stringify(payload) + '\n',
     })
   }
   return {
@@ -142,6 +149,7 @@ test('deploy requires explicit confirmation and accepts no command, URL or path'
   for (const data of [
     { nodes: [A] }, { ...input, confirmed: 1 }, { ...input, confirmed: false },
     { ...input, url: 'other' }, { ...input, path: 'other' }, { ...input, command: 'anything' },
+    { ...input, workerDownloadPrefix: mirror }, { ...input, workerDownloadUrl: mirror },
     { ...input, nodes: [A, A] },
   ]) assert.equal((await request(data)).status, 400)
   assert.equal((await h.request('/scans', { nodes: [A], action: 'deploy' })).status, 400)
@@ -151,6 +159,75 @@ test('deploy requires explicit confirmation and accepts no command, URL or path'
   assert.equal(h.tasks.length, 0)
   if (!deployment.digest) assert.equal((await request(input)).error, 'DEPLOY_UNAVAILABLE')
 })
+
+test('worker prefix defaults to the project, supports mirrors and builds a versioned preview', async (t) => {
+  const h = harness(t)
+  const manifest = require(path.join(plugin, 'komari-plugin.json'))
+  const field = manifest.configuration.data.find(item => item.key === 'workerDownloadPrefix')
+  assert.equal(field.default, defaultPrefix)
+  assert.equal(field.type, 'string')
+  const suffix = '/v' + manifest.version + '/patchkit-linux-amd64'
+  for (const [value, expected] of [
+    [undefined, defaultPrefix], ['', defaultPrefix], ['  ', defaultPrefix],
+    ['  ' + mirror + '/// ', mirror], ['https://[::1]:9443/a/', 'https://[::1]:9443/a'],
+    ['https://proxy.example.com/' + defaultPrefix, 'https://proxy.example.com/' + defaultPrefix],
+  ]) {
+    h.config.workerDownloadPrefix = value
+    h.reload()
+    assert.equal((await h.request('/nodes')).workerDownloadUrl, expected + suffix)
+  }
+  assert.equal(workerCommand(undefined), deployment.command)
+  if (deployment.digest) assert.ok(deployment.command.includes("url='" + defaultPrefix + suffix + "'"))
+})
+
+test('invalid worker settings cannot enter Agent commands or block unrelated scans', async (t) => {
+  for (const value of [
+    null, 1234, false, {}, 'http://mirror.local', 'file:///tmp/app', '//other', 'https://',
+    'https://user:token@host', 'https://host?q=key', 'https://host/path#fragment', 'https://host:99999',
+    "https://host/a'; id; '", 'https://host/$(id)', 'https://host/a\nb', 'https://host/a/../b',
+    'https://host/%27', 'https://host/' + 'x'.repeat(2049),
+  ]) {
+    assert.equal(workerPrefix(value), null)
+    assert.throws(() => workerCommand(value), /DEPLOY_INVALID_PREFIX/)
+  }
+  const h = harness(t)
+  h.config.workerDownloadPrefix = 'https://host/?secret=private'
+  const preview = await h.request('/nodes')
+  assert.equal(preview.workerDownloadUrl, null)
+  assert.doesNotMatch(JSON.stringify(preview), /private/)
+  const result = await h.request('/deployments', { nodes: [A], confirmed: true })
+  assert.equal(result.error, 'DEPLOY_INVALID_PREFIX')
+  assert.equal(result.status, 503)
+  await h.start()
+  assert.equal(h.tasks.length, 1)
+  assert.equal(h.tasks[0].command, expectedCommand('scan'))
+})
+
+test('queued and in-flight downloads pin the approved source across reloads',
+  { skip: !deployment.digest }, async (t) => {
+    const h = harness(t)
+    h.config.workerDownloadPrefix = mirror + '/'
+    const { workerDownloadUrl } = await h.request('/nodes')
+    const { run_id } = await h.request('/deployments', { nodes: [A, B], confirmed: true })
+    await h.tick()
+    assert.equal(h.tasks.length, 1)
+    const expected = deployment.command.replace(defaultPrefix, mirror)
+    assert.equal(h.tasks[0].command, expected)
+    assert.ok(expected.includes("url='" + workerDownloadUrl + "'"))
+    h.config.workerDownloadPrefix = ''
+    h.reload()
+    const ok = 'PATCHKIT-DEPLOY/1 OK ' + deployment.digest + '\n'
+    h.complete(h.tasks[0], ok)
+    await h.tick(2500)
+    assert.equal(h.tasks[1].command, expected)
+    h.complete(h.tasks[1], ok)
+    await h.tick(2500)
+    assert.deepEqual(h.svc.run(run_id).map(row => row.status), ['success', 'success'])
+    await h.request('/nodes')
+    await h.request('/deployments', { nodes: [A], confirmed: true })
+    await h.tick()
+    assert.equal(h.tasks[2].command, deployment.command)
+  })
 
 test('deploy shares the node lock, survives reload and never creates a scan snapshot',
   { skip: !deployment.digest }, async (t) => {
@@ -407,4 +484,71 @@ test('managed configuration drives timing, concurrency and opt-out after reload'
   await h.tick(3600001)
   assert.equal(h.svc.describe(h.nodes[waiting]).stale, true)
   assert.equal(h.tasks.length, 1)
+})
+
+test('limits are pinned per run and expanded snapshots remain readable after lowering the limit', async (t) => {
+  const h = harness(t)
+  const compact = require('../doc/examples/apt-v2.json')
+  const packages = Array.from({ length: 900 }, (_, i) => ({
+    ...compact.packages[1], id: 'pkg-' + i + ';2:1.4;amd64;updates',
+  }))
+  const data = { ...compact, packages, counts: { updates: 900, security_marked: 0, unclassified: 900 } }
+  const size = Buffer.byteLength('PATCHKIT/2 ' + JSON.stringify(data) + '\n')
+  assert.ok(size > 64 * 1024 && size < 128 * 1024)
+  h.config.maxOutputKiB = 128
+  const run = await h.start()
+  assert.equal(h.tasks[0].command, expectedCommand('scan', 128))
+  h.config.maxOutputKiB = 64
+  h.reload()
+  h.complete(h.tasks[0], data)
+  await h.tick(2000)
+  assert.equal(h.svc.run(run)[0].status, 'success')
+  const file = path.join(h.root, 'nodes', A, run + '.json')
+  assert.ok(fs.statSync(file).size > 128 * 1024)
+  h.reload()
+  const next = await h.start()
+  assert.equal(h.tasks[1].command, expectedCommand('scan', 64))
+  h.complete(h.tasks[1], data)
+  await h.tick(2000)
+  assert.equal(h.svc.run(next)[0].error, 'OUTPUT_TOO_LARGE')
+  assert.equal(h.svc.describe(h.nodes[A]).latest.snapshot_id, run)
+  const page = await h.request('/nodes/' + A + '/packages', undefined, principal, {}, {
+    snapshot_id: run, classification: 'unknown', page: '9', limit: '100',
+  })
+  assert.equal(page.total, 900)
+  assert.equal(page.packages[99].name, 'pkg-899')
+  assert.equal(page.packages[99].candidate, '2:1.4')
+  assert.equal(page.packages[99].evidence, 'packagekit.info.unmarked')
+})
+
+test('invalid settings cannot inject command text and scheduled runs use the configured budget', async (t) => {
+  const h = harness(t)
+  h.config.maxOutputKiB = '128; echo bad'
+  const run = await h.start()
+  assert.equal(h.tasks[0].command, expectedCommand('scan'))
+  h.complete(h.tasks[0])
+  await h.tick(2000)
+  assert.equal(h.svc.run(run)[0].status, 'success')
+  Object.assign(h.config, { maxOutputKiB: 8192, intervalHours: 1, jitterMinutes: 0 })
+  h.reload()
+  await h.request('/nodes')
+  await h.request('/schedule', { nodes: [A], enabled: true })
+  await h.tick(3600000)
+  assert.equal(h.tasks[1].command, expectedCommand('scan', 8192))
+})
+
+test('a pre-upgrade task without an output setting resumes with its original command', async (t) => {
+  const h = harness(t)
+  const run = await h.start()
+  const file = path.join(h.root, 'runs', run + '.json')
+  const stored = JSON.parse(fs.readFileSync(file))
+  delete stored.data.maxOutputKiB
+  fs.writeFileSync(file, JSON.stringify(stored))
+  h.tasks[0].command = '/opt/komari/patchkit/patchkit scan'
+  h.reload()
+  h.complete(h.tasks[0], { ...apt, collector_version: '0.1.1' })
+  await h.tick(2000)
+  assert.equal(h.svc.run(run)[0].status, 'success')
+  assert.equal(h.tasks.length, 1)
+  assert.equal(h.svc.packages(A).payload.collector_version, '0.1.1')
 })

@@ -20,7 +20,7 @@ add_custom_command(OUTPUT "${compiler}"
     DEPENDS package.json package-lock.json
     WORKING_DIRECTORY "${npm_dir}" VERBATIM)
 
-set(scripts script.js lib/api.js lib/engine.js lib/identity.js lib/protocol.js lib/store.js pages/app.js)
+set(scripts script.js lib/api.js lib/download.js lib/engine.js lib/identity.js lib/protocol.js lib/store.js pages/app.js)
 set(resources komari-plugin.json pages/index.html pages/style.css)
 set(files ${scripts} ${resources})
 set(outputs ${files})
@@ -30,20 +30,21 @@ add_custom_command(OUTPUT ${outputs}
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different komari-plugin.json "${stage}/"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different pages/index.html pages/style.css "${stage}/pages/"
     DEPENDS "${compiler}" tsconfig.json script.ts lib/api.ts lib/contracts.d.ts lib/host.d.ts
-            lib/engine.js lib/identity.js lib/protocol.js lib/store.js pages/app.js ${resources}
+            lib/download.js lib/engine.js lib/identity.js lib/protocol.js lib/store.js pages/app.js ${resources}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" VERBATIM)
 add_custom_target(plugin_typescript DEPENDS ${outputs})
 
-if(PATCHKIT_BUILD_COLLECTOR)
+if(PATCHKIT_BUILD_COLLECTOR AND PATCHKIT_STATIC_MUSL)
     set(binary "-DCOLLECTOR=$<TARGET_FILE:patchkit>")
     set(dependency patchkit)
 endif()
 set(deployment "${stage}/lib/deployment.js")
 add_custom_command(OUTPUT "${deployment}"
     COMMAND "${CMAKE_COMMAND}" ${binary} "-DVERSION=${PROJECT_VERSION}"
+            "-DMANIFEST=${CMAKE_CURRENT_SOURCE_DIR}/komari-plugin.json"
             "-DTEMPLATE=${CMAKE_CURRENT_SOURCE_DIR}/deploy.sh.in" "-DOUTPUT=${deployment}"
             -P "${PROJECT_SOURCE_DIR}/cmake/Deployment.cmake"
-    DEPENDS ${dependency} deploy.sh.in "${PROJECT_SOURCE_DIR}/cmake/Deployment.cmake" VERBATIM)
+    DEPENDS ${dependency} deploy.sh.in komari-plugin.json "${PROJECT_SOURCE_DIR}/cmake/Deployment.cmake" VERBATIM)
 
 # Komari expects the manifest at the root. Only include runtime files.
 add_custom_command(OUTPUT "${archive}"

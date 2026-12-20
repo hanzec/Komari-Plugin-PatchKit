@@ -1,0 +1,4 @@
+interface:
+  display_name: "Komari PatchKit 开发"
+  short_description: "开发与验证 Komari 插件、C++ 采集器、回包协议和 Worker 远程安装"
+  default_prompt: "使用 $komari-patchkit-develop 完成本次 PatchKit 改动，检查相关接口兼容性并运行对应测试。"

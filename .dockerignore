@@ -4,6 +4,10 @@
 !vcpkg*.json
 !cmake/
 !cmake/**
+!doc/
+!doc/result.schema.json
+!doc/examples/
+!doc/examples/*.json
 !src/
 !src/**
 !tests/
@@ -11,6 +15,5 @@
 !tests/*.cpp
 !tests/*.cmake
 !tests/CMakeLists.txt
-!tests/fixtures/
-!tests/fixtures/*.json
 **/node_modules/
+**/AGENTS.md

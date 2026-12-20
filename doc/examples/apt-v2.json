@@ -1,0 +1,34 @@
+{
+  "schema": 2,
+  "collector_version": "0.1.2",
+  "action": "scan",
+  "status": "ok",
+  "backend": "apt",
+  "collected_at": "2026-01-15T08:00:00Z",
+  "metadata_refreshed_at": null,
+  "counts": {
+    "updates": 2,
+    "security_marked": 1,
+    "unclassified": 1
+  },
+  "reboot_required": null,
+  "reboot_source": null,
+  "truncated": false,
+  "packages": [
+    {
+      "id": "demo-lib;1.2.4;amd64;example-security",
+      "installed": [
+        "1.2.3"
+      ],
+      "security": true,
+      "restart": "session"
+    },
+    {
+      "id": "demo-common;2:1.0~rc2-1;all;example-updates",
+      "installed": [],
+      "security": false,
+      "restart": null
+    }
+  ],
+  "error": null
+}

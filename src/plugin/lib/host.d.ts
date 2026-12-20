@@ -17,7 +17,7 @@ interface HostResponse {
 export interface KomariServer {
   route(method: 'GET' | 'POST', path: string, handler: (req: HostRequest, res: HostResponse) => Promise<void>): void
   cron(schedule: string, handler: () => Promise<void>): void
-  getConfig(): Promise<Partial<Policy> & { origin?: string }>
+  getConfig(): Promise<Partial<Policy> & { origin?: string; workerDownloadPrefix?: string }>
   call(method: string, params: Record<string, unknown>): Promise<unknown>
 }
 
@@ -32,7 +32,7 @@ interface StoredScan {
 
 // The JS engine owns persisted state and sends only sanitized node summaries to the API.
 export interface Service {
-  ready(): Promise<{ policy: Policy; origin?: string }>
+  ready(): Promise<{ policy: Policy; origin?: string; workerDownloadUrl: string | null }>
   describe(node: InventoryNode): NodeSummary
   enqueue(ids: string[], action: Action, user: string, source: 'manual', nodes: Inventory): string
   enqueue(ids: string[], action: 'scan', user: string, source: 'schedule', nodes: Inventory): string

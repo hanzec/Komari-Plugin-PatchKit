@@ -38,10 +38,21 @@ jobs:
       - name: Check v0.1.0 compatibility reference
         run: python -B -m unittest discover -s tests -v
 
-      - name: Build and test C++ collector and TypeScript plugin with CMake
+      - name: Build and test C++ collector and TypeScript plugin with CMake and GoogleTest
         run: |
           cmake -P cmake/Build.cmake
           (cd dist && sha256sum --strict --check SHA256SUMS)
+
+      - name: Measure collector coverage in a separate debug build
+        run: |
+          cmake -DPATCHKIT_COVERAGE=ON -P cmake/Build.cmake
+          cat build/coverage/coverage.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: patchkit-native-coverage
+          path: build/coverage/
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Verify Komari 1.7.0 server and agent
         working-directory: ${{ runner.temp }}
@@ -54,13 +65,13 @@ jobs:
           e30eb797f02c5850b6ba04d792e405ce5fb4ba12a8b0fb3d8bae7b71ed982187  komari-agent
           SUMS
 
-      - name: Test plugin upload, remote deployment, checksum rejection and scans
+      - name: Test plugin upload, remote deployment, checksum rejection, scans and response limits
         run: python tests/integration.py --server "$RUNNER_TEMP/komari" --agent "$RUNNER_TEMP/komari-agent"
 
       - name: Stage release notes
         run: |
-          test -s docs/RELEASE.md
-          cp docs/RELEASE.md dist/
+          test -s doc/RELEASE.md
+          cp doc/RELEASE.md dist/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: patchkit-linux-amd64

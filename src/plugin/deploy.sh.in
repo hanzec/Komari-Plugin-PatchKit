@@ -25,7 +25,7 @@ target="$dir/patchkit"
 tmp=$(mktemp "$dir/.patchkit.XXXXXXXX") || fail DEPLOY_PERMISSION
 trap 'rm -f -- "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
-url='https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v@VERSION@/patchkit-linux-amd64'
+url='@DEFAULT_PREFIX@@ASSET_PATH@'
 curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 75 --output "$tmp" "$url" || fail DEPLOY_DOWNLOAD
 printf '%s  %s\n' '@DIGEST@' "$tmp" | sha256sum -c --status - || fail DEPLOY_CHECKSUM
 chmod 0755 "$tmp" || fail DEPLOY_PERMISSION

@@ -1,8 +1,10 @@
 #include "protocol.hpp"
 
+#include <gtest/gtest.h>
+
 #include <algorithm>
-#include <iostream>
-#include <stdexcept>
+#include <fstream>
+#include <limits>
 #include <string>
 
 namespace {
@@ -11,24 +13,76 @@ using patchkit::Failure;
 using patchkit::Inventory;
 using patchkit::frame;
 
-void require(bool condition, const char* message) {
-    if (!condition) throw std::runtime_error(message);
-}
-
-json decode(const std::string& wire) {
-    const std::string prefix = "PATCHKIT/1 ";
-    require(wire.size() <= 65536, "frame exceeds 64 KiB");
-    require(wire.compare(0, prefix.size(), prefix) == 0, "wrong protocol prefix");
-    require(wire.find('\n') == wire.size() - 1, "expected one trailing LF");
+json decode(const std::string& wire, std::size_t limit_kib = 4096) {
+    const std::string prefix = "PATCHKIT/2 ";
+    EXPECT_LE(wire.size(), limit_kib * 1024);
+    EXPECT_EQ(wire.substr(0, prefix.size()), prefix);
+    EXPECT_EQ(wire.find('\n'), wire.size() - 1);
     auto data = json::parse(wire.substr(prefix.size()));
-    require(data.at("schema") == 1 && data.at("collector_version") == PATCHKIT_VERSION,
-            "unexpected schema or collector version");
+    EXPECT_EQ(data.at("schema"), 2);
+    EXPECT_EQ(data.at("collector_version"), PATCHKIT_VERSION);
     const auto time = data.at("collected_at").get<std::string>();
-    require(time.size() == 20 && time[10] == 'T' && time[19] == 'Z', "timestamp must be UTC");
+    EXPECT_EQ(time.size(), 20u);
+    EXPECT_EQ(time.at(10), 'T');
+    EXPECT_EQ(time.at(19), 'Z');
     return data;
 }
 
-void identities() {
+template<typename F>
+void expect_failure(const char* expected, F operation) {
+    try {
+        operation();
+        FAIL() << "Expected patchkit::Failure with code " << expected;
+    } catch (const Failure& error) {
+        EXPECT_STREQ(error.what(), expected);
+    }
+}
+
+void expect_example(const std::string& name, const std::string& wire) {
+    const auto path = std::string(PATCHKIT_EXAMPLE_DIR) + "/" + name + "-v2.json";
+    std::ifstream file(path);
+    ASSERT_TRUE(file) << path;
+    auto expected = json::parse(file);
+    const auto actual = decode(wire);
+    // Only the collection time differs from a reproducible example.
+    expected.at("collected_at") = actual.at("collected_at");
+    EXPECT_EQ(actual, expected) << path;
+}
+
+TEST(ProtocolExampleTest, AptScan) {
+    Inventory inventory;
+    const std::string id = "demo-lib;1.2.4;amd64;example-security";
+    inventory.candidate(id, true);
+    inventory.candidate("demo-common;2:1.0~rc2-1;all;example-updates", false);
+    inventory.installed("demo-lib", "amd64", "1.2.3");
+    inventory.restart(id, "session");
+    expect_example("apt", frame("scan", "apt", inventory.finish(false)));
+}
+
+TEST(ProtocolExampleTest, DnfScan) {
+    Inventory inventory;
+    const std::string id = "kernel-core;1:5.14.0-3.el9;x86_64;baseos";
+    inventory.candidate(id, false);
+    inventory.installed("kernel-core", "x86_64", "1:5.14.0-1.el9");
+    inventory.installed("kernel-core", "x86_64", "1:5.14.0-2.el9");
+    inventory.restart(id, "system");
+    expect_example("dnf", frame("scan", "dnf", inventory.finish(false)));
+}
+
+TEST(ProtocolExampleTest, Doctor) {
+    const json doctor = {
+        {"packagekit_version", "1.2.8"},
+        {"capabilities", {{"query", true}, {"detail", true}, {"refresh", "unknown"},
+                          {"install", "unknown"}, {"simulate", "unknown"}}},
+    };
+    expect_example("doctor", frame("doctor", "apt", doctor));
+}
+
+TEST(ProtocolExampleTest, BusUnavailable) {
+    expect_example("error", frame("scan", "", Failure("BUS_UNAVAILABLE")));
+}
+
+TEST(InventoryTest, UsesFullIdForSecurityAndRestartButNameAndArchitectureForVersions) {
     Inventory inventory;
     const std::string id = "kernel;2:6.2-3.el9;x86_64;updates";
     inventory.candidate(id, false);
@@ -36,107 +90,184 @@ void identities() {
     inventory.candidate(id, false);
     inventory.candidate("kernel;2:6.2-3.el9;x86_64;another", false);
     inventory.candidate("kernel;2:6.2-3.el9;aarch64;updates", false);
-    require(inventory.rows().size() == 3, "deduplicate by full ID");
+    ASSERT_EQ(inventory.rows().size(), 3u);
     for (auto version : {"5.9", "5.10", "5.9", "invalid\n", ""}) {
         inventory.installed("kernel", "x86_64", version);
     }
     inventory.installed("other", "aarch64", "1");
     inventory.restart(id, "security-system");
     inventory.restart("kernel;2:6.2-3.el9;x86_64;another", "private text");
+    inventory.restart("kernel;2:6.2-3.el9;x86_64;unknown", "session");
 
-    const auto data = decode(frame("scan", "dnf", inventory.finish(false)));
-    require(data.at("status") == "ok" && data.at("error").is_null(), "success envelope");
-    require(data.at("counts") == json{{"updates", 3}, {"security_marked", 1}, {"unclassified", 2}},
-            "security counts");
-    require(data.at("reboot_required").is_null() && data.at("reboot_source").is_null() &&
-            data.at("metadata_refreshed_at").is_null(), "absence of evidence must remain unknown");
+    const auto data = inventory.finish(false);
+    EXPECT_EQ(data.at("counts"), (json{{"updates", 3}, {"security_marked", 1}, {"unclassified", 2}}));
+    EXPECT_TRUE(data.at("reboot_required").is_null());
+    EXPECT_TRUE(data.at("reboot_source").is_null());
+    EXPECT_TRUE(data.at("metadata_refreshed_at").is_null());
     const auto& rows = data.at("packages");
-    require(rows.at(0) == json{
-        {"id", id}, {"name", "kernel"}, {"arch", "x86_64"}, {"candidate", "2:6.2-3.el9"},
-        {"installed", {"5.9", "5.10"}}, {"classification", "security"},
-        {"evidence", "packagekit.info.security"}, {"restart", "security-system"},
-    }, "full identity and sticky security classification");
-    require(rows.at(1).at("installed") == rows.at(0).at("installed") &&
-            rows.at(1).at("restart").is_null(), "version and restart use different identities");
-    require(rows.at(2).at("installed") == json::array() && rows.at(2).at("classification") == "unknown" &&
-            rows.at(2).at("evidence") == "packagekit.info.unmarked", "other architecture");
+    ASSERT_EQ(rows.size(), 3u);
+    EXPECT_EQ(rows.at(0), (json{
+        {"id", id}, {"installed", {"5.9", "5.10"}}, {"security", true}, {"restart", "security-system"},
+    }));
+    EXPECT_EQ(rows.at(1).at("installed"), rows.at(0).at("installed"));
+    EXPECT_TRUE(rows.at(1).at("restart").is_null());
+    EXPECT_EQ(rows.at(2), (json{
+        {"id", "kernel;2:6.2-3.el9;aarch64;updates"}, {"installed", json::array()},
+        {"security", false}, {"restart", nullptr},
+    }));
 }
 
-void unsafe_ids() {
+TEST(InventoryTest, FinishClearsAllStateBeforeReusingAnId) {
+    Inventory inventory;
+    const std::string id = "app;2;amd64;";
+    inventory.candidate(id, true);
+    inventory.installed("app", "amd64", "1");
+    inventory.restart(id, "system");
+    inventory.finish(true);
+    EXPECT_TRUE(inventory.rows().empty());
+    inventory.candidate(id, false);
+    Inventory fresh;
+    fresh.candidate(id, false);
+    EXPECT_EQ(inventory.finish(false), fresh.finish(false));
+}
+
+TEST(InventoryTest, PreservesSupportedRestartHints) {
+    for (const auto* hint : {"none", "application", "session", "system", "security-session", "security-system"}) {
+        SCOPED_TRACE(hint);
+        Inventory inventory;
+        inventory.candidate("pkg;1;arch;", false);
+        inventory.restart("pkg;1;arch;", hint);
+        const auto result = inventory.finish(false);
+        EXPECT_EQ(result.at("packages").at(0).at("restart"), hint);
+    }
+}
+
+TEST(InventoryTest, RejectsMalformedIdsWithoutKeepingPartialRows) {
     Inventory inventory;
     const std::string too_long(513, 'x');
     const std::string invalid[] = {
         "", "pkg;1;arch", "pkg;1;;repo", ";1;arch;", "pkg;;arch;", "pkg;1;arch;repo;extra",
         "pkg;1;arch;https://user:secret@host", "pkg;1;arch;repo\n", "pkg;1;arch;a//b",
-        "pkg;" + too_long + ";arch;", "pkg;1;arch;" + too_long,
+        "pkg/name;1;arch;", "pkg;1;arch;repo name", too_long + ";1;arch;",
+        "pkg;" + too_long + ";arch;", "pkg;1;" + too_long + ";", "pkg;1;arch;" + too_long,
     };
     for (const auto& id : invalid) {
-        try {
-            inventory.candidate(id, false);
-            throw std::runtime_error("invalid ID accepted");
-        } catch (const Failure& error) {
-            require(std::string(error.what()) == "PACKAGE_INVALID", "invalid ID must be redacted");
-        }
+        SCOPED_TRACE(id);
+        expect_failure("PACKAGE_INVALID", [&] { inventory.candidate(id, false); });
     }
-    require(inventory.rows().empty(), "invalid ID should leave no rows");
+    EXPECT_TRUE(inventory.rows().empty());
+}
+
+TEST(InventoryTest, AcceptsVersionPunctuationEmptyRepositoriesAndMaximumFieldLengths) {
+    Inventory inventory;
     inventory.candidate("libc++;1:3.0~rc1^1%2;i386;deb/main", false);
     inventory.candidate("pkg;1;arch;", false);
-    inventory.candidate(std::string(512, 'x') + ";1;arch;" + std::string(512, 'r'), false);
-    require(inventory.rows().size() == 3, "valid PackageKit fields");
+    const std::string field(512, 'x');
+    inventory.candidate(field + ";" + field + ";" + field + ";" + field, false);
+    EXPECT_EQ(inventory.rows().size(), 3u);
 }
 
-void envelopes() {
-    for (auto backend : {"apt", "aptcc", "dnf", "dnf5"}) {
+TEST(ProtocolTest, EmptyScanSucceedsOnEachSupportedBackend) {
+    for (const auto* backend : {"apt", "aptcc", "dnf", "dnf5"}) {
+        SCOPED_TRACE(backend);
         const auto data = decode(frame("scan", backend, Inventory{}.finish(false)));
-        require(data.at("action") == "scan" && data.at("backend") == backend, "scan envelope");
-        require(data.at("counts").at("updates") == 0 && data.at("packages") == json::array() &&
-                data.at("truncated") == false, "empty scan");
+        EXPECT_EQ(data.at("action"), "scan");
+        EXPECT_EQ(data.at("backend"), backend);
+        EXPECT_EQ(data.at("status"), "ok");
+        EXPECT_TRUE(data.at("error").is_null());
+        EXPECT_EQ(data.at("counts").at("updates"), 0);
+        EXPECT_EQ(data.at("packages"), json::array());
+        EXPECT_EQ(data.at("truncated"), false);
     }
-    const json doctor = {
-        {"packagekit_version", "1.2.8"},
-        {"capabilities", {{"query", true}, {"detail", true}, {"refresh", "unknown"},
-                          {"install", "unknown"}, {"simulate", "unknown"}}},
-    };
-    const auto data = decode(frame("doctor", "aptcc", doctor));
-    require(data.at("action") == "doctor" && data.at("capabilities") == doctor.at("capabilities") &&
-            !data.contains("packages"), "doctor envelope");
-    const auto error = decode(frame("scan", "apt", Failure("TRANSACTION_FAILED")));
-    require(error.at("status") == "error" && error.at("error").at("code") == "TRANSACTION_FAILED" &&
-            error.at("backend") == "apt" && !error.contains("counts"), "failed query is not zero");
-    const Failure unsafe("secret diagnostic");
-    require(std::string(unsafe.what()) == "INTERNAL_ERROR", "unknown exception text");
-    const auto wire = frame("secret action", "secret backend", unsafe);
-    const auto redacted = decode(wire);
-    require(wire.find("secret") == std::string::npos && redacted.at("action") == "invalid" &&
-            redacted.at("backend").is_null() && redacted.at("error").at("code") == "INTERNAL_ERROR",
-            "unknown action, backend and diagnostic must be redacted");
 }
 
-void truncation() {
+TEST(ProtocolTest, ErrorFramesCarryKnownCodesWithoutReportingZeroUpdates) {
+    for (const auto* code : {"BUS_UNAVAILABLE", "SERVICE_UNAVAILABLE", "BACKEND_UNSUPPORTED",
+                             "QUERY_UNSUPPORTED", "NOT_AUTHORIZED", "TRANSACTION_FAILED",
+                             "PACKAGE_INVALID", "TIMEOUT", "INVALID_ACTION", "INTERNAL_ERROR"}) {
+        SCOPED_TRACE(code);
+        const auto data = decode(frame("scan", "dnf5", Failure(code)));
+        EXPECT_EQ(data.at("status"), "error");
+        EXPECT_EQ(data.at("backend"), "dnf5");
+        EXPECT_EQ(data.at("error").at("code"), code);
+        EXPECT_FALSE(data.at("error").at("message").get<std::string>().empty());
+        EXPECT_FALSE(data.contains("counts"));
+        EXPECT_FALSE(data.contains("packages"));
+    }
+}
+
+TEST(ProtocolTest, RedactsUnrecognizedActionBackendAndDiagnostic) {
+    const Failure unsafe("secret diagnostic");
+    EXPECT_STREQ(unsafe.what(), "INTERNAL_ERROR");
+    const auto wire = frame("secret action", "secret backend", unsafe);
+    EXPECT_EQ(wire.find("secret"), std::string::npos);
+    const auto data = decode(wire);
+    EXPECT_EQ(data.at("action"), "invalid");
+    EXPECT_TRUE(data.at("backend").is_null());
+    EXPECT_EQ(data.at("error").at("code"), "INTERNAL_ERROR");
+}
+
+TEST(ProtocolTest, RejectsInvalidSuccessEnvelopes) {
+    expect_failure("INVALID_ACTION", [] { frame("install", "apt", json::object()); });
+    expect_failure("BACKEND_UNSUPPORTED", [] { frame("scan", "unknown", json::object()); });
+    expect_failure("INTERNAL_ERROR", [] { frame("doctor", "apt", json::array()); });
+    expect_failure("INTERNAL_ERROR", [] { frame("scan", "apt", json{{"packages", nullptr}}); });
+}
+
+TEST(ProtocolTest, RejectsOversizedEnvelopesEvenWithoutPackageRows) {
+    const std::string oversized(64 * 1024, 'x');
+    const json scan = {{"packages", json::array()}, {"padding", oversized}};
+    const json doctor = {{"packagekit_version", oversized}};
+    expect_failure("INTERNAL_ERROR", [&] { frame("scan", "apt", scan, 64); });
+    expect_failure("INTERNAL_ERROR", [&] { frame("doctor", "apt", doctor, 64); });
+}
+
+TEST(ProtocolTest, TruncationPreservesTotalsRebootEvidenceAndWholeRowsInOrder) {
     Inventory inventory;
     for (int i = 0; i < 2000; ++i) {
         inventory.candidate("test-" + std::to_string(i) + ";1:3.0~rc;i386;deb/main", i % 2 == 0);
     }
     const auto scan = inventory.finish(true);
-    const auto data = decode(frame("scan", "apt", scan));
-    require(data.at("truncated") == true && data.at("reboot_required") == true &&
-            data.at("reboot_source") == "/run/reboot-required", "truncation and reboot evidence");
-    require(data.at("counts") == json{{"updates", 2000}, {"security_marked", 1000}, {"unclassified", 1000}},
-            "truncation must preserve totals");
+    const auto full = frame("scan", "apt", scan);
+    const auto complete = decode(full);
+    EXPECT_GT(full.size(), 64u * 1024);
+    EXPECT_EQ(complete.at("truncated"), false);
+    EXPECT_TRUE(complete.at("packages") == scan.at("packages"));
+
+    const auto data = decode(frame("scan", "apt", scan, 64), 64);
+    EXPECT_EQ(data.at("truncated"), true);
+    EXPECT_EQ(data.at("reboot_required"), true);
+    EXPECT_EQ(data.at("reboot_source"), "/run/reboot-required");
+    EXPECT_EQ(data.at("counts"), (json{{"updates", 2000}, {"security_marked", 1000}, {"unclassified", 1000}}));
     const auto& visible = data.at("packages");
     const auto& all = scan.at("packages");
-    require(!visible.empty() && visible.size() < all.size() &&
-            std::equal(visible.begin(), visible.end(), all.begin()), "whole rows in source order");
+    ASSERT_FALSE(visible.empty());
+    ASSERT_LT(visible.size(), all.size());
+    EXPECT_TRUE(std::equal(visible.begin(), visible.end(), all.begin()));
 }
 
-void exact_boundary() {
+TEST(ProtocolTest, RejectsOutOfRangeBudgetsBeforeMultiplyingBy1024) {
+    const std::size_t limits[] = {0, 63, 8193, std::numeric_limits<std::size_t>::max()};
+    for (const auto limit : limits) {
+        SCOPED_TRACE(limit);
+        expect_failure("INVALID_ACTION", [&] { frame("scan", "apt", Inventory{}.finish(false), limit); });
+    }
+}
+
+class OutputLimitTest : public testing::TestWithParam<std::size_t> {};
+
+TEST_P(OutputLimitTest, AcceptsExactWireBudgetAndDropsEntireRowOneByteOver) {
+    const auto limit_kib = GetParam();
     Inventory inventory;
     inventory.candidate("app;2;amd64;", true);
     inventory.installed("app", "amd64", "1");
     auto scan = inventory.finish(false);
     auto& versions = scan.at("packages").at(0).at("installed");
-    // Each extra installed version adds two quotes and a comma.
-    auto remaining = 65536 - frame("scan", "apt", scan).size();
+    const auto encode = [&] {
+        return limit_kib == 4096 ? frame("scan", "apt", scan) : frame("scan", "apt", scan, limit_kib);
+    };
+    // Each extra version adds two quotes and a comma. Leave space for the last one.
+    auto remaining = limit_kib * 1024 - encode().size();
     while (remaining > 515) {
         const auto bytes = std::min<std::size_t>(515, remaining - 4);
         const auto number = std::to_string(versions.size());
@@ -144,25 +275,31 @@ void exact_boundary() {
         remaining -= bytes;
     }
     versions.push_back(std::string(remaining - 3, 'v'));
-    const auto exact = frame("scan", "apt", scan);
-    require(exact.size() == 65536 && decode(exact).at("truncated") == false, "exactly 64 KiB fits");
-    versions.at(0) = "11";
-    const auto over = decode(frame("scan", "apt", scan));
-    require(over.at("truncated") == true && over.at("packages").empty() &&
-            over.at("counts").at("updates") == 1, "one byte over drops the entire row");
-}
-} // namespace
+    const auto exact = encode();
+    ASSERT_EQ(exact.size(), limit_kib * 1024);
+    EXPECT_EQ(decode(exact, limit_kib).at("truncated"), false);
 
-int main() {
-    try {
-        identities();
-        unsafe_ids();
-        envelopes();
-        truncation();
-        exact_boundary();
-    } catch (const std::exception& error) {
-        std::cerr << "native test failed: " << error.what() << '\n';
-        return 1;
+    versions.at(0) = "11";
+    const auto over = decode(encode(), limit_kib);
+    EXPECT_EQ(over.at("truncated"), true);
+    EXPECT_TRUE(over.at("packages").empty());
+    EXPECT_EQ(over.at("counts").at("updates"), 1);
+
+    // The first row fills the budget exactly. Subtracting a comma from a
+    // zero-byte remainder must not wrap around and admit the next row.
+    if (limit_kib == 64) {
+        versions.at(0) = "1";
+        scan.at("counts") = {{"updates", 2}, {"security_marked", 1}, {"unclassified", 1}};
+        scan.at("packages").push_back({{"id", "other;2;amd64;"}, {"installed", json::array()},
+                                       {"security", false}, {"restart", nullptr}});
+        const auto partial = decode(encode(), limit_kib);
+        EXPECT_EQ(partial.at("truncated"), true);
+        EXPECT_EQ(partial.at("counts"), scan.at("counts"));
+        ASSERT_EQ(partial.at("packages").size(), 1u);
+        EXPECT_EQ(partial.at("packages").at(0).at("id"), "app;2;amd64;");
     }
-    return 0;
 }
+
+INSTANTIATE_TEST_SUITE_P(KiB, OutputLimitTest, testing::Values(64u, 4096u, 8192u),
+                         testing::PrintToStringParamName());
+} // namespace

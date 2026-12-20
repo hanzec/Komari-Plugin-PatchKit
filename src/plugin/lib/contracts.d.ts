@@ -9,6 +9,7 @@ export interface Policy {
   intervalHours: number
   jitterMinutes: number
   concurrency: number
+  maxOutputKiB: number
   staleHours: number
   historyDays: number
   auditDays: number
@@ -20,13 +21,23 @@ export interface Counts {
   unclassified: number
 }
 
+export type RestartHint = 'none' | 'application' | 'session' | 'system' | 'security-session' | 'security-system' | null
+
+// PATCHKIT/2 on the wire. PackageRow below is the expanded HTTP and storage form.
+export interface CompactPackage {
+  id: string
+  installed: string[]
+  security: boolean
+  restart: RestartHint
+}
+
 export type PackageRow = {
   id: string
   name: string
   arch: string
   candidate: string
   installed: string[]
-  restart?: 'none' | 'application' | 'session' | 'system' | 'security-session' | 'security-system' | null
+  restart?: RestartHint
 } & (
   | { classification: 'security'; evidence: 'packagekit.info.security' }
   | { classification: 'unknown'; evidence: 'packagekit.info.unmarked' }
@@ -35,7 +46,7 @@ export type PackageRow = {
 interface SnapshotSummary {
   snapshot_id: string
   received_at: string
-  schema: 1
+  schema: 1 | 2
   collector_version: string
   backend: 'apt' | 'aptcc' | 'dnf' | 'dnf5'
   collected_at: string
@@ -62,6 +73,11 @@ export interface DoctorSummary extends SnapshotSummary {
     simulate: 'unknown'
     install: 'unknown'
   }
+}
+
+export type CompactScan = Omit<ScanSummary, 'snapshot_id' | 'received_at' | 'schema'> & {
+  schema: 2
+  packages: CompactPackage[]
 }
 
 export interface RunEntry {
@@ -108,7 +124,7 @@ interface Endpoint<Method extends 'GET' | 'POST', Request, Response> {
 export interface Endpoints {
   '/nodes': Endpoint<'GET',
     { group?: string; status?: string },
-    { nodes: NodeSummary[]; csrf: string; policy: Policy }>
+    { nodes: NodeSummary[]; csrf: string; policy: Policy; workerDownloadUrl: string | null }>
   '/scans': Endpoint<'POST', { nodes: string[]; action: ScanAction }, { run_id: string }>
   '/deployments': Endpoint<'POST', { nodes: string[]; confirmed: true }, { run_id: string }>
   '/schedule': Endpoint<'POST', { nodes: string[]; enabled: boolean }, { ok: true }>

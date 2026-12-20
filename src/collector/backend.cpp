@@ -116,8 +116,7 @@ void installed_versions(Inventory& inventory, PkClient* client, const Service& s
             std::set<std::string> seen;
             std::vector<std::string> names;
             for (const auto& row : inventory.rows()) {
-                auto name = row.at("name").get<std::string>();
-                if (seen.insert(name).second) names.push_back(std::move(name));
+                if (seen.insert(row.name).second) names.push_back(row.name);
             }
             for (std::size_t i = 0; i < names.size(); i += 64) {
                 auto args = batch(names, i, 64);
@@ -144,7 +143,7 @@ void detail_ready(GObject* source, GAsyncResult* result, gpointer data) {
 
 void restart_hints(Inventory& inventory, PkClient* client, GCancellable* cancel) {
     std::vector<std::string> ids;
-    for (const auto& row : inventory.rows()) ids.push_back(row.at("id").get<std::string>());
+    for (const auto& row : inventory.rows()) ids.push_back(row.id);
 
     // APT may download changelogs here. Use one deadline for all batches and
     // stop waiting even if the daemon does not acknowledge cancellation.

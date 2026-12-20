@@ -2,8 +2,9 @@
 
 Run after building dist/, from a machine with a local Docker daemon and access
 to the Ubuntu and Rocky repositories. No host paths, sockets or buses mounted.
-Only the release download is simulated. The v0.1.0 Python reference is built
-temporarily for comparison with the installed collector.
+The release download is simulated. The v0.1.0 Python reference is built
+temporarily for comparison with the installed collector. A separate final
+transport check replays a large synthetic response on one disposable node.
 """
 
 import argparse
@@ -12,6 +13,7 @@ import http.cookiejar
 import json
 import os
 import secrets
+import struct
 import subprocess
 import tempfile
 import time
@@ -22,14 +24,20 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
 
-DIST = Path(__file__).resolve().parents[1] / "dist"
+ROOT = Path(__file__).resolve().parents[1]
+DIST = ROOT / "dist"
 PLUGIN = DIST / "komari-plugin-patchkit.zip"
 BINARY = DIST / "patchkit-linux-amd64"
 SOURCE = Path(__file__).resolve().parent / "reference"
-VERSION = "0.1.1"
+VERSION = json.loads((ROOT / "src/plugin/komari-plugin.json").read_text(encoding="utf-8"))["version"]
+OUTPUT_KIB = 1024  # Deliberately different from the managed default.
+OUTPUT_ENV = f"PATCHKIT_MAX_OUTPUT_KIB={OUTPUT_KIB}"
 INSTALL_DIR = "/opt/komari/patchkit"
 REMOTE = INSTALL_DIR + "/patchkit"
-RELEASE_URL = f"https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v{VERSION}/{BINARY.name}"
+RELEASE_PREFIX = "https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download"
+MIRROR_PREFIX = "https://mirror.example.org/komari/patchkit"
+RELEASE_URL = f"{RELEASE_PREFIX}/v{VERSION}/{BINARY.name}"
+MIRROR_URL = f"{MIRROR_PREFIX}/v{VERSION}/{BINARY.name}"
 # The real release does not exist yet during CI. Serve the staged binary only
 # for the exact production curl invocation, inside each disposable node.
 CURL_SHIM = r"""#!/bin/sh
@@ -42,12 +50,25 @@ set -eu
 [ "$9" = --output ]
 case "${10}" in /opt/komari/patchkit/.patchkit.????????) ;; *) exit 2 ;; esac
 [ -f "${10}" ] && [ ! -L "${10}" ] || exit 2
-[ "${11}" = "@URL@" ]
+case "${11}" in "@URL@"|"@MIRROR@") ;; *) exit 2 ;; esac
 printf '%s\n' "${11}" >> /run/patchkit-downloads
 cp /run/patchkit-release "${10}"
-""".replace("@URL@", RELEASE_URL)
+""".replace("@URL@", RELEASE_URL).replace("@MIRROR@", MIRROR_URL)
 REFERENCE = "/tmp/reference.pyz"
 NATIVE = "/run/patchkit-native"
+EMPTY_SOCKET = "/run/dbus/empty_bus_socket"
+# No service directories or includes, so this bus cannot activate PackageKit.
+EMPTY_BUS = f"""<busconfig>
+  <type>system</type>
+  <listen>unix:path={NATIVE}{EMPTY_SOCKET}</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow user="root"/>
+    <allow send_destination="*"/>
+    <allow receive_sender="*"/>
+  </policy>
+</busconfig>
+"""
 PREFIX = "patchkit/v1/"
 IMAGES = {
     "apt": ("ubuntu:24.04",
@@ -60,6 +81,24 @@ IMAGES = {
 def check(condition, message):
     if not condition:
         raise RuntimeError(message)
+
+
+def static_digest(binary):
+    # ELF64 little-endian, x86-64. Inspect the file directly on any CI host.
+    data = binary.read_bytes()
+    check(len(data) >= 64 and data[:7] == b"\x7fELF\x02\x01\x01"
+          and struct.unpack_from("<H", data, 18)[0] == 62, "Expected Linux amd64 ELF")
+    phoff, = struct.unpack_from("<Q", data, 32)
+    stride, count = struct.unpack_from("<HH", data, 54)
+    check(stride == 56 and count > 0 and phoff + stride * count <= len(data), "Invalid ELF program headers")
+    for i in range(count):
+        kind, offset, size = struct.unpack_from("<I4xQ16xQ", data, phoff + stride * i)
+        check(kind != 3, "Collector requires an ELF interpreter (PT_INTERP)")
+        if kind == 2:  # Static PIE may have PT_DYNAMIC relocations, but no DT_NEEDED.
+            check(offset + size <= len(data) and size % 16 == 0, "Invalid ELF dynamic segment")
+            tags = struct.iter_unpack("<qQ", data[offset:offset + size])
+            check(all(tag != 1 for tag, _ in tags), "Collector requires a shared library (DT_NEEDED)")
+    return hashlib.sha256(data).hexdigest()
 
 
 def docker(*args, token=None, timeout=180, exit_code=0):
@@ -132,10 +171,21 @@ class Api:
             for item in form["data"]
         ), "Missing native plugin settings entry")
         defaults = settings["data"]
-        for saved in (dict(defaults, intervalHours=2, jitterMinutes=0, concurrency=1), defaults):
+        check(defaults["workerDownloadPrefix"] == RELEASE_PREFIX and any(
+            item.get("key") == "workerDownloadPrefix" and item["type"] == "string"
+            and item["default"] == RELEASE_PREFIX for item in form["data"]
+        ), "Missing managed worker download prefix or wrong default")
+        check(defaults["maxOutputKiB"] == 4096 and any(
+            item.get("key") == "maxOutputKiB" and item["type"] == "number" and item["default"] == 4096
+            for item in form["data"]
+        ), "Missing managed collector output limit or wrong default")
+        for saved in (dict(defaults, intervalHours=2, jitterMinutes=0, concurrency=1, maxOutputKiB=64),
+                      dict(defaults, maxOutputKiB=8192),
+                      dict(defaults, maxOutputKiB=OUTPUT_KIB)):
             self.request("admin/plugin/configuration", {"short": "patchkit", "data": saved})
             policy = self.nodes()["policy"]
-            check(all(saved[k] == v for k, v in policy.items()), "Settings not applied after reload")
+            check(policy["maxOutputKiB"] == saved["maxOutputKiB"] and all(saved[k] == v for k, v in policy.items()),
+                  "Settings not applied after reload")
         try:
             Api(self.origin).nodes()
         except urllib.error.HTTPError as exc:
@@ -149,7 +199,7 @@ class Api:
         self.csrf = result["csrf"]
         return result
 
-    def run(self, action, ids, error=None):
+    def run(self, action, ids, error=None, *, limit_kib=OUTPUT_KIB):
         if action == "deploy":
             submission = self.request(PREFIX + "deployments", {"nodes": ids, "confirmed": True}, status=202)
         else:
@@ -166,19 +216,34 @@ class Api:
                       f"Wrong task identity: {row}")
                 check(row["status"] == ("failed" if error else "success") and row["error"] == error,
                       f"Unexpected {action} result: {row}")
-            return True
+            return entries
 
-        wait_for(f"Agent {action}", finished, timeout=150)
-        return run_id
+        entries = wait_for(f"Agent {action}", finished, timeout=150)
+        payloads = {}
+        for row in entries:
+            task = self.request("admin/task/" + row["task_id"])["data"]
+            if action == "deploy":
+                check("PATCHKIT_MAX_OUTPUT_KIB" not in task["command"], "Output limit leaked into deployment")
+                continue
+            check(task["command"] == f"PATCHKIT_MAX_OUTPUT_KIB={limit_kib} {REMOTE} {action}",
+                  "Wrong Agent command or output limit")
+            result, = task["results"]
+            check(result["client"] == row["uuid"] and result["exit_code"] == 0, "Wrong Agent result")
+            frame = result["result"]
+            check((len(frame.encode()) > limit_kib * 1024) == (error == "OUTPUT_TOO_LARGE"),
+                  "Unexpected Agent response size for configured limit")
+            payloads[row["uuid"]] = parse_frame(frame, action)
+        return run_id, payloads
 
     def packages(self, uuid, run_id):
         rows = []
-        for page in range(1, 100):
+        for page in range(1, 10001):
             path = f"nodes/{uuid}/packages?snapshot_id={run_id}&page={page}&limit=100"
             data = self.request(PREFIX + path)
             rows.extend(data["packages"])
             if len(rows) == data["total"]:
                 return rows
+            check(data["packages"] and len(rows) < data["total"], "Incorrect package pagination")
         raise RuntimeError("Unbounded pagination")
 
 
@@ -189,6 +254,7 @@ def setup_node(container, command, agent, fixtures):
            "dbus-uuidgen --ensure; mkdir -p /run/dbus; dbus-daemon --system --fork")
     docker("cp", agent, container + ":/usr/local/bin/agent")
     docker("cp", fixtures / "curl", container + ":/usr/local/bin/curl")
+    docker("cp", fixtures / "empty-bus.conf", container + ":/run/empty-bus.conf")
     docker("cp", BINARY, container + ":/run/patchkit-release")
     docker("cp", fixtures / "reference.pyz", container + ":" + REFERENCE)
     docker("exec", container, "chmod", "755", "/usr/local/bin/agent", "/usr/local/bin/curl")
@@ -196,9 +262,9 @@ def setup_node(container, command, agent, fixtures):
     docker("exec", container, "test", "!", "-e", REMOTE)
 
 
-def verify_install(container, digest, attempts):
+def verify_install(container, digest, expected_urls):
     downloads = docker("exec", container, "cat", "/run/patchkit-downloads").splitlines()
-    check(downloads == [RELEASE_URL] * attempts, f"{container}: unexpected release downloads")
+    check(downloads == expected_urls, f"{container}: unexpected worker downloads: {downloads}")
     modes = docker("exec", container, "stat", "-c", "%u:%g:%a", INSTALL_DIR, REMOTE).splitlines()
     check(modes == ["0:0:755", "0:0:755"], f"{container}: incorrect installation permissions: {modes}")
     check(docker("exec", container, "ls", "-A", INSTALL_DIR) == "patchkit", "Unexpected install leftovers")
@@ -207,98 +273,179 @@ def verify_install(container, digest, attempts):
 
 
 def isolate_native(container):
-    # Isolate the native client without removing libraries used by packagekitd
-    # or the test reference. Only the container's own bus socket is shared.
-    deps = docker("exec", container, "ldd", REMOTE)
-    for unwanted in ("not found", "libpackagekit", "libpython", "libgirepository"):
-        check(unwanted not in deps, f"{container}: unexpected runtime dependencies: {deps}")
-    libs = [word for word in deps.split() if word.startswith("/")]
+    # No loader, libraries, Python or PackageKit files in the client root.
     docker("exec", container, "mkdir", "-p", NATIVE + "/run/dbus", NATIVE + "/dev")
     docker("exec", container, "touch", NATIVE + "/dev/null")
-    docker("exec", container, "cp", "-L", "--parents", REMOTE, *libs,
+    docker("exec", container, "cp", "-L", "--parents", REMOTE,
            "/etc/passwd", "/etc/group", "/var/lib/dbus/machine-id", NATIVE)
     docker("exec", container, "ln", "-s", "../run", NATIVE + "/var/run")
     docker("exec", container, "sh", "-ec",
            'if [ -f /run/reboot-required ]; then touch "$1/run/reboot-required"; fi', "sh", NATIVE)
     for action in ("doctor", "scan"):
         local(container, action, "chroot", NATIVE, REMOTE, error="BUS_UNAVAILABLE")
+
+    pid = docker("exec", container, "dbus-daemon", "--config-file=/run/empty-bus.conf", "--fork", "--print-pid")
+    check(pid.isdecimal() and int(pid) > 1, "Invalid private D-Bus PID")
+    try:
+        for action in ("doctor", "scan"):
+            local(container, action, "env", "DBUS_SYSTEM_BUS_ADDRESS=unix:path=" + EMPTY_SOCKET,
+                  "chroot", NATIVE, REMOTE, error="SERVICE_UNAVAILABLE")
+    finally:
+        docker("exec", container, "sh", "-ec", 'kill "$1"', "sh", pid)
+    print(container, "isolated collector distinguished missing D-Bus and missing PackageKit", flush=True)
+
     socket = "/run/dbus/system_bus_socket"
     docker("exec", container, "ln", socket, NATIVE + socket)
 
 
-def local(container, action, *command, error=None):
-    frame = docker("exec", container, *command, action, timeout=100 if not error else 10,
-                   exit_code=1 if error else 0)
-    check(frame.startswith("PATCHKIT/1 ") and "\n" not in frame, "Invalid collector frame")
+def parse_frame(frame, action, schema=2, error=None):
+    frame = frame.removesuffix("\n")
+    check(frame.startswith(f"PATCHKIT/{schema} ") and "\n" not in frame, "Invalid collector frame")
     payload = json.loads(frame.split(" ", 1)[1])
-    check(payload["action"] == action and payload["schema"] == 1, "Wrong collector envelope")
+    check(payload["action"] == action and payload["schema"] == schema, "Wrong collector envelope")
+    check(payload["collector_version"] == ("0.1.0" if schema == 1 else VERSION), "Wrong collector version")
     if error:
-        check(payload["status"] == "error" and payload["error"]["code"] == error
+        check(payload["backend"] is None and payload["status"] == "error" and payload["error"]["code"] == error
               and "counts" not in payload and "packages" not in payload,
-              f"{container}: expected {error} for {action}, got {payload}")
+              f"Expected {error} for {action}, got {payload}")
     else:
         check(payload["status"] == "ok", f"Collector {action} failed")
     return payload
 
 
+def local(container, action, *command, schema=2, error=None):
+    frame = docker("exec", container, *command, action, timeout=100 if not error else 10,
+                   exit_code=1 if error else 0)
+    # docker() strips the single trailing LF. Count it in the wire budget.
+    return parse_frame(frame, action, schema, error), len(frame.encode()) + 1
+
+
+def expand_packages(rows):
+    expanded = []
+    for row in rows:
+        check(set(row) == {"id", "installed", "security", "restart"}, "Unexpected v2 package fields")
+        check(type(row["security"]) is bool and isinstance(row["installed"], list)
+              and all(isinstance(v, str) for v in row["installed"])
+              and (row["restart"] is None or isinstance(row["restart"], str)), "Wrong v2 package types")
+        name, candidate, arch, _ = row["id"].split(";")
+        expanded.append({
+            "id": row["id"], "name": name, "candidate": candidate, "arch": arch,
+            "installed": row["installed"], "restart": row["restart"],
+            "classification": "security" if row["security"] else "unknown",
+            "evidence": "packagekit.info.security" if row["security"] else "packagekit.info.unmarked",
+        })
+    return expanded
+
+
 def package_signatures(rows):
-    # Optional restart hints depend on the time-limited GetUpdateDetail call.
-    return sorted((r["id"], r["classification"], sorted(r["installed"])) for r in rows)
+    # Independent scans can differ in their time-limited GetUpdateDetail hints.
+    # The API is checked against its own Agent task including restart below.
+    signatures = {r["id"]: dict(r, restart=None, installed=sorted(r["installed"])) for r in rows}
+    check(len(signatures) == len(rows), "Duplicate package IDs")
+    return signatures
 
 
 def compare(container, action):
-    baseline = local(container, action, "/usr/bin/python3", "-I", REFERENCE)
-    binary = local(container, action, "chroot", NATIVE, REMOTE)
-    check(baseline["collector_version"] == "0.1.0" and binary["collector_version"] == VERSION,
-          f"{container}: wrong reference or native version")
+    baseline, old_size = local(container, action, "/usr/bin/python3", "-I", REFERENCE, schema=1)
+    binary, new_size = local(container, action, "env", OUTPUT_ENV, "chroot", NATIVE, REMOTE)
+    check(new_size <= OUTPUT_KIB * 1024, "Native response exceeded the configured limit")
     for key, value in baseline.items():
-        if key not in ("collected_at", "collector_version", "packages"):
+        if key not in ("schema", "collected_at", "collector_version", "packages", "truncated"):
             check(binary[key] == value, f"{container} {action}: native/reference {key} mismatch")
     if action == "scan":
-        check(package_signatures(binary["packages"]) == package_signatures(baseline["packages"]),
-              f"{container}: native/reference packages differ")
+        expected = package_signatures(baseline["packages"])
+        actual = package_signatures(expand_packages(binary["packages"]))
+        # The reference has a fixed 64 KiB limit, so v2 may return additional rows.
+        check(all(actual.get(key) == row for key, row in expected.items()), "Native/reference packages differ")
+        if not baseline["truncated"]:
+            check(not binary["truncated"] and len(actual) == len(expected), "Unexpected native truncation")
+        if expected and len(actual) == len(expected):
+            check(new_size < old_size, f"{container}: v2 scan was not smaller than v1")
+        print(container, f"v1 {old_size} bytes ({len(expected)} rows), v2 {new_size} bytes ({len(actual)} rows)",
+              flush=True)
     return binary
 
 
-def verify(api, containers):
+def verify(api, containers, digest):
     ids = list(containers)
     wait_for("Agent connections", lambda: sorted(n["uuid"] for n in api.nodes()["nodes"] if n["online"])
              == sorted(ids))
-    digest = hashlib.sha256(BINARY.read_bytes()).hexdigest()
+    check(api.nodes()["workerDownloadUrl"] == RELEASE_URL, "Wrong default download preview")
     api.run("deploy", ids)
     for container in containers.values():
-        verify_install(container, digest, 1)
+        verify_install(container, digest, [RELEASE_URL])
+
+    settings = api.request("admin/plugin/configuration?short=patchkit")["data"]["data"]
+    api.request("admin/plugin/configuration", {
+        "short": "patchkit", "data": dict(settings, workerDownloadPrefix=MIRROR_PREFIX + "/"),
+    })
+    check(api.nodes()["workerDownloadUrl"] == MIRROR_URL, "Wrong mirror download preview after reload")
+    api.run("deploy", ids)
+    for container in containers.values():
+        verify_install(container, digest, [RELEASE_URL, MIRROR_URL])
         docker("exec", container, "sh", "-ec", "printf corrupt > /run/patchkit-release")
     api.run("deploy", ids, error="DEPLOY_CHECKSUM")
     for container in containers.values():
-        verify_install(container, digest, 2)
+        verify_install(container, digest, [RELEASE_URL, MIRROR_URL, MIRROR_URL])
         isolate_native(container)
     for node in api.nodes()["nodes"]:
         check(node["doctor"] is None and node["latest"] is None, "Deployment wrote a diagnostic or scan")
-    print("Agent install verified on both nodes, bad checksum preserved the installed release", flush=True)
+    print("Default and mirror installs verified on both nodes, bad mirror checksum preserved the release", flush=True)
 
     for action in ("doctor", "scan"):
         with ThreadPoolExecutor(max_workers=2) as pool:
             expected = dict(zip(ids, pool.map(lambda c: compare(c, action), containers.values())))
-        run_id = api.run(action, ids)
+        run_id, agent = api.run(action, ids)
         for node in api.nodes()["nodes"]:
             uid = node["uuid"]
             baseline = expected[uid]
             actual = node["doctor" if action == "doctor" else "latest"]
             check(actual["snapshot_id"] == run_id, "Incorrect snapshot after " + action)
             check(baseline["backend"] == node["name"], "Unexpected PackageKit backend")
+            for key, value in agent[uid].items():
+                if key != "packages":
+                    check(actual[key] == value, f"{node['name']} {action}: Agent/API {key} mismatch")
             for key, value in baseline.items():
                 if key not in ("collected_at", "packages"):
                     check(actual[key] == value, f"{node['name']} {action}: {key} mismatch")
             if action == "scan":
                 rows = api.packages(uid, run_id)
-                check(package_signatures(rows) == package_signatures(baseline["packages"]),
+                check(rows == expand_packages(agent[uid]["packages"]), "API did not reconstruct v2 packages")
+                check(package_signatures(rows) == package_signatures(expand_packages(baseline["packages"])),
                       f"{node['name']}: remote native packages differ")
                 history = api.request(PREFIX + f"nodes/{uid}/history")["entries"]
-                check([e["action"] for e in history] == ["scan", "doctor", "deploy", "deploy"],
+                check([e["action"] for e in history] == ["scan", "doctor", "deploy", "deploy", "deploy"]
+                      and [e["error"] for e in history] == [None, None, "DEPLOY_CHECKSUM", None, None],
                       "Incomplete deployment and scan history")
             print(node["name"], action, "isolated native client, v0.1.0 reference and Agent matched",
                   actual.get("counts", actual.get("packagekit_version")), flush=True)
+
+
+def verify_large_response(api, uid, container, fixtures):
+    # Exercise the actual Agent transport independent of repository size. Replay
+    # the same valid frame after lowering the limit to test server enforcement.
+    data = json.loads((ROOT / "doc/examples/apt-v2.json").read_text(encoding="utf-8"))
+    rows = [dict(data["packages"][i % 2], id=f"testpackage{i};1.2.4;amd64;example-updates")
+            for i in range(1000)]
+    data.update(packages=rows, counts={"updates": 1000, "security_marked": 500, "unclassified": 500})
+    wire = ("PATCHKIT/2 " + json.dumps(data, separators=(",", ":")) + "\n").encode()
+    check(64 * 1024 < len(wire) <= OUTPUT_KIB * 1024, "Invalid large response fixture")
+    (fixtures / "response").write_bytes(wire)
+    (fixtures / "replay").write_bytes(b'#!/bin/sh\n[ "$1" = scan ] && cat /run/response\n')
+    docker("cp", fixtures / "response", container + ":/run/response")
+    docker("cp", fixtures / "replay", container + ":/run/replay")
+    docker("exec", container, "install", "-m", "0755", "/run/replay", REMOTE)
+    run_id, received = api.run("scan", [uid])
+    check(received[uid] == data, "Large response changed during transport")
+
+    settings = api.request("admin/plugin/configuration?short=patchkit")["data"]["data"]
+    api.request("admin/plugin/configuration", {"short": "patchkit", "data": dict(settings, maxOutputKiB=64)})
+    check(api.nodes()["policy"]["maxOutputKiB"] == 64, "Output limit not reloaded")
+    api.run("scan", [uid], error="OUTPUT_TOO_LARGE", limit_kib=64)
+    node = next(n for n in api.nodes()["nodes"] if n["uuid"] == uid)
+    check(node["latest"]["snapshot_id"] == run_id, "Oversize result replaced a successful scan")
+    check(api.packages(uid, run_id) == expand_packages(rows), "Snapshot changed after lowering the limit")
+    print(f"Agent preserved {len(wire)} bytes, oversize rejected after reload, snapshot retained", flush=True)
 
 
 def main():
@@ -308,10 +455,12 @@ def main():
     args = parser.parse_args()
     for path in (args.server, args.agent, PLUGIN, BINARY, SOURCE / "__main__.py"):
         check(path.is_file(), f"Missing {path}")
+    digest = static_digest(BINARY)
     network = "patchkit-test-" + secrets.token_hex(6)
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as cleanup:
         fixtures = Path(tmp)
         (fixtures / "curl").write_bytes(CURL_SHIM.encode())
+        (fixtures / "empty-bus.conf").write_bytes(EMPTY_BUS.encode())
         zipapp.create_archive(SOURCE, fixtures / "reference.pyz", filter=lambda path: path.suffix == ".py")
         net_id = docker("network", "create", network)
         cleanup.callback(docker, "network", "rm", net_id)
@@ -343,7 +492,9 @@ def main():
                    node, "agent", "-e", f"http://{server}:25774",
                    "--disable-auto-update", "--custom-ipv4", "127.0.0.1", "--custom-ipv6", "::1",
                    token=registration["token"])
-        verify(api, containers)
+        verify(api, containers, digest)
+        apt_id = next(uid for uid, node in containers.items() if node == nodes["apt"])
+        verify_large_response(api, apt_id, nodes["apt"], fixtures)
     print("PASS: Ubuntu 24.04 + Rocky Linux 9, temporary containers and network removed")
 
 

@@ -1,6 +1,9 @@
 'use strict'
 
-// PATCHKIT/1. Never pass agent output, exception text or error.message to the UI.
+// PATCHKIT/1 and PATCHKIT/2. Never expose raw output or error.message to the UI.
+const MIN_OUTPUT_KIB = 64
+const MAX_OUTPUT_KIB = 8192
+const DEFAULT_OUTPUT_KIB = 4096
 const BACKENDS = ['apt', 'aptcc', 'dnf', 'dnf5']
 const ERRORS = [
   'GI_MISSING',
@@ -40,24 +43,41 @@ function atom(value) {
   return typeof value === 'string' && /^[A-Za-z0-9._+:~^%-]{1,512}$/.test(value)
 }
 
-function validatePackage(pkg, seen) {
-  fields(pkg, ['id', 'name', 'arch', 'candidate', 'installed', 'classification', 'evidence'], 'restart')
-  check(typeof pkg.id === 'string' && atom(pkg.name) && atom(pkg.arch) && atom(pkg.candidate))
+function validatePackage(pkg, seen, schema, compact) {
+  if (compact) fields(pkg, ['id', 'installed', 'security', 'restart'])
+  else fields(pkg, ['id', 'name', 'arch', 'candidate', 'installed', 'classification', 'evidence'], 'restart')
+  // Bound the split even if an invalid ID consists entirely of separators.
+  check(typeof pkg.id === 'string' && pkg.id.length <= 4 * 512 + 3)
   const parts = pkg.id.split(';')
-  check(parts.length === 4 && parts[0] === pkg.name && parts[1] === pkg.candidate && parts[2] === pkg.arch)
+  check(parts.length === 4 && atom(parts[0]) && atom(parts[1]) && atom(parts[2]))
   check(/^[A-Za-z0-9._+:~^%/-]{0,512}$/.test(parts[3]) && parts[3].indexOf('//') < 0)
   check(!seen.has(pkg.id))
   seen.add(pkg.id)
   check(Array.isArray(pkg.installed) && pkg.installed.every(atom))
   check(new Set(pkg.installed).size === pkg.installed.length)
-  check(pkg.restart === undefined || RESTART.indexOf(pkg.restart) >= 0)
+  check((schema === 1 && pkg.restart === undefined) || RESTART.indexOf(pkg.restart) >= 0)
+  if (compact) {
+    check(typeof pkg.security === 'boolean')
+    return {
+      id: pkg.id,
+      name: parts[0],
+      arch: parts[2],
+      installed: pkg.installed,
+      candidate: parts[1],
+      classification: pkg.security ? 'security' : 'unknown',
+      evidence: pkg.security ? 'packagekit.info.security' : 'packagekit.info.unmarked',
+      restart: pkg.restart,
+    }
+  }
+  check(parts[0] === pkg.name && parts[1] === pkg.candidate && parts[2] === pkg.arch)
   check(
     (pkg.classification === 'security' && pkg.evidence === 'packagekit.info.security') ||
       (pkg.classification === 'unknown' && pkg.evidence === 'packagekit.info.unmarked')
   )
+  return pkg
 }
 
-function validateScan(data) {
+function validateScan(data, compact) {
   fields(
     data,
     BASE.concat(['metadata_refreshed_at', 'counts', 'reboot_required', 'truncated', 'packages']),
@@ -79,8 +99,9 @@ function validateScan(data) {
   check(data.truncated ? length < counts.updates : length === counts.updates)
   const seen = new Set()
   let marked = 0
-  for (const pkg of data.packages) {
-    validatePackage(pkg, seen)
+  for (let i = 0; i < length; i++) {
+    const pkg = validatePackage(data.packages[i], seen, data.schema, compact)
+    if (compact) data.packages[i] = pkg
     if (pkg.classification === 'security') marked++
   }
   // For truncated results each visible subtotal must fit its declared total.
@@ -101,8 +122,13 @@ function validateDoctor(data) {
 
 function countKeys(value) {
   if (!value || typeof value !== 'object') return 0
+  if (Array.isArray(value)) {
+    let count = 0
+    for (const item of value) count += countKeys(item)
+    return count
+  }
   const keys = Object.keys(value)
-  let count = Array.isArray(value) ? 0 : keys.length
+  let count = keys.length
   for (const key of keys) count += countKeys(value[key])
   return count
 }
@@ -128,35 +154,75 @@ function decode(source) {
   } catch (_) {
     throw new Error('INVALID_RESULT')
   }
-  check(data && typeof data === 'object' && countKeys(data) === members)
+  check(data && typeof data === 'object' && !Array.isArray(data) && countKeys(data) === members)
   return data
 }
 
-function parse(output, exitCode, action) {
+function validateEnvelope(data, action) {
+  check(data && typeof data === 'object' && !Array.isArray(data))
+  check(
+    (data.schema === 1 && ['0.1.0', '0.1.1', '0.1.2'].includes(data.collector_version)) ||
+      (data.schema === 2 && data.collector_version === '0.1.2'),
+    'UNSUPPORTED_PROTOCOL'
+  )
+  check(data.action === action, 'ACTION_MISMATCH')
+  timestamp(data.collected_at)
+}
+
+function validateSuccess(data, compact) {
+  check(data.status === 'ok' && data.error === null && BACKENDS.indexOf(data.backend) >= 0)
+  if (data.action === 'scan') validateScan(data, compact)
+  else validateDoctor(data)
+  return data
+}
+
+// Persisted rows are already expanded, even for schema 2. A new wire budget
+// must never invalidate a previously accepted snapshot.
+function validateSnapshot(data, action) {
+  check(action === 'scan' || action === 'doctor', 'ACTION_MISMATCH')
+  validateEnvelope(data, action)
+  return validateSuccess(data, false)
+}
+
+// The plugin runtime does not require Buffer or TextEncoder. Count the extra
+// UTF-8 bytes beyond each UTF-16 code unit without making an encoded copy.
+function checkWireSize(output, maxOutputKiB) {
+  check(Number.isInteger(maxOutputKiB) && maxOutputKiB >= MIN_OUTPUT_KIB && maxOutputKiB <= MAX_OUTPUT_KIB)
+  const limit = maxOutputKiB * 1024
+  let bytes = output.length
+  check(bytes <= limit, 'OUTPUT_TOO_LARGE')
+  if (!/[^\x00-\x7f]/.test(output)) return
+  for (let i = 0; i < output.length; i++) {
+    const c = output.charCodeAt(i)
+    if (c < 0x80) continue
+    if (c >= 0xd800 && c <= 0xdfff) {
+      const low = output.charCodeAt(++i)
+      check(c < 0xdc00 && low >= 0xdc00 && low <= 0xdfff)
+    }
+    bytes += c < 0x800 ? 1 : 2
+    check(bytes <= limit, 'OUTPUT_TOO_LARGE')
+  }
+}
+
+function parse(output, exitCode, action, maxOutputKiB = DEFAULT_OUTPUT_KIB) {
   check(action === 'scan' || action === 'doctor', 'ACTION_MISMATCH')
   check(Number.isInteger(exitCode), 'EXIT_MISMATCH')
   check(typeof output === 'string', 'MISSING_RESULT')
-  check(output.length <= 65536, 'OUTPUT_TOO_LARGE')
-  if (/[^\x00-\x7f]/.test(output)) {
-    let size
-    try {
-      size = encodeURIComponent(output).replace(/%../g, '_').length
-    } catch (_) {
-      throw new Error('INVALID_RESULT')
-    }
-    check(size <= 65536, 'OUTPUT_TOO_LARGE')
-  }
+  checkWireSize(output, maxOutputKiB)
   if (exitCode === -1 && output.trim() === 'Remote control is disabled.') {
     throw new Error('REMOTE_DISABLED')
   }
-  const frames = output.split(/\r?\n/).filter((line) => line.indexOf('PATCHKIT/') === 0)
-  check(frames.length, exitCode === 0 ? 'MISSING_RESULT' : 'START_FAILED')
-  check(frames.length === 1, 'DUPLICATE_RESULT')
-  check(frames[0].indexOf('PATCHKIT/1 ') === 0, 'UNSUPPORTED_PROTOCOL')
-  const data = decode(frames[0].slice('PATCHKIT/1 '.length))
-  check(data.schema === 1 && ['0.1.0', '0.1.1'].includes(data.collector_version), 'UNSUPPORTED_PROTOCOL')
-  check(data.action === action, 'ACTION_MISMATCH')
-  timestamp(data.collected_at)
+  // Agent output can include stderr. Avoid splitting a large stream into lines.
+  const marker = /(?:^|\n)PATCHKIT\//g
+  check(marker.test(output), exitCode === 0 ? 'MISSING_RESULT' : 'START_FAILED')
+  const start = marker.lastIndex
+  check(!marker.test(output), 'DUPLICATE_RESULT')
+  const version = output.slice(start, start + 2)
+  check(version === '1 ' || version === '2 ', 'UNSUPPORTED_PROTOCOL')
+  const end = output.indexOf('\n', start)
+  const data = decode(output.slice(start + 2, end === -1 ? output.length : end))
+  check(data.schema === Number(version[0]), 'UNSUPPORTED_PROTOCOL')
+  validateEnvelope(data, action)
   if (data.status === 'error') {
     check(exitCode !== 0, 'EXIT_MISMATCH')
     fields(data, BASE)
@@ -167,10 +233,7 @@ function parse(output, exitCode, action) {
     throw new Error(data.error.code)
   }
   check(exitCode === 0, 'EXIT_MISMATCH')
-  check(data.status === 'ok' && data.error === null && BACKENDS.indexOf(data.backend) >= 0)
-  if (action === 'scan') validateScan(data)
-  else validateDoctor(data)
-  return data
+  return validateSuccess(data, data.schema === 2)
 }
 
-module.exports = { parse }
+module.exports = { parse, validateSnapshot, MIN_OUTPUT_KIB, MAX_OUTPUT_KIB, DEFAULT_OUTPUT_KIB }

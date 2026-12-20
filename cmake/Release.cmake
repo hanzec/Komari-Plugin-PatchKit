@@ -1,3 +1,7 @@
+if(NOT PATCHKIT_STATIC_MUSL OR PATCHKIT_COVERAGE)
+    # Development and instrumented binaries are not release artifacts.
+    return()
+endif()
 add_custom_target(release
     COMMAND "${CMAKE_COMMAND}"
         "-DVERSION=${PROJECT_VERSION}" "-DCOLLECTOR=$<TARGET_FILE:patchkit>"

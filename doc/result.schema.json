@@ -1,22 +1,33 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Komari PatchKit 0.1.1 · PATCHKIT/1",
+  "title": "Komari PatchKit 0.1.2 · PATCHKIT/1 & PATCHKIT/2",
   "description": "单行协议头之后的 JSON。插件另校验退出码、动作、完整包 ID、ID 唯一性、分类计数和截断关系。",
   "type": "object",
   "required": ["schema", "collector_version", "collected_at", "action", "status", "backend", "error"],
   "properties": {
-    "schema": { "const": 1 },
-    "collector_version": { "enum": ["0.1.0", "0.1.1"] },
+    "schema": { "enum": [1, 2] },
+    "collector_version": { "enum": ["0.1.0", "0.1.1", "0.1.2"] },
     "collected_at": { "$ref": "#/$defs/time" },
     "action": { "enum": ["scan", "doctor", "invalid"] },
     "status": { "enum": ["ok", "error"] },
     "backend": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/backend" }] },
     "error": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/error" }] }
   },
+  "if": { "properties": { "schema": { "const": 2 } } },
+  "then": {
+    "properties": {
+      "collector_version": { "const": "0.1.2" },
+      "packages": { "type": "array", "items": { "$ref": "#/$defs/compactPackage" } }
+    }
+  },
+  "else": {
+    "properties": { "packages": { "type": "array", "items": { "$ref": "#/$defs/package" } } }
+  },
   "oneOf": [
     {
       "properties": {
         "status": { "const": "error" },
+        "packages": false,
         "error": { "$ref": "#/$defs/error" }
       }
     },
@@ -24,6 +35,7 @@
       "required": ["packagekit_version", "capabilities"],
       "properties": {
         "action": { "const": "doctor" },
+        "packages": false,
         "status": { "const": "ok" },
         "backend": { "$ref": "#/$defs/backend" },
         "error": { "type": "null" },
@@ -63,7 +75,7 @@
           }
         },
         "truncated": { "type": "boolean" },
-        "packages": { "type": "array", "items": { "$ref": "#/$defs/package" } }
+        "packages": { "type": "array" }
       },
       "if": { "properties": { "reboot_required": { "const": true } } },
       "then": {
@@ -83,6 +95,17 @@
     "backend": { "enum": ["apt", "aptcc", "dnf", "dnf5"] },
     "count": { "type": "integer", "minimum": 0, "maximum": 2147483647 },
     "atom": { "type": "string", "pattern": "^[A-Za-z0-9._+:~^%-]{1,512}$" },
+    "compactPackage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "installed", "security", "restart"],
+      "properties": {
+        "id": { "$ref": "#/$defs/package/properties/id" },
+        "installed": { "$ref": "#/$defs/package/properties/installed" },
+        "security": { "type": "boolean", "description": "true 表示后端明确标记为安全更新，false 表示分类未知。" },
+        "restart": { "$ref": "#/$defs/package/properties/restart" }
+      }
+    },
     "package": {
       "type": "object",
       "additionalProperties": false,

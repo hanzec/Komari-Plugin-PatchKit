@@ -7,8 +7,7 @@ namespace patchkit {
 using nlohmann::json;
 
 namespace {
-constexpr std::string_view prefix = "PATCHKIT/1 ";
-constexpr std::size_t max_bytes = 64 * 1024;
+constexpr std::string_view prefix = "PATCHKIT/2 ";
 
 struct Error {
     const char* code;
@@ -24,7 +23,7 @@ constexpr Error errors[] = {
     {"TRANSACTION_FAILED", "PackageKit 查询事务失败。"},
     {"PACKAGE_INVALID", "PackageKit 返回的包标识无效或不适合回传。"},
     {"TIMEOUT", "采集器查询超时。"},
-    {"INVALID_ACTION", "仅支持 doctor 和 scan。"},
+    {"INVALID_ACTION", "仅支持 doctor 和 scan，输出上限须为 64–8192 KiB 的整数。"},
 };
 
 Error lookup(std::string_view code) {
@@ -67,14 +66,16 @@ std::string timestamp() {
 }
 
 std::string encode(const std::string& action, const std::string& backend, json payload,
-                   const Failure* failure) {
+                   const Failure* failure, std::size_t limit_kib) {
+    if (!valid_output_kib(limit_kib)) throw Failure("INVALID_ACTION");
+    const auto max_bytes = limit_kib * 1024;
     const bool valid_action = action == "doctor" || action == "scan";
     const bool valid_backend = supported_backend(backend);
     if (!failure && !valid_action) throw Failure("INVALID_ACTION");
     if (!failure && !valid_backend) throw Failure("BACKEND_UNSUPPORTED");
     if (!payload.is_object()) throw Failure("INTERNAL_ERROR");
 
-    payload["schema"] = 1;
+    payload["schema"] = 2;
     payload["collector_version"] = PATCHKIT_VERSION;
     payload["action"] = valid_action ? action : "invalid";
     payload["status"] = failure ? "error" : "ok";
@@ -93,13 +94,17 @@ std::string encode(const std::string& action, const std::string& backend, json p
         auto rows = std::exchange(packages, json::array());
         // Reserve the full envelope, LF, and "false" (one byte longer than "true").
         payload["truncated"] = false;
-        std::size_t size = prefix.size() + payload.dump().size() + 1;
+        const auto base = prefix.size() + payload.dump().size() + 1;
+        if (base > max_bytes) throw Failure("INTERNAL_ERROR");
+        auto remaining = max_bytes - base;
         for (auto& row : rows) {
-            size += row.dump().size() + (packages.empty() ? 0 : 1);
-            if (size > max_bytes) {
+            const auto bytes = row.dump().size();
+            const std::size_t separator = packages.empty() ? 0 : 1;
+            if (separator > remaining || bytes > remaining - separator) {
                 payload["truncated"] = true;
                 break;
             }
+            remaining -= separator + bytes;
             packages.push_back(std::move(row));
         }
     }
@@ -119,23 +124,16 @@ bool supported_backend(std::string_view backend) {
 void Inventory::candidate(const std::string& id, bool security) {
     std::string_view remaining(id);
     const auto name = take_field(remaining);
-    const auto version = take_field(remaining);
+    take_field(remaining); // Validate the version, which remains in the full ID.
     const auto arch = take_field(remaining);
     if (!valid_field(remaining, true)) throw Failure("PACKAGE_INVALID");
 
     // Only identical full IDs are duplicates. Security evidence is sticky.
     const auto [entry, inserted] = index_.emplace(id, rows_.size());
     if (inserted) {
-        rows_.push_back(json{
-            {"id", id}, {"name", name}, {"arch", arch}, {"candidate", version},
-            {"installed", json::array()}, {"restart", nullptr},
-            {"classification", "unknown"}, {"evidence", "packagekit.info.unmarked"},
-        });
-    }
-    if (security) {
-        auto& row = rows_.at(entry->second);
-        row["classification"] = "security";
-        row["evidence"] = "packagekit.info.security";
+        rows_.push_back({id, name, arch, security, std::nullopt});
+    } else if (security) {
+        rows_.at(entry->second).security = true;
     }
 }
 
@@ -152,23 +150,31 @@ void Inventory::restart(const std::string& id, const std::string& value) {
     if (entry == index_.end()) return;
     const bool valid = value == "none" || value == "application" || value == "session" ||
                        value == "system" || value == "security-session" || value == "security-system";
-    rows_.at(entry->second)["restart"] = valid ? json(value) : json(nullptr);
+    rows_.at(entry->second).restart = valid ? std::optional<std::string>(value) : std::nullopt;
 }
 
 json Inventory::finish(bool reboot_flag) {
     std::size_t marked = 0;
-    for (auto& row : rows_) {
-        const auto versions = versions_.find({row.at("name").get<std::string>(),
-                                              row.at("arch").get<std::string>()});
-        if (versions != versions_.end()) row["installed"] = versions->second;
-        if (row.at("classification") == "security") ++marked;
+    json packages = json::array();
+    for (const auto& row : rows_) {
+        const auto versions = versions_.find({row.name, row.arch});
+        // The full PackageKit ID already carries the name, candidate and arch.
+        // A false security flag only means there is no positive security marker.
+        packages.push_back(json{
+            {"id", row.id},
+            {"installed", versions == versions_.end() ? json::array() : json(versions->second)},
+            {"security", row.security},
+            {"restart", row.restart ? json(*row.restart) : json(nullptr)},
+        });
+        if (row.security) ++marked;
     }
     const auto total = rows_.size();
+    rows_.clear();
     index_.clear();
     versions_.clear();
     return {
         {"counts", {{"updates", total}, {"security_marked", marked}, {"unclassified", total - marked}}},
-        {"packages", std::exchange(rows_, json::array())},
+        {"packages", std::move(packages)},
         {"truncated", false},
         {"reboot_required", reboot_flag ? json(true) : json(nullptr)},
         {"reboot_source", reboot_flag ? json("/run/reboot-required") : json(nullptr)},
@@ -176,12 +182,12 @@ json Inventory::finish(bool reboot_flag) {
     };
 }
 
-std::string frame(const std::string& action, const std::string& backend, json payload) {
-    return encode(action, backend, std::move(payload), nullptr);
+std::string frame(const std::string& action, const std::string& backend, json payload, std::size_t limit_kib) {
+    return encode(action, backend, std::move(payload), nullptr, limit_kib);
 }
 
 std::string frame(const std::string& action, const std::string& backend, const Failure& failure) {
-    return encode(action, backend, json::object(), &failure);
+    return encode(action, backend, json::object(), &failure, default_output_kib);
 }
 
 } // namespace patchkit

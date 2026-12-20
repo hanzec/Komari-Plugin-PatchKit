@@ -17,6 +17,7 @@ interface Context {
   nodes: Inventory
   user: string
   policy: Policy
+  workerDownloadUrl: string | null
 }
 
 function valid(condition: boolean): asserts condition {
@@ -59,7 +60,7 @@ export function routes(server: KomariServer, service: Service): void {
         const nodes: Inventory = await inventory(server, path === '/nodes' || queued)
         if (body && !body.nodes.every((node) => nodes.has(node))) fail(403, 'FORBIDDEN')
         if (path.includes(':uuid') && (!uuid(id) || !nodes.has(id))) fail(403, 'FORBIDDEN')
-        const data = handle({ nodes, user, policy: config.policy }, input)
+        const data = handle({ nodes, user, policy: config.policy, workerDownloadUrl: config.workerDownloadUrl }, input)
         res.statusCode = queued ? 202 : 200
         res.end(JSON.stringify(data))
       } catch (err) {
@@ -79,13 +80,13 @@ export function routes(server: KomariServer, service: Service): void {
 
   route('/nodes', 'GET',
     ({ query }) => ({ group: query.group, status: query.status }),
-    ({ nodes, user, policy }, { group, status }) => {
+    ({ nodes, user, policy, workerDownloadUrl }, { group, status }) => {
       const list = Array.from(nodes.values())
         .map(service.describe)
         .filter((n) => (group == null || n.group === group) &&
           (!status || (n.last ? n.last.status : 'unchecked') === status))
       list.sort((a, b) => rank(a) - rank(b))
-      return { nodes: list, csrf: csrf.issue(user), policy }
+      return { nodes: list, csrf: csrf.issue(user), policy, workerDownloadUrl }
     }
   )
 
