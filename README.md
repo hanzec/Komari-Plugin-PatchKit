@@ -1,22 +1,22 @@
-# Komari PatchKit v0.1.2 本地预览版
+# Komari PatchKit v0.1.2
 
 Komari 管理员可用原版 Agent 安装和升级 PatchKit 采集器（Worker），盘点 Linux 节点的软件包更新，查看安全标记、重启提示、历史快照和失败原因。插件不会升级 Komari Agent、安装系统补丁、重启节点或强制刷新仓库。
 
-**v0.1.2 尚未发布。** 这版将 musl、GLib、GObject、GIO 和 PackageKit 客户端静态链接到 Linux x86-64 采集器。节点无需为采集器安装共享库。查询更新仍需节点自己的系统 D-Bus、PackageKit 服务和发行版后端。
+v0.1.2 将 musl、GLib、GObject、GIO 和 PackageKit 客户端静态链接到 Linux x86-64 采集器。节点无需为采集器安装共享库。查询更新仍需节点自己的系统 D-Bus、PackageKit 服务和发行版后端。
 
 新版采集器用 `PATCHKIT/2` 发送精简 JSON，压缩交给 Komari 原生 gzip。插件会还原软件包明细，兼容旧版回包和历史快照。单节点回包默认上限为 4 MiB，可在插件设置中调整。
 
-[正式版 v0.1.1 下载](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.1) · [v0.1.2 预览说明](doc/RELEASE.md) · [节点部署与排障](doc/deployment.md)
+[下载 v0.1.2](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.2) · [发布说明](doc/RELEASE.md) · [节点部署与排障](doc/deployment.md)
 
 正式版 v0.1.1 仍依赖节点的 GLib、GObject、GIO 等共享库。两版使用相同的安装路径，升级时请先更新服务端插件，旧插件无法识别 v0.1.2 采集器的回包。
 
 ![v0.1.0 在 Ubuntu 和 Rocky Linux 测试环境中的只读扫描结果](doc/preview.png)
 
-## 本地试用 v0.1.2
+## 安装 v0.1.2
 
-1. 在装有 CMake 3.25+ 和 Docker 的主机上，从仓库根目录执行 `cmake -P cmake/Build.cmake`。构建产物位于 `dist/`。
-2. 在 Komari 后台「插件管理」上传 `dist/komari-plugin-patchkit.zip`，确认权限后启用。首次安装采集器需要管理员确认。
-3. 预览版在 GitHub 上还没有下载附件。将同一次构建的 `dist/patchkit-linux-amd64` 放到节点可访问的 [HTTPS 镜像](doc/deployment.md#配置下载镜像)，设置下载前缀。也可将该文件和 `SHA256SUMS` 复制到测试节点[手动部署](doc/deployment.md#手动部署)。
+1. 下载 [komari-plugin-patchkit.zip](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.2/komari-plugin-patchkit.zip) 和 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.2/SHA256SUMS)，核对插件的 SHA-256。GitHub 自动生成的源码压缩包不能作为插件上传。
+2. 在 Komari 后台「插件管理」上传插件 ZIP，审阅权限后启用。已有部署请先暂停定时扫描并备份插件数据和旧采集器。
+3. 节点默认从本项目的 GitHub Release 下载配套采集器。无法直接访问时，可以[配置 HTTPS 镜像](doc/deployment.md#配置下载镜像)，或下载 [patchkit-linux-amd64](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.2/patchkit-linux-amd64) 并按校验清单[手动部署](doc/deployment.md#手动部署)。
 4. 进入 **插件设置 → Komari PatchKit → 打开补丁管理**。新节点勾选后点 **安装采集器**，已有 v0.1.1 的节点按下文升级。远程安装与升级要求 Agent 以 root 身份运行并允许远程任务，节点需提供 `curl`、GNU `coreutils` 和 `flock`。
 5. 首次安装或手动部署后，勾选节点，点 **节点自检**。通过后点 **检查更新**。点节点行查看软件包、自检能力和任务历史。
 
@@ -26,14 +26,9 @@ Komari 管理员可用原版 Agent 安装和升级 PatchKit 采集器（Worker�
 
 升级后自动运行 `doctor`，失败时尝试恢复旧文件。点节点行进入 **任务历史 → 只看采集器升级** 查看版本变化和回滚结果。**自动升级默认关闭**，管理员开启后，仅对已启用定时扫描、定时扫描成功且在线的旧版节点生效。详见[升级与回滚](doc/deployment.md#升级与回滚)。
 
-## 正式版 v0.1.1 远程安装
-
-1. 下载 [komari-plugin-patchkit.zip](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.1/komari-plugin-patchkit.zip) 和 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.1/SHA256SUMS)，核对插件校验值。在 Komari 后台「插件管理」直接上传该 ZIP，审阅权限后启用。GitHub 自动生成的源码压缩包不能作为插件上传。
-2. 进入 **插件设置 → Komari PatchKit**（`/admin/plugins/config?short=patchkit`）。修改扫描策略、保留期或来源后点「保存并重载」。通过表单上方的 **打开补丁管理** 或「插件功能 → 补丁管理」进入管理页。
-3. 先勾选一台 Linux x86-64 测试机，点 **安装采集器**，核对目标节点和安装路径后点 **确认安装**。该操作需要 Agent 以 root 运行，节点有 `curl`、`coreutils` 并能访问 GitHub Releases。不满足条件时可由管理员[手动部署](doc/deployment.md#手动部署)。
-4. 勾选安装成功的节点，点 **节点自检** 验证系统 D-Bus、PackageKit 服务和查询权限。自检通过后点 **检查更新**。点节点行查看软件包、自检能力和任务历史。刷新列表不会触发扫描。
-
 **远程安装会写入节点文件。** 管理员确认后，插件通过 Komari `admin:exec` 让节点下载固定版本的采集器。节点核对插件内置的 SHA-256 和采集器版本后，原子替换 `/opt/komari/patchkit/patchkit`。安装不会自动补齐依赖或修改 PackageKit、Agent 和权限策略。
+
+旧版下载与安装说明见 [v0.1.1](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.1) 和 [v0.1.0](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.0)。请使用同一版本的插件、采集器和校验清单。
 
 ## 常见问题
 

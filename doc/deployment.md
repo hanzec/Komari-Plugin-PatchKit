@@ -8,7 +8,7 @@
 
 | 版本 | 采集器自身的运行依赖 | 安装方式 |
 | --- | --- | --- |
-| v0.1.2 本地预览版 | musl 全静态构建，无需动态加载器或节点上的 GLib、GObject、GIO 共享库 | 通过 HTTPS 镜像远程安装或手动部署同次构建的文件 |
+| [v0.1.2 正式版](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.2) | musl 全静态构建，无需动态加载器或节点上的 GLib、GObject、GIO 共享库 | 通过 GitHub Releases 或 HTTPS 镜像远程安装、升级，也可手动部署 |
 | [v0.1.1 正式版](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.1) | 以 Rocky Linux 9（glibc 2.34）为构建基线，需要节点提供 GLib、GObject、GIO 等共享库 | 用对应插件远程安装或手动部署 |
 
 **两个版本都需要节点提供系统 D-Bus、PackageKit 服务和发行版包管理后端。** 全静态采集器内置的是 PackageKit 1.2.8 客户端库。`doctor` 显示节点上的服务版本，可能与客户端版本不同。
@@ -33,12 +33,14 @@ dnf install PackageKit dbus
 
 安装目标为 `/opt/komari/patchkit/patchkit`。首次部署建议先选一台测试机。已有旧版采集器时，请先更新服务端插件，再按[升级与回滚](#升级与回滚)操作。
 
+下载 v0.1.2 的 [komari-plugin-patchkit.zip](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.2/komari-plugin-patchkit.zip) 和 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.2/SHA256SUMS)。核对 ZIP 的 SHA-256 后，在 Komari 后台「插件管理」上传并启用该 ZIP。节点能访问 GitHub Releases 时，直接[通过 Komari 远程安装](#通过-komari-远程安装)即可。
+
 ### 配置下载镜像
 
-v0.1.2 尚未发布，默认 GitHub 地址没有对应附件。若要远程试用，请用同一次[完整构建](../README.md#构建插件和采集器)的插件 ZIP 和采集器。
+镜像为可选配置。v0.1.2 插件默认从 GitHub Releases 下载 [patchkit-linux-amd64](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.2/patchkit-linux-amd64)。若节点无法访问 GitHub，可按以下步骤改用 HTTPS 镜像。
 
-1. 将 `dist/patchkit-linux-amd64` 原样放在镜像的版本目录下。例如让节点能下载 `https://mirror.example.com/patchkit/v0.1.2/patchkit-linux-amd64`。
-2. 在 Komari 后台上传并启用同次构建的插件，进入 **插件设置 → Komari PatchKit → 采集器安装与升级**，在 **Worker 二进制下载地址前缀** 中填入 `https://mirror.example.com/patchkit`，点「保存并重载」。
+1. 将上述采集器原样放在镜像的版本目录下。例如让节点能下载 `https://mirror.example.com/patchkit/v0.1.2/patchkit-linux-amd64`。若自行构建，请使用同一次[完整构建](../README.md#构建插件和采集器)的插件 ZIP 和采集器。
+2. 进入 **插件设置 → Komari PatchKit → 采集器安装与升级**，在 **Worker 二进制下载地址前缀** 中填入 `https://mirror.example.com/patchkit`，点「保存并重载」。
 
 前缀留空恢复默认值 `https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download`。插件去掉末尾斜杠，自动追加 `/v{版本号}/patchkit-linux-amd64`。修改前缀只影响新建批次，已排队和执行中的任务仍使用提交时的地址。
 
@@ -46,12 +48,12 @@ v0.1.2 尚未发布，默认 GitHub 地址没有对应附件。若要远程试�
 
 ### 通过 Komari 远程安装
 
-[v0.1.1 正式版](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.1) 从本项目 GitHub Releases 下载。v0.1.2 预览版可按上文配置镜像。节点须为 Linux x86-64，Agent 以 root 身份运行且允许远程任务，系统有 `curl`、`coreutils`，并能访问下载地址。若条件不满足，可直接[手动部署](#手动部署)，保留现有 Agent 权限和网络策略。
+v0.1.1 和 v0.1.2 均默认从本项目 GitHub Releases 下载对应版本的采集器。节点须为 Linux x86-64，Agent 以 root 身份运行且允许远程任务，系统有 `curl`、`coreutils`，并能访问下载地址。若条件不满足，可直接[手动部署](#手动部署)，保留现有 Agent 权限和网络策略。
 
 v0.1.2 的远程安装和升级还使用 `flock`（util-linux）锁定目标目录，依赖 GNU `coreutils` 提供的 `timeout`、`sort -V` 等工具。升级时目标目录所在文件系统须支持硬链接。已有的采集器及其上级目录须归 root 所有，不能是符号链接，也不能允许组或其他用户写入。
 
 1. 确认插件已经上传并启用，进入「插件设置 → Komari PatchKit → 打开补丁管理」。
-2. 勾选目标节点，点「安装采集器」。核对节点和安装路径。v0.1.2 仅允许首次安装或同版重装，确认完整下载地址与镜像文件地址一致后点「确认安装」。
+2. 勾选目标节点，点「安装采集器」。核对节点和安装路径。v0.1.2 仅允许首次安装或同版重装，确认下载地址指向对应版本的 GitHub 附件或镜像文件后点「确认安装」。
 3. 插件通过 `admin:exec` 下发[固定安装脚本](../src/plugin/deploy.sh.in)。节点下载固定版本的 `patchkit-linux-amd64`，比对插件内置的 SHA-256，再执行 `--version` 核对版本。两项检查通过后才在目标目录原子替换可执行文件。安装不会修改系统软件包、PackageKit、Agent 或权限策略。
 4. 在任务记录中逐台确认结果。勾选安装成功的节点，点「节点自检」，通过后点「检查更新」。安装任务本身不验证后端查询能力。
 
@@ -78,7 +80,7 @@ v0.1.2 管理的是 PatchKit 采集器（Worker）。**目标版本由服务端�
 
 将以下任一组文件复制到 Linux x86-64 节点。请勿混用两个版本的采集器和校验清单。
 
-- v0.1.2 本地预览版使用[全静态构建](../README.md#构建插件和采集器)生成的 `dist/patchkit-linux-amd64` 和 `dist/SHA256SUMS`。
+- v0.1.2 正式版使用 [patchkit-linux-amd64](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.2/patchkit-linux-amd64) 和 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.2/SHA256SUMS)。
 - v0.1.1 正式版使用 [patchkit-linux-amd64](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.1/patchkit-linux-amd64) 和 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.1/SHA256SUMS)。
 
 在文件所在目录执行校验。
@@ -122,7 +124,7 @@ mv -Tf /opt/komari/patchkit/patchkit.new /opt/komari/patchkit/patchkit
 
 **只在 Komari 服务器上传插件，节点工具会自动安装吗？**
 
-不会。管理员要在补丁管理页勾选目标节点，点击「安装采集器」并确认。预览版需先[配置下载镜像](#配置下载镜像)，也可手动部署到节点后执行「节点自检」。
+不会。管理员要在补丁管理页勾选目标节点，点击「安装采集器」并确认。节点无法访问 GitHub Releases 时，v0.1.2 可[配置下载镜像](#配置下载镜像)，也可手动部署到节点后执行「节点自检」。
 
 **为什么安装成功后仍提示 `SERVICE_UNAVAILABLE`？**
 
