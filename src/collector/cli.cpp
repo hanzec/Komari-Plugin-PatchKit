@@ -1,12 +1,15 @@
 #include "cli.hpp"
 #include "protocol.hpp"
+#include "status.hpp"
 
+#include <algorithm>
 #include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <string_view>
 #include <thread>
 
 #include <CLI/CLI.hpp>
@@ -23,6 +26,64 @@ using patchkit::frame;
 int emit(const std::string& wire, int status) {
     return std::fwrite(wire.data(), 1, wire.size(), stdout) == wire.size() &&
            std::fflush(stdout) == 0 ? status : EXIT_FAILURE;
+}
+
+// Feed sudo an optional package and task ID on separate lines. Never inherit the
+// terminal or let a caller append extra input to the privileged operation.
+bool prepare_input(const std::string& line) {
+    int fds[2];
+    if (::pipe(fds) != 0) return false;
+    // At most 273 bytes, smaller than PIPE_BUF even before the reader starts.
+    const bool written = line.empty() ||
+        ::write(fds[1], line.data(), line.size()) == static_cast<ssize_t>(line.size());
+    ::close(fds[1]);
+    const bool ready = written && ::dup2(fds[0], STDIN_FILENO) == STDIN_FILENO;
+    if (fds[0] != STDIN_FILENO) ::close(fds[0]);
+    return ready;
+}
+
+int maintenance(int argc, char** argv) {
+    const bool update = std::string_view(argv[1]) == "update";
+    const bool single = update && argc == 3 && patchkit::valid_package(argv[2]);
+    if (argc != 2 && !single) {
+        std::fputs("Usage: patchkit update [package]\n"
+                   "       patchkit upgrade\n"
+                   "Run patchkit --help to review the effects before proceeding.\n", stderr);
+        return 2;
+    }
+    std::string input = single ? std::string(argv[2]) + '\n' : std::string{};
+    if (const char* id = std::getenv("PATCHKIT_TASK_ID")) {
+        if (!patchkit::valid_task_id(id)) {
+            std::fputs("Invalid PATCHKIT_TASK_ID. Expected 16 digits.\n", stderr);
+            return 2;
+        }
+        input.append(id).push_back('\n');
+    }
+    if (!prepare_input(input)) {
+        std::fputs("Cannot prepare input for APT maintenance.\n", stderr);
+        return EXIT_FAILURE;
+    }
+
+    // Replace this process, preserving the helper's exit status and output.
+    // No shell, package names in argv, inherited environment or query timeout.
+    char sudo_path[] = "/usr/bin/sudo";
+    char non_interactive[] = "-n";
+    char ignore_cache[] = "-k";
+    char run_as[] = "-u";
+    char root[] = "root";
+    char separator[] = "--";
+    char helper[] = "/opt/komari/patchkit/apt-maintenance";
+    char refresh[] = "update";
+    char upgrade[] = "upgrade";
+    char package[] = "upgrade-package";
+    char* args[] = {sudo_path, non_interactive, ignore_cache, run_as, root, separator, helper,
+                    single ? package : (update ? refresh : upgrade), nullptr};
+    char path[] = "PATH=/usr/sbin:/usr/bin:/sbin:/bin";
+    char locale[] = "LC_ALL=C";
+    char* env[] = {path, locale, nullptr};
+    ::execve(sudo_path, args, env);
+    std::fputs("Cannot execute /usr/bin/sudo for APT maintenance.\n", stderr);
+    return 126;
 }
 
 class Watchdog {
@@ -87,7 +148,23 @@ int run(const std::string& action, bool verbose, std::size_t limit_kib,
 } // namespace
 
 int patchkit::run_cli(int argc, char** argv, Query& query, Deadlines deadlines) {
-    CLI::App app{"Read-only Komari PatchKit collector", "patchkit"};
+    // Maintenance accepts exact argv forms only. Keep CLI11's query options,
+    // environment overrides and argument normalization off this path.
+    const std::string_view requested = argc > 1 ? argv[1] : "";
+    if (requested == "update" || requested == "upgrade") return maintenance(argc, argv);
+    if (requested == "status") {
+        if (argc != 2) return emit("{\"error\":\"INVALID_ACTION\"}\n", 2);
+        const auto result = maintenance_status("/run/komari-patchkit/status", 0);
+        return emit(result.dump() + '\n', result.contains("error") ? EXIT_FAILURE : EXIT_SUCCESS);
+    }
+
+    CLI::App app{"Komari PatchKit", "patchkit"};
+    app.footer("  patchkit status            Read the current or last APT task as JSON\n\n"
+               "APT maintenance (requires a configured sudo helper, no options):\n"
+               "  patchkit update            Refresh package indexes\n"
+               "  patchkit upgrade           Upgrade installed packages\n"
+               "  patchkit update <package>  Upgrade one installed package\n"
+               "Both upgrades can take effect immediately without further confirmation.");
     std::string action;
     std::string limit_text = std::to_string(patchkit::default_output_kib);
     bool verbose = false;

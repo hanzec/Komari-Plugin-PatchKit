@@ -4,11 +4,14 @@ const path = require('path')
 const { uuid, runId, taskId } = require('./identity')
 const { validStoredPrefix } = require('./download')
 const { validVersion, workerStatus } = require('./worker')
+const { validPermissions } = require('./permissions')
+const { validStoredMaintenance } = require('./maintenance')
 const { validateSnapshot, MIN_OUTPUT_KIB, MAX_OUTPUT_KIB } = require('./protocol')
 
 function validAction(run) {
+  if (run.action === 'maintenance') return validStoredMaintenance(run)
   if (run.action === 'scan') return true
-  if (run.action === 'doctor' || run.action === 'version') return run.source === 'manual'
+  if (['doctor', 'version', 'permissions'].includes(run.action)) return run.source === 'manual'
   if (!/^[0-9a-f]{64}$/.test(run.digest) || !validStoredPrefix(run.workerDownloadPrefix)) return false
   if (run.action === 'deploy') return run.source === 'manual'
   return run.action === 'upgrade' && validVersion(run.worker_target) && run.workerDownloadPrefix !== undefined
@@ -20,6 +23,7 @@ function validRun(run, id) {
     runId(id) &&
     uuid(run.actor) &&
     validAction(run) &&
+    (run.checkPermissions === undefined || (run.action === 'doctor' && run.checkPermissions === true)) &&
     (run.worker_target === undefined || validVersion(run.worker_target)) &&
     ['manual', 'schedule'].includes(run.source) &&
     (run.maxOutputKiB === undefined ||
@@ -30,9 +34,13 @@ function validRun(run, id) {
     run.entries.every(
       (e) =>
         uuid(e.uuid) &&
+        (run.action === 'maintenance' || (e.maintenance === undefined && e.events === undefined)) &&
+        (e.remoteExecuted === undefined || e.remoteExecuted === true) &&
+        (e.permissions === undefined || (['doctor', 'permissions'].includes(run.action) &&
+          validPermissions(e.permissions))) &&
         (e.worker_from == null || validVersion(e.worker_from)) &&
         (e.worker_version == null || validVersion(e.worker_version)) &&
-        (e.command_hash === undefined || (['deploy', 'upgrade'].includes(run.action) &&
+        (e.command_hash === undefined || ((['deploy', 'upgrade', 'permissions', 'maintenance'].includes(run.action) || run.checkPermissions) &&
           typeof e.command_hash === 'string' && /^[a-f0-9]{64}$/.test(e.command_hash))) &&
         (run.action !== 'upgrade' || e.status === 'skipped' ||
           workerStatus(e.worker_from, run.worker_target) === 'outdated') &&

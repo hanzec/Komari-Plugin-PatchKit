@@ -5,7 +5,8 @@ to the Ubuntu and Rocky repositories. No host paths, sockets or buses mounted.
 The release download and the older Worker's --version output are simulated.
 The new Worker and its post-upgrade diagnostic run against the container's
 actual system bus. The v0.1.0 Python reference is built temporarily for
-comparison. A final transport check replays a large synthetic response.
+comparison. A transport check replays a large synthetic response. Two bare
+Ubuntu nodes exercise permission errors without installing the Worker.
 """
 
 import argparse
@@ -24,6 +25,8 @@ import zipapp
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
+
+from apt_fixture import INITIAL
 
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist"
@@ -74,7 +77,7 @@ PREFIX = "patchkit/v1/"
 IMAGES = {
     "apt": ("ubuntu:24.04",
             "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "
-            "dbus packagekit python3-gi gir1.2-packagekitglib-1.0"),
+            "dbus packagekit python3-gi gir1.2-packagekitglib-1.0 sudo"),
     "dnf": ("rockylinux:9", "dnf install -y dbus-daemon PackageKit PackageKit-glib python3-gobject-base"),
 }
 
@@ -228,6 +231,8 @@ class Api:
 
         entries = wait_for(f"Agent {action}", finished, timeout=240 if action == "upgrade" else 150)
         payloads = {}
+        if action in ("permissions", "doctor"):
+            nodes = {n["uuid"]: n for n in self.nodes()["nodes"]}
         for row in entries:
             task = self.request("admin/task/" + row["task_id"])["data"]
             if action == "deploy":
@@ -243,10 +248,19 @@ class Api:
                 check(result["exit_code"] == (1 if error else 0), f"Unexpected {action} exit code")
                 payloads[row["uuid"]] = result["result"].strip()
                 continue
-            check(task["command"] == f"PATCHKIT_MAX_OUTPUT_KIB={limit_kib} {REMOTE} {action}",
-                  "Wrong Agent command or output limit")
-            check(result["exit_code"] == 0, "Wrong Agent result")
             frame = result["result"]
+            command = f"PATCHKIT_MAX_OUTPUT_KIB={limit_kib} {REMOTE} {action}"
+            if action in ("permissions", "doctor"):
+                check("PATCHKIT-PERMISSIONS/1" in task["command"], "Missing permission probe")
+                frame = verify_permissions(nodes[row["uuid"]], row, result)
+                if action == "permissions":
+                    check(REMOTE not in task["command"] and not frame and row["snapshot_id"] is None,
+                          "Standalone permission probe ran the Worker or wrote a snapshot")
+                    continue
+                check(task["command"].endswith("\n" + command), "Wrong doctor command or output limit")
+            else:
+                check(task["command"] == command, "Wrong Agent command or output limit")
+            check(result["exit_code"] == 0, "Wrong Agent result")
             check((len(frame.encode()) > limit_kib * 1024) == (error == "OUTPUT_TOO_LARGE"),
                   "Unexpected Agent response size for configured limit")
             payloads[row["uuid"]] = parse_frame(frame, action)
@@ -264,17 +278,40 @@ class Api:
         raise RuntimeError("Unbounded pagination")
 
 
-def setup_node(container, command, agent, fixtures):
+def verify_permissions(node, row, result):
+    uid, update, upgrade = {
+        ("apt", None): (0, "root", "root"),
+        ("dnf", None): (0, "not_applicable", "not_applicable"),
+        ("unprivileged", "SUDO_MISSING"): (15151, "no_sudo", "no_sudo"),
+        ("unprivileged", "APT_PERMISSION_DENIED"): (15151, "allowed", "denied"),
+        ("disabled", "REMOTE_DISABLED"): (None, "unknown", "unknown"),
+    }[node["name"], row["error"]]
+    permissions = row["permissions"]
+    check(permissions and permissions == node["permissions"] and permissions["checked_at"]
+          and permissions["uid"] == uid and permissions["apt_update"] == update and permissions["apt_upgrade"] == upgrade
+          and permissions["remote"] == ("disabled" if uid is None else "enabled")
+          and permissions["warning"] == ("ROOT_EXECUTION" if uid == 0 else None)
+          and permissions["error"] == row["error"], f"Wrong permission report for {node['name']}: {permissions}")
+    if uid is None:
+        check(result["exit_code"] == -1 and result["result"] == "Remote control is disabled.",
+              "Expected native Agent rejection of remote execution")
+        return ""
+    header, separator, rest = result["result"].partition("\n")
+    check(result["exit_code"] == 0 and separator and header == f"PATCHKIT-PERMISSIONS/1 {uid} {update} {upgrade}",
+          "Unexpected Agent permission frame")
+    return rest
+
+
+def setup_node(container, command, fixtures):
     print(f"Installing dependencies in {container}", flush=True)
     docker("exec", container, "sh", "-ec", command, timeout=900)
     docker("exec", container, "sh", "-ec",
            "dbus-uuidgen --ensure; mkdir -p /run/dbus; dbus-daemon --system --fork")
-    docker("cp", agent, container + ":/usr/local/bin/agent")
     docker("cp", fixtures / "curl", container + ":/usr/local/bin/curl")
     docker("cp", fixtures / "empty-bus.conf", container + ":/run/empty-bus.conf")
     docker("cp", BINARY, container + ":/run/patchkit-release")
     docker("cp", fixtures / "reference.pyz", container + ":" + REFERENCE)
-    docker("exec", container, "chmod", "755", "/usr/local/bin/agent", "/usr/local/bin/curl")
+    docker("exec", container, "chmod", "755", "/usr/local/bin/curl")
     docker("exec", container, "chmod", "644", REFERENCE, "/run/patchkit-release")
     docker("exec", container, "test", "!", "-e", REMOTE)
 
@@ -284,7 +321,13 @@ def verify_install(container, digest, expected_urls):
     check(downloads == expected_urls, f"{container}: unexpected worker downloads: {downloads}")
     modes = docker("exec", container, "stat", "-c", "%u:%g:%a", INSTALL_DIR, REMOTE).splitlines()
     check(modes == ["0:0:755", "0:0:755"], f"{container}: incorrect installation permissions: {modes}")
-    check(docker("exec", container, "ls", "-A", INSTALL_DIR) == "patchkit", "Unexpected install leftovers")
+    files = ["patchkit"]
+    if container.endswith("-apt"):
+        setup = f"apt-policy-v{VERSION}.sh"
+        files.insert(0, setup)
+        check(docker("exec", container, "stat", "-c", "%u:%g:%a", INSTALL_DIR + "/" + setup) == "0:0:644",
+              "Missing or unsafe administrator setup script")
+    check(docker("exec", container, "ls", "-A", INSTALL_DIR).splitlines() == files, "Unexpected install leftovers")
     check(docker("exec", container, "sha256sum", REMOTE).split()[0] == digest,
           f"{container}: unexpected installed Worker digest")
 
@@ -437,6 +480,12 @@ def verify(api, containers, digest):
             print(node["name"], action, "isolated native client, v0.1.0 reference and Agent matched",
                   actual.get("counts", actual.get("packagekit_version")), flush=True)
 
+    snapshots = {n["uuid"]: (n["doctor"], n["latest"]) for n in api.nodes()["nodes"]}
+    api.run("permissions", ids)
+    for node in api.nodes()["nodes"]:
+        check((node["doctor"], node["latest"]) == snapshots[node["uuid"]], "Permission check changed snapshots")
+    print("Both root Agents reported warnings and retained doctor and scan snapshots", flush=True)
+
 
 def verify_upgrades(api, containers, digest, fixtures):
     ids = list(containers)
@@ -444,7 +493,7 @@ def verify_upgrades(api, containers, digest, fixtures):
     check(initial["workerTargetVersion"] == VERSION and initial["workerUpgradeAvailable"] is True,
           "Worker upgrade target does not match the release")
     snapshots = {n["uuid"]: (n["doctor"], n["latest"]) for n in initial["nodes"]}
-    old_version = "0.1.1"
+    old_version = "0.1.2"
     old = fixtures / "older-worker"
     old.write_bytes(f'#!/bin/sh\n[ "$1" = --version ] && echo {old_version}\n'.encode())
     old_digest = hashlib.sha256(old.read_bytes()).hexdigest()
@@ -499,13 +548,64 @@ def verify_upgrades(api, containers, digest, fixtures):
     print("Both Workers rolled back intact without D-Bus, then upgraded and passed self-check", flush=True)
 
 
+def verify_maintenance(api, uid, container):
+    # PackageKit comparisons are complete. Restrict further APT operations to
+    # the local fixture. No maintainer scripts, external sources or host mounts.
+    docker("exec", container, "sh", f"{INSTALL_DIR}/apt-policy-v{VERSION}.sh", "install-helper")
+    docker("exec", container, "sh", "-ec", INITIAL + r"""
+printf 'DPkg::Pre-Invoke { "sleep 15"; };\n' > /etc/apt/apt.conf.d/98patchkithold
+""")
+    api.nodes()
+
+    def start(operation, **params):
+        body = {"nodes": [uid], "maintenance": dict(params, operation=operation, confirmed=True)}
+        return api.request(PREFIX + "maintenance", body, status=202)["run_id"]
+
+    def entry(run_id):
+        row, = api.request(PREFIX + "runs/" + run_id)["entries"]
+        check(row["uuid"] == uid and row["action"] == "maintenance", "Unexpected maintenance entry")
+        return row
+
+    def done(run_id):
+        wait_for("Maintenance completion", lambda: entry(run_id)["finished_at"])
+        row = entry(run_id)
+        check(row["status"] == "success", f"Maintenance failed: {row}")
+        return row
+
+    check(done(start("status"))["maintenance"] == {"status": "idle"}, "Expected idle status")
+    check(done(start("update"))["maintenance"]["exit_code"] == 0, "Offline index refresh failed")
+    run_id = start("upgrade-package", package="pkfixture-a")
+    wait_for("Live status", lambda: entry(run_id)["maintenance"] or entry(run_id)["finished_at"])
+    live = entry(run_id)
+    check(live["status"] == "waiting" and live["maintenance"]["status"] == "running" and
+          live["maintenance"]["task_id"] == run_id, f"Missing in-flight status: {live}")
+    settings = api.request("admin/plugin/configuration?short=patchkit")["data"]["data"]
+    api.request("admin/plugin/configuration", {"short": "patchkit", "data": settings})
+    wait_for("Plugin reload", api.nodes)
+    final = done(run_id)
+    check(final["task_id"] == live["task_id"] and final["maintenance"]["status"] == "success",
+          "Reload lost the original maintenance task")
+    check(docker("exec", container, "dpkg-query", "-W", "-f=${Version}", "pkfixture-a") == "2",
+          "Fixture package did not upgrade")
+    log = api.request(PREFIX + f"nodes/{uid}/logs?run_id={run_id}")
+    events = log["events"]
+    check(log["run_id"] == run_id and not log["truncated"] and events[0]["stage"] == "starting" and
+          events[-1]["stage"] == "finished" and any(e["current_package"] == "pkfixture-a" for e in events),
+          "Incomplete execution log")
+    history = api.request(PREFIX + f"nodes/{uid}/history")["entries"]
+    check(history[0] == final and "events" not in final["maintenance"], "Invalid task history")
+    check(done(start("status"))["maintenance"] == final["maintenance"], "Last status changed")
+    print("Live APT status, plugin reload, offline package upgrade, history and logs passed", flush=True)
+
+
 def verify_large_response(api, uid, container, fixtures):
     # Exercise the actual Agent transport independent of repository size. Replay
     # the same valid frame after lowering the limit to test server enforcement.
     data = json.loads((ROOT / "doc/examples/apt-v2.json").read_text(encoding="utf-8"))
     rows = [dict(data["packages"][i % 2], id=f"testpackage{i};1.2.4;amd64;example-updates")
             for i in range(1000)]
-    data.update(packages=rows, counts={"updates": 1000, "security_marked": 500, "unclassified": 500})
+    data.update(collector_version=VERSION, packages=rows,
+                counts={"updates": 1000, "security_marked": 500, "unclassified": 500})
     wire = ("PATCHKIT/2 " + json.dumps(data, separators=(",", ":")) + "\n").encode()
     check(64 * 1024 < len(wire) <= OUTPUT_KIB * 1024, "Invalid large response fixture")
     (fixtures / "response").write_bytes(wire)
@@ -558,22 +658,54 @@ def main():
         api.install()
         nodes = {name: launch(name, image) for name, (image, _) in IMAGES.items()}
         with ThreadPoolExecutor(max_workers=2) as pool:
-            jobs = [pool.submit(setup_node, node, IMAGES[name][1], args.agent, fixtures)
+            jobs = [pool.submit(setup_node, node, IMAGES[name][1], fixtures)
                     for name, node in nodes.items()]
             for job in jobs:
                 job.result()
-        containers = {}
-        for name, node in nodes.items():
+
+        def start_agent(name, node, *flags, user="0"):
+            docker("cp", args.agent, node + ":/usr/local/bin/agent")
+            docker("exec", node, "chmod", "755", "/usr/local/bin/agent")
             registration = api.request("admin/client/add", {"name": name})
-            containers[registration["uuid"]] = node
-            docker("exec", "-d", "-e", "AGENT_TOKEN", "-e", "PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            docker("exec", "-d", "--user", user, "-e", "AGENT_TOKEN",
+                   "-e", "PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
                    node, "agent", "-e", f"http://{server}:25774",
-                   "--disable-auto-update", "--custom-ipv4", "127.0.0.1", "--custom-ipv6", "::1",
+                   "--disable-auto-update", "--custom-ipv4", "127.0.0.1", "--custom-ipv6", "::1", *flags,
                    token=registration["token"])
+            return registration["uuid"]
+
+        containers = {start_agent(name, node): node for name, node in nodes.items()}
         verify(api, containers, digest)
         verify_upgrades(api, containers, digest, fixtures)
         apt_id = next(uid for uid, node in containers.items() if node == nodes["apt"])
+        verify_maintenance(api, apt_id, nodes["apt"])
         verify_large_response(api, apt_id, nodes["apt"], fixtures)
+
+        # Keep the original two-node inventory intact through the upgrade and transport tests.
+        image = IMAGES["apt"][0]
+        disabled = start_agent("disabled", launch("disabled", image), "--disable-web-ssh")
+        bare = launch("unprivileged", image)
+        docker("exec", bare, "useradd", "-M", "-u", "15151", "patchkitprobe")
+        limited = start_agent("unprivileged", bare, user="patchkitprobe")
+        wait_for("Bare Agent connections", lambda: {disabled, limited} <= {
+            n["uuid"] for n in api.nodes()["nodes"] if n["online"]
+        })
+        api.run("permissions", [disabled], error="REMOTE_DISABLED")
+        api.run("permissions", [limited], error="SUDO_MISSING")
+        print("Agents without a Worker distinguished disabled remote execution from missing sudo", flush=True)
+        # Disposable Ubuntu fixture only. Allow listing policy without a password,
+        # but keep authentication mandatory for actually running the command.
+        docker("exec", bare, "sh", "-ec",
+               "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends sudo",
+               timeout=900)
+        rule = fixtures / "patchkitprobe"
+        rule.write_bytes(b"Defaults:patchkitprobe listpw=never\n"
+                         b"patchkitprobe ALL=(root) PASSWD: /usr/bin/apt update\n")
+        docker("cp", rule, bare + ":/run/patchkitprobe")
+        docker("exec", bare, "install", "-m", "0440", "/run/patchkitprobe", "/etc/sudoers.d/patchkitprobe")
+        docker("exec", bare, "visudo", "-c")
+        api.run("permissions", [limited], error="APT_PERMISSION_DENIED")
+        print("Agent distinguished allowed apt update from denied apt upgrade under real sudo policy", flush=True)
     print("PASS: Ubuntu 24.04 + Rocky Linux 9, temporary containers and network removed")
 
 

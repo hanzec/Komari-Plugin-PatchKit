@@ -65,8 +65,11 @@ jobs:
           e30eb797f02c5850b6ba04d792e405ce5fb4ba12a8b0fb3d8bae7b71ed982187  komari-agent
           SUMS
 
-      - name: Test plugin upload, remote deployment, checksum rejection, scans and response limits
+      - name: Test Agent deployment, scans, permissions, live APT progress and server logs
         run: python tests/integration.py --server "$RUNNER_TEMP/komari" --agent "$RUNNER_TEMP/komari-agent"
+
+      - name: Test grants, revocation and downgrade prevention in an offline APT fixture
+        run: python -B tests/apt_maintenance.py
 
       - name: Stage release notes
         run: |

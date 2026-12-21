@@ -43,7 +43,7 @@ target_link_libraries(patchkit_protocol PUBLIC nlohmann_json::nlohmann_json)
 add_library(patchkit_backend STATIC backend.cpp)
 target_link_libraries(patchkit_backend PUBLIC patchkit_protocol PackageKit::Client)
 
-add_library(patchkit_cli STATIC cli.cpp)
+add_library(patchkit_cli STATIC cli.cpp status.cpp)
 target_link_libraries(patchkit_cli PUBLIC patchkit_backend PRIVATE CLI11::CLI11 spdlog::spdlog Threads::Threads)
 
 add_executable(patchkit main.cpp)

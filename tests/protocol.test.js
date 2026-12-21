@@ -165,7 +165,7 @@ test('wire marker, schema and collector version must agree', () => {
   reject(frame(aptV2, '02'), 'UNSUPPORTED_PROTOCOL')
   reject(frame(aptV2, 2) + frame(apt), 'DUPLICATE_RESULT')
   reject(frame(aptV2, 2) + 'PATCHKIT/3 {}', 'DUPLICATE_RESULT')
-  for (const collector_version of ['0.1.0', '0.1.1', '0.1.3', '0.1.2\n', ['0.1.2']]) {
+  for (const collector_version of ['0.1.0', '0.1.1', '0.1.4', '0.1.2\n', ['0.1.2']]) {
     for (const item of [aptV2, doctorV2, errorV2]) {
       reject(frame({ ...item, collector_version }, 2), 'UNSUPPORTED_PROTOCOL',
         item.status === 'error' ? 1 : 0, item.action)
@@ -221,12 +221,14 @@ test('wire budget is bounded, configurable and includes UTF-8 stderr and line en
 
 test('snapshots validate expanded successful payloads without interpreting them as wire records', () => {
   const full = parse(frame(aptV2, 2), 0, 'scan')
-  for (const valid of [apt, doctor, full, doctorV2]) {
+  const current = parse(frame({ ...aptV2, collector_version: '0.1.3' }, 2), 0, 'scan')
+  assert.deepEqual(current, { ...full, collector_version: '0.1.3' })
+  for (const valid of [apt, doctor, full, current, doctorV2]) {
     assert.equal(validateSnapshot(valid, valid.action), valid)
   }
   const first = full.packages[0]
   for (const invalid of [
-    null, [], error, errorV2, aptV2, { ...full, collector_version: '0.1.1' },
+    null, [], error, errorV2, aptV2, { ...full, collector_version: '0.1.1' }, { ...apt, collector_version: '0.1.3' },
     { ...full, schema: 3 }, { ...full, collected_at: 'today' }, { ...full, task_id: 'forged' },
     { ...full, packages: [first, first] }, { ...full, counts: dnfV2.counts },
     ...[{ restart: undefined }, { arch: 'other' }, { candidate: 'forged' }, { security: true },

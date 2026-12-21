@@ -44,7 +44,8 @@ void expect_example(const std::string& name, const std::string& wire) {
     ASSERT_TRUE(file) << path;
     auto expected = json::parse(file);
     const auto actual = decode(wire);
-    // Only the collection time differs from a reproducible example.
+    // The shared examples also exercise the previous Worker's wire format.
+    expected.at("collector_version") = PATCHKIT_VERSION;
     expected.at("collected_at") = actual.at("collected_at");
     EXPECT_EQ(actual, expected) << path;
 }

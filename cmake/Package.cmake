@@ -36,6 +36,7 @@ file(WRITE "${DIST}/release.json"
   \"collector\": {\"platform\": \"linux-amd64\", \"libc\": \"musl\", \"linkage\": \"static\"},
   \"protocol\": {\"min\": 1, \"max\": 2, \"collector\": 2},
   \"actions\": [\"doctor\", \"scan\"],
+  \"local_maintenance\": [\"update\", \"upgrade\", \"update <package>\", \"status\"],
   \"assets\": [\"${list}\"]
 }
 ")

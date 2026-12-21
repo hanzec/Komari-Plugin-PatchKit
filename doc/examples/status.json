@@ -1,0 +1,16 @@
+{
+  "task_id": "1767225600000000",
+  "action": "upgrade-package",
+  "package": "nginx",
+  "status": "running",
+  "stage": "installing",
+  "progress": 51,
+  "current_package": "nginx",
+  "started_at": 1767225600,
+  "updated_at": 1767225604,
+  "exit_code": null,
+  "events": [
+    { "at": 1767225600, "stage": "starting", "progress": null, "current_package": null },
+    { "at": 1767225604, "stage": "installing", "progress": 51, "current_package": "nginx" }
+  ]
+}

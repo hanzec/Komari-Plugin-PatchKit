@@ -15,6 +15,7 @@ let batch,
   timer,
   refreshId = 0,
   openedNode,
+  refreshLogs,
   returnFocus,
   backdropDown = false
 
@@ -35,7 +36,17 @@ const errors = {
   DISPATCH_UNKNOWN: '下发期间服务中断，远端状态未知。',
   MISSING_TASK_ID: '没有收到任务 ID，远端状态未知。',
   SERVER_TIMEOUT: '等待回包超时，远端任务可能仍在运行。',
-  REMOTE_DISABLED: 'Agent 已禁用远程任务。',
+  REMOTE_DISABLED: 'Agent 已禁用远程执行。重新启用后，可勾选节点并运行「检测权限」。',
+  APT_PERMISSION_DENIED: 'Agent 缺少一项或多项 APT 操作的 sudo 授权。',
+  SUDO_MISSING: '节点缺少 sudo，普通用户无法通过 sudo 执行 APT 命令。',
+  APT_MISSING: '节点缺少 apt，无法执行 APT 命令。',
+  APT_FAILED: 'APT 操作失败。请在执行日志中核对失败阶段，再检查节点的软件源、依赖和包管理器锁。',
+  APT_HELPER_UNAVAILABLE: '无法运行 APT 维护助手。请检查 sudo、助手安装和 Agent 账号的助手授权。',
+  APT_STATUS_CHANGED: '节点当前任务与跟踪目标不符，已停止跟踪。请查询状态并核对维护任务 ID。',
+  APT_UNSUPPORTED: '此节点不支持 APT 维护。请核对节点系统和执行权限。',
+  APT_REQUEST_EXPIRED: '维护请求已过期，未启动。请检查节点时钟和连接，再重新核对操作。',
+  WORKER_MISMATCH: '采集器与插件版本不匹配，请先检测版本并部署配套采集器。',
+  PERMISSION_CHECK_FAILED: '未能确认 Agent 执行权限，请检查节点环境后重试。',
   DEPLOY_UNAVAILABLE: '当前插件缺少配套采集器的构建信息，请使用 GitHub Release 中的插件包。',
   DEPLOY_UNSUPPORTED: '仅支持在 Linux amd64 节点上安装采集器。',
   DEPLOY_PERMISSION: '请检查 Komari Agent 的 root 权限、安装目录的所有者和写入权限。',
@@ -74,13 +85,20 @@ const errors = {
 const explain = (code) =>
   errors[code] ? errors[code] + ' (' + code + ')' : '请求失败，请检查连接并刷新列表。'
 const running = (e) => ['pending', 'sending', 'waiting'].includes(e?.status)
-const actionNames = { scan: '检查更新', doctor: '节点自检', deploy: '安装采集器', version: '检测版本', upgrade: '升级采集器' }
-const activity = { scan: '扫描', doctor: '自检', deploy: '安装', version: '版本检测', upgrade: '升级' }
+const actionNames = { scan: '检查更新', doctor: '节点自检', permissions: '检测权限', deploy: '安装采集器', version: '检测版本', upgrade: '升级采集器', maintenance: 'APT 维护' }
+const activity = { scan: '扫描', doctor: '自检', permissions: '权限检测', deploy: '安装', version: '版本检测', upgrade: '升级', maintenance: 'APT 维护' }
+const aptNames = { status: '查询 APT 状态', update: '刷新 APT 索引', upgrade: '升级全部已安装包', 'upgrade-package': '升级指定包' }
+const aptStages = { starting: '准备中', downloading: '下载', installing: '安装', configuring: '配置', finished: '已结束' }
 const afterDeploy = '请勾选安装成功的节点，运行「节点自检」。'
 const autoUpgradeScope = '仅定时扫描成功的节点会自动升级旧版采集器。'
+const remoteDisabled = (e) => e?.error === 'REMOTE_DISABLED' || e?.permissions?.remote === 'disabled'
 const filters = {
   all: () => true,
-  error: (n) => ['failed', 'unknown', 'timeout'].includes(n.last?.status),
+  error: (n) => !remoteDisabled(n.last) && ['failed', 'unknown', 'timeout'].includes(n.last?.status),
+  remoteDisabled: (n) => remoteDisabled(n) || remoteDisabled(n.last),
+  permissionError: (n) => !filters.remoteDisabled(n) && !!n.permissions?.error,
+  permissionWarning: (n) => !filters.remoteDisabled(n) && !!n.permissions?.warning,
+  uncheckedPermissions: (n) => !filters.remoteDisabled(n) && !n.permissions?.error && n.permissions?.uid == null,
   stale: (n) => n.stale,
   security: (n) => n.latest?.counts.security_marked > 0,
   unchecked: (n) => !n.latest,
@@ -187,22 +205,23 @@ function backendTag(name) {
   return tag
 }
 function statusTone(e) {
-  if (!e) return 'neutral'
+  if (!e || remoteDisabled(e)) return 'neutral'
   if (running(e)) return 'blue'
-  if (e.status === 'success') return 'good'
+  if (e.status === 'success') return e.permissions?.error ? 'bad' : e.permissions?.warning ? 'warn' : 'good'
   if (e.status === 'skipped') return 'warn'
   return 'bad'
 }
 function badge(e) {
   if (!e) return el('span', 'badge neutral', '未检查')
-  const action = activity[e.action]
+  if (remoteDisabled(e)) return el('span', 'badge neutral', '远程执行已禁用')
+  const action = e.action === 'maintenance' ? aptNames[e.operation] || activity.maintenance : activity[e.action]
   const status = {
     pending: '排队中',
     sending: '下发中',
     waiting: action + '中',
-    success: action + '成功',
+    success: action + (e.permissions?.error ? '成功 · 权限错误' : e.permissions?.warning ? '有警告' : '成功'),
     failed: action + '失败',
-    skipped: '已跳过',
+    skipped: e.error === 'OFFLINE' ? '离线跳过' : '已跳过',
     unknown: '状态未知',
     timeout: '等待超时',
   }
@@ -217,6 +236,230 @@ function onlineText(online) {
 function onlineClass(online) {
   return online == null ? 'unknown' : online ? 'online' : 'offline'
 }
+const permissionWarnings = {
+  ROOT_EXECUTION: 'Agent 以 root 运行，权限过高。请按需限制远程执行权限。',
+  APT_PERMISSION_UNKNOWN: '无法确认部分 APT 命令的 sudo 授权，请在节点上核对 sudo 策略。',
+}
+const permissionHelp = '以 Komari Agent 的身份优先检查 apt-maintenance 助手，再检查原生 apt。原生授权不能替代助手授权。sudo 授权不代表免密。检测不会执行更新或升级。'
+const aptStates = {
+  managed: ['good', '助手已授权'],
+  allowed: ['good', '原生 apt 已授权'],
+  denied: ['bad', '未授权'],
+  unknown: ['warn', '授权未知'],
+  no_sudo: ['bad', '缺少 sudo'],
+  no_apt: ['bad', '缺少 apt'],
+  not_applicable: ['neutral', '不适用'],
+  skipped: ['neutral', '未检测'],
+  root: ['warn', 'root 无需 sudo'],
+}
+function permissionTags(n) {
+  const p = n.permissions
+  if (filters.remoteDisabled(n))
+    return remoteDisabled(n.last) ? [] : [el('span', 'miniTag', '远程执行已禁用')]
+  if (filters.uncheckedPermissions(n)) return [el('span', 'meta', '权限未检测')]
+  const tags = []
+  if (p.error) {
+    const reason = {
+      APT_PERMISSION_DENIED: 'APT 权限不足',
+      SUDO_MISSING: '缺少 sudo',
+      APT_MISSING: '缺少 apt',
+    }
+    tags.push(el('span', 'miniTag bad', reason[p.error] || '权限检测失败'))
+  }
+  if (p.warning)
+    tags.push(el('span', 'miniTag warn', svgIcon('alert'), p.warning === 'ROOT_EXECUTION' ? 'root 权限过高' : 'APT 权限未知'))
+  if (!tags.length) {
+    if ([p.apt_update, p.apt_upgrade].every((state) => state === 'managed' || state === 'allowed')) {
+      const label = p.apt_update === p.apt_upgrade ? aptStates[p.apt_update][1] : '助手与原生 apt 已授权'
+      tags.push(el('span', 'miniTag good', label))
+    } else tags.push(el('span', 'miniTag', p.apt_update === 'not_applicable' ? 'APT 不适用' : 'APT 未检测'))
+  }
+  for (const tag of tags) tag.title = '权限检测 ' + date(p.checked_at)
+  return tags
+}
+function permissionDetails(p) {
+  if (!p) return el('p', 'meta', '执行权限未检测。可勾选节点并运行「检测权限」，无需安装采集器。')
+  const remote = { enabled: '已开启', disabled: '已禁用', unknown: '未知' }
+  const details = el('div', 'permissionDetails',
+    el('div', 'line',
+      el('strong', '', 'Agent 执行权限'),
+      el('span', 'miniTag', '远程执行' + remote[p.remote]),
+      el('span', 'miniTag', '有效 UID ' + (p.uid ?? '未知')),
+      meta('检测时间 ' + date(p.checked_at))
+    )
+  )
+  const commands = el('div', 'capGrid')
+  for (const [name, state] of [['apt update', p.apt_update], ['apt upgrade', p.apt_upgrade]]) {
+    const [tone, label] = p.remote === 'enabled' ? aptStates[state] || aptStates.unknown : aptStates.skipped
+    commands.append(el('div', 'capCard', el('code', 'capName', name), el('span', 'miniTag ' + tone, label)))
+  }
+  details.append(commands)
+  if (p.error) details.append(el('div', 'notice ' + (p.remote === 'disabled' ? 'neutral' : 'bad'), explain(p.error)))
+  if (p.warning) details.append(el('div', 'notice warn', svgIcon('alert'), permissionWarnings[p.warning] || '请核对执行权限。'))
+  return details
+}
+function hasAptTarget(node) {
+  if (!node) return false
+  if ([node.latest?.backend, node.doctor?.backend].some((backend) => backend?.startsWith('dnf'))) return false
+  const p = node.permissions
+  return p?.error !== 'APT_MISSING' &&
+    ![p?.apt_update, p?.apt_upgrade].some((state) => state === 'no_apt' || state === 'not_applicable')
+}
+const deploymentSucceeded = (e) => e?.status === 'success' && (e.action === 'deploy' || e.action === 'upgrade')
+function matchingWorker(node, entry) {
+  return workerTargetVersion && (node.worker?.version === workerTargetVersion ||
+    (entry?.status === 'success' && entry.worker_version === workerTargetVersion))
+}
+function grantTargets(entries) {
+  const targets = []
+  for (const entry of entries) {
+    if (!deploymentSucceeded(entry)) continue
+    const node = inventory.find((n) => n.uuid === entry.uuid)
+    if (hasAptTarget(node) && matchingWorker(node, entry)) targets.push(node)
+  }
+  return targets
+}
+
+function aptGrantPanel(targets) {
+  const summary = el('summary', '', 'APT 授权命令', el('span', 'meta', '可选'))
+  const content = el('div', 'grantContent')
+  if (targets) {
+    content.append(
+      el('strong', '', '本批次可配置的成功节点 · ' + targets.length + ' 台'),
+      el('div', 'grantTargets', ...targets.map((n) => el('bdi', '', n.name)))
+    )
+  }
+  const user = el('input', 'grantUser')
+  user.type = 'text'
+  user.autocomplete = 'off'
+  user.autocapitalize = 'off'
+  user.spellcheck = false
+  user.placeholder = '手动填写 Agent 的实际运行账号'
+  const userError = el('p', 'bad')
+  userError.id = 'grantUserError'
+  userError.setAttribute('role', 'alert')
+  userError.hidden = true
+  user.setAttribute('aria-describedby', userError.id)
+  const mode = el('select', '', new Option('授权', 'grant'), new Option('撤销', 'revoke'),
+    new Option('仅安装助手', 'install'))
+  mode.setAttribute('aria-label', 'APT 权限操作')
+  const single = el('input', '')
+  const standalone = el('input', '')
+  single.type = standalone.type = 'radio'
+  single.name = standalone.name = 'aptCommandType'
+  single.checked = true
+  const formats = el('div', 'line grantFormats',
+    el('label', 'line', single, '单行命令', el('span', 'meta', '远程安装或升级后使用')),
+    el('label', 'line', standalone, '完整脚本', el('span', 'meta', '手动部署或缺少授权脚本时使用'))
+  )
+  formats.setAttribute('role', 'radiogroup')
+  formats.setAttribute('aria-label', '命令类型')
+  const update = el('input', '')
+  const upgrade = el('input', '')
+  update.type = upgrade.type = 'checkbox'
+  const generate = button('生成授权命令', renderCommand, '', true)
+  const failure = el('p', 'notice bad', '无法生成命令，请刷新页面并确认使用配套的插件包。')
+  failure.setAttribute('role', 'alert')
+  failure.hidden = true
+  const output = el('textarea', 'grantCommand')
+  output.readOnly = true
+  output.spellcheck = false
+  output.wrap = 'soft'
+  output.setAttribute('aria-label', '完整命令')
+  const instructions = el('p', '')
+  const lineCount = el('span', 'meta')
+  const feedback = el('span', 'meta')
+  feedback.setAttribute('role', 'status')
+  function selectCommand() {
+    output.focus()
+    output.select()
+    feedback.textContent = '已选中完整命令，请手动复制。'
+  }
+  const copy = button('复制命令', async () => {
+    const command = output.value
+    try {
+      await navigator.clipboard.writeText(command)
+      if (output.value === command) feedback.textContent = '已复制完整命令。'
+    } catch {
+      if (output.value === command) selectCommand()
+    }
+  }, 'primary')
+  const preview = el('div', 'grantPreview',
+    instructions,
+    el('div', 'line', lineCount, button('全选命令', selectCommand, 'link push'), copy),
+    feedback,
+    output
+  )
+  preview.hidden = true
+  function reset() {
+    failure.hidden = true
+    preview.hidden = true
+    output.value = feedback.textContent = ''
+    const installOnly = mode.value === 'install'
+    user.disabled = update.disabled = upgrade.disabled = installOnly
+    const valid = user.value !== 'root' && /^[a-z_][a-z0-9_-]{0,31}$/.test(user.value)
+    userError.hidden = installOnly || !user.value || valid
+    user.setAttribute('aria-invalid', String(!userError.hidden))
+    userError.textContent = userError.hidden ? '' : user.value === 'root'
+      ? 'root 无需授权。可选择「仅安装助手」，无需填写账号。'
+      : '账号限 1 至 32 位，只能含小写英文字母、数字、下划线和连字符，首位须为字母或下划线。'
+    generate.disabled = !installOnly && (!valid || (!update.checked && !upgrade.checked))
+    generate.textContent = installOnly ? '生成安装命令' : mode.value === 'revoke' ? '生成撤销命令' : '生成授权命令'
+  }
+  function renderCommand() {
+    reset()
+    if (generate.disabled) return
+    try {
+      output.value = aptGrantCommand({
+        user: user.value,
+        update: update.checked,
+        upgrade: upgrade.checked,
+        revoke: mode.value === 'revoke',
+        installOnly: mode.value === 'install',
+        standalone: standalone.checked,
+      })
+      output.rows = standalone.checked ? 12 : 2
+      instructions.textContent = standalone.checked
+        ? '将整段脚本复制到节点管理员终端。请保留末行 PATCHKIT_POLICY，核对后在末行按回车执行。'
+        : '将这条命令复制到节点管理员终端，核对后按回车执行。'
+      lineCount.textContent = '共 ' + output.value.split('\n').length + ' 行'
+      preview.hidden = false
+      output.scrollTop = 0
+    } catch {
+      failure.hidden = false
+    }
+  }
+  user.oninput = reset
+  for (const control of [mode, update, upgrade]) control.onchange = reset
+  single.onchange = standalone.onchange = () => {
+    if (!preview.hidden) renderCommand()
+  }
+  content.append(
+    el('p', '', '只读扫描和查询状态无需授权。root 账号可选择「仅安装助手」，不会新增 sudoers 规则。请在节点终端执行生成的授权命令。配置后，可在「APT 维护」页或节点终端操作。'),
+    el('dl', 'grantUsage',
+      el('dt', '', el('code', '', 'patchkit update')), el('dd', '', '仅刷新软件包索引'),
+      el('dt', '', el('code', '', 'patchkit upgrade')), el('dd', '', '直接升级已安装的软件包'),
+      el('dt', '', el('code', '', 'patchkit update <包名>')), el('dd', '', '直接升级指定的已安装软件包'),
+      el('dt', '', el('code', '', 'patchkit status')), el('dd', '', '查看当前或最近一次维护状态')
+    ),
+    el('p', 'notice warn', svgIcon('alert'), '升级属于高权限操作。upgrade 权限同时允许全量升级和单包升级，禁止降级。'),
+    el('p', '', '首次授权时会安装归 root 所有的 apt-maintenance 助手。授权仅限助手的固定操作，不授予通用 sudo 权限。授权持续有效，可分别撤销，不影响其他授权。'),
+    el('p', 'meta', '请逐台核对 Komari Agent 的非 root 账号。生成授权命令时不会提交账号或下发命令。授权和撤销不会执行 APT 更新或升级。'),
+    el('label', 'line grantIdentity', 'Agent 账号', user),
+    userError,
+    formats,
+    el('div', 'line grantControls',
+      mode,
+      el('label', 'line', update, el('code', '', 'update'), '仅刷新索引'),
+      el('label', 'line', upgrade, el('code', '', 'upgrade'), '全量和单包升级'),
+      generate
+    ),
+    failure,
+    preview
+  )
+  return el('details', 'aptGrant', summary, content)
+}
+
 function pager(container, current, size, total, unit, change) {
   container.replaceChildren(meta('共 ' + total + ' ' + unit))
   const pages = Math.ceil(total / size)
@@ -235,18 +478,19 @@ function setLiveState(mode, text) {
 }
 function setProgressBanner(tone, iconName, text, { spin = false, segments = null } = {}) {
   const bar = $('progress')
-  bar.classList.remove('blue', 'good', 'warn', 'bad')
+  bar.classList.remove('blue', 'good', 'warn', 'bad', 'neutral')
   bar.classList.add(tone)
   $('progressIcon').replaceChildren(svgIcon(iconName, spin ? 'spin' : ''))
   $('progressText').textContent = text
   const track = $('progressBar')
   if (segments && segments.total > 0) {
-    const { total, ok, bad, skip } = segments
-    const pending = Math.max(0, total - ok - bad - skip)
+    const { total, good = 0, bad = 0, warn = 0, neutral = 0 } = segments
+    const pending = Math.max(0, total - good - bad - warn - neutral)
     const pieces = [
-      ['seg-good', ok],
+      ['seg-good', good],
       ['seg-bad', bad],
-      ['seg-warn', skip],
+      ['seg-warn', warn],
+      ['seg-neutral', neutral],
       ['seg-run', pending],
     ].filter(([, count]) => count > 0)
     track.replaceChildren(
@@ -269,7 +513,7 @@ function updateSelection() {
   $('toolbar').classList.toggle('has-selection', count > 0 && !posting)
   $('selection').textContent = posting ? '正在提交…' : count ? '已选 ' + count + ' 台' : '请先勾选节点'
   $('clear').hidden = !count || posting
-  for (const id of ['scan', 'doctor', 'schedule', 'version']) $(id).disabled = !count || posting || !csrf
+  for (const id of ['scan', 'doctor', 'permissions', 'schedule', 'version']) $(id).disabled = !count || posting || !csrf
   const chosen = visible.filter((n) => selected.has(n.uuid))
   const unavailable = posting || !csrf || !workerUpgradeAvailable
   $('deploy').disabled = unavailable || !chosen.some(installable)
@@ -311,7 +555,7 @@ function nodeRow(n) {
   open.onclick = () => showNode(n)
 
   const stateLabel = onlineText(n.online)
-  const metaTags = [el('span', 'meta', stateLabel)]
+  const metaTags = [el('span', 'meta', stateLabel), ...permissionTags(n)]
   if (n.group) metaTags.push(el('span', 'miniTag', n.group))
   if (n.scheduled) metaTags.push(el('span', 'miniTag blue', svgIcon('clock'), '定时'))
   const title = cell(
@@ -334,8 +578,10 @@ function nodeRow(n) {
   const marked = el('td', 'num', markedContent)
 
   const result = cell(badge(n.last))
+  if (running(n.last) && n.last.maintenance?.status === 'running')
+    result.append(meta(aptStage(n.last.maintenance)))
   if (n.last?.error) {
-    if (errors[n.last.error]) result.append(el('span', 'errHint', n.last.error))
+    if (errors[n.last.error] && !remoteDisabled(n.last)) result.append(el('span', 'errHint', n.last.error))
     result.append(meta(date(n.last.finished_at, true)))
   }
 
@@ -361,7 +607,7 @@ function nodeRow(n) {
 
   const row = el(
     'tr',
-    '',
+    filters.remoteDisabled(n) ? 'remoteDisabled' : '',
     el('td', 'check', el('label', '', box)),
     title,
     cell(backendTag(latest?.backend || n.doctor?.backend)),
@@ -432,7 +678,7 @@ function renderList() {
       (!groupVal || 'g:' + n.group === groupVal) &&
       (n.name.toLowerCase().includes(q) || n.uuid.includes(q))
   )
-  // The default order comes from /nodes: errors, stale, security, others.
+  // Keep the default priority order from /nodes.
   if ($('sort').value === 'updates')
     matches.sort((a, b) => (b.latest?.counts.updates ?? -1) - (a.latest?.counts.updates ?? -1))
   if ($('sort').value === 'name') matches.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'))
@@ -489,16 +735,21 @@ async function refresh() {
       const updated = inventory.find((n) => n.uuid === openedNode.uuid)
       if (!updated) $('drawer').close()
       else if (
+        updated.online !== openedNode.online ||
+        updated.name !== openedNode.name ||
         updated.last?.run_id !== openedNode.last?.run_id ||
         updated.last?.status !== openedNode.last?.status ||
+        updated.last?.maintenance?.updated_at !== openedNode.last?.maintenance?.updated_at ||
         updated.worker?.checked_at !== openedNode.worker?.checked_at ||
         updated.worker?.status !== openedNode.worker?.status ||
         updated.worker?.auto_blocked !== openedNode.worker?.auto_blocked ||
+        updated.permissions?.checked_at !== openedNode.permissions?.checked_at ||
         updated.stale !== openedNode.stale
       ) {
-        showNode(updated)
+        showNode(updated, $('body').querySelector('.tabs [aria-selected=true]')?.dataset.view)
       }
     }
+    if ($('drawer').open && refreshLogs) refreshLogs()
     setLiveState('live', '列表更新于 ' + date(Date.now()).slice(-8))
     warn()
     if (batch && !batch.done) {
@@ -507,11 +758,18 @@ async function refresh() {
       if (id !== refreshId || current !== batch) return
       current.entries = entries
       const finished = entries.filter((e) => !running(e)).length
-      const ok = entries.filter((e) => e.status === 'success').length
-      const skip = entries.filter((e) => e.status === 'skipped').length
-      const bad = finished - ok - skip
+      const successful = entries.filter((e) => e.status === 'success')
+      const ok = successful.length
+      const denied = successful.filter((e) => e.permissions?.error).length
+      const warnings = successful.filter((e) => !e.permissions?.error && e.permissions?.warning).length
+      const disabled = entries.filter(remoteDisabled).length
+      const skip = entries.filter((e) => e.status === 'skipped' && !remoteDisabled(e)).length
+      const bad = finished - ok - skip - disabled
+      const findings = [denied && '权限错误 ' + denied, warnings && '警告 ' + warnings].filter(Boolean)
       current.done = finished === entries.length
-      const summaryText =
+      const apt = entries[0]?.maintenance
+      const summaryText = !current.done && apt?.status === 'running' ?
+        current.name + ' · ' + aptStage(apt) + (apt.current_package ? ' · ' + apt.current_package : '') :
         current.name +
         ' · 已结束 ' +
         finished +
@@ -519,16 +777,20 @@ async function refresh() {
         entries.length +
         '，成功 ' +
         ok +
+        (findings.length ? '（含' + findings.join('、') + '）' : '') +
         '，异常 ' +
         bad +
         '，跳过 ' +
         skip +
-        (current.action === 'deploy' && current.done && ok ? '。' + afterDeploy : '')
-      const tone = !current.done ? 'blue' : bad > 0 ? 'bad' : skip > 0 ? 'warn' : 'good'
-      const iconName = !current.done ? 'spinner' : bad > 0 ? 'alert' : 'checkCircle'
+        (disabled ? '，远程禁用 ' + disabled : '') +
+        (current.action === 'deploy' && current.done && ok ? '。' + afterDeploy : '') +
+        (current.done && grantTargets(entries).length ? ' 「查看结果」中可生成 APT 授权命令。' : '')
+      const tone = !current.done ? 'blue' : bad || denied ? 'bad' : skip || warnings ? 'warn' : disabled ? 'neutral' : 'good'
+      const iconName = !current.done ? 'spinner' : tone === 'good' ? 'checkCircle' : 'alert'
       setProgressBanner(tone, iconName, summaryText, {
         spin: !current.done,
-        segments: { total: entries.length, ok, bad, skip },
+        segments: !current.done && current.action === 'maintenance' ? null :
+          { total: entries.length, good: ok - denied - warnings, bad: bad + denied, warn: skip + warnings, neutral: disabled },
       })
       $('results').hidden = false
       $('results').textContent = current.done ? '查看结果' : '查看进度'
@@ -564,9 +826,11 @@ async function refresh() {
   }
 }
 
-async function submit(action, { nodes = [...selected], enabled, confirmed } = {}) {
+async function submit(action, { nodes = [...selected], enabled, confirmed, maintenance } = {}) {
   const deployment = action === 'deploy' || action === 'upgrade'
   if (posting || !nodes.length || (deployment && confirmed !== true)) return
+  if (action === 'maintenance' && (nodes.length !== 1 || maintenance?.confirmed !== true)) return
+  if (maintenance) drawer(aptNames[maintenance.operation], [meta('正在提交…')])
   posting = true
   $('submitError').hidden = true
   updateSelection()
@@ -581,14 +845,20 @@ async function submit(action, { nodes = [...selected], enabled, confirmed } = {}
         '已为 ' + nodes.length + ' 台节点' + (enabled ? '启用' : '停用') + '定时扫描'
       )
     } else {
-      const { run_id } = deployment
-        ? await api(action === 'upgrade' ? '/upgrades' : '/deployments', { nodes, confirmed })
-        : await api('/scans', { nodes, action })
+      const { run_id } = action === 'maintenance'
+        ? await api('/maintenance', { nodes, maintenance })
+        : deployment
+          ? await api(action === 'upgrade' ? '/upgrades' : '/deployments', { nodes, confirmed })
+          : await api('/scans', { nodes, action })
       if (deployment) $('drawer').close()
-      batch = { id: run_id, action, name: actionNames[action] }
+      batch = { id: run_id, action, name: maintenance ? aptNames[maintenance.operation] : actionNames[action] }
+      if (maintenance && $('drawer').open) {
+        drawer(batch.name, [meta('已提交，等待任务进度…')], { subtitle: '批次 ' + run_id })
+        $('body').dataset.run = run_id
+      }
       setProgressBanner('blue', 'spinner', batch.name + '已提交，等待任务进度…', {
         spin: true,
-        segments: { total: nodes.length, ok: 0, bad: 0, skip: 0 },
+        segments: { total: nodes.length },
       })
     }
     selected.clear()
@@ -617,6 +887,7 @@ async function submit(action, { nodes = [...selected], enabled, confirmed } = {}
 
 function drawer(title, children, { subtitle = '', footer = null } = {}) {
   openedNode = null
+  refreshLogs = null
   $('title').textContent = title
   const sub = $('drawerSub')
   sub.textContent = subtitle
@@ -706,6 +977,8 @@ function showDeployment(action) {
       el('p', 'meta deployLead', upgrading
         ? '自检需要节点的系统 D-Bus 和 PackageKit 服务。升级不会修改 Komari Agent 或系统软件包。'
         : '查询更新需要节点提供系统 D-Bus 和 PackageKit 服务。安装后请运行「节点自检」。'),
+      el('p', 'meta deployLead', '在 APT 节点上，Agent 还会将归 root 所有的管理员授权脚本 apt-policy-v' +
+        targetVersion + '.sh 放在采集器目录中。安装和升级不会执行这个脚本或自动授权。'),
       ...(skipped ? [el('p', 'notice blue', '已排除 ' + skipped + ' 台' +
         (upgrading ? '未标记为待升级的节点。' : '已知版本与目标不同的节点。'))] : []),
       el('h3', 'deployTitle', '目标节点 · ' + targets.length + ' 台'),
@@ -748,6 +1021,188 @@ function showSchedule() {
   )
 }
 
+function aptIssue(n, readOnly = false) {
+  if (!n) return errors.NODE_REMOVED
+  if (filters.remoteDisabled(n)) return errors.REMOTE_DISABLED
+  if (!readOnly && !hasAptTarget(n)) return errors.APT_UNSUPPORTED
+  if (n.online !== true) return '请等待节点上线，再查询或维护。'
+  if (n.worker?.status !== 'current' || !matchingWorker(n)) return errors.WORKER_MISMATCH
+  if (running(n.last)) return '节点已有任务。任务结束后可再次查询或维护。'
+  return ''
+}
+
+function aptStage(snapshot) {
+  const stage = aptStages[snapshot.stage] || '阶段未知'
+  return stage + (snapshot.progress == null ? '' : ' · ' + snapshot.progress + '%')
+}
+
+function aptProgress(e, withLog = true) {
+  const m = e.maintenance
+  if (!m) return running(e) ? meta('等待 Agent 回传首次进度…') : meta('未收到维护状态。')
+  if (m.status === 'idle') return meta('节点当前未报告 APT 维护任务。')
+  const heading = el('div', 'line',
+    el('strong', '', aptNames[m.action]),
+    ...(m.package ? [el('code', '', m.package)] : []),
+    el('span', 'miniTag ' + ({ running: 'blue', failed: 'bad', success: 'good' })[m.status],
+      m.status === 'running' ? aptStage(m) : m.status === 'success' ? '维护成功' : '维护失败')
+  )
+  const box = el('div', 'aptProgress', heading)
+  if (withLog) heading.append(button('查看日志', () => showAptLogs(e), 'link push'))
+  if (m.status === 'running') {
+    if (m.progress != null) {
+      const bar = el('progress', '')
+      bar.max = 100
+      bar.value = m.progress
+      bar.setAttribute('aria-label', 'APT 当前阶段进度')
+      box.append(bar)
+    }
+    if (m.current_package) box.append(el('div', 'line', '当前软件包', el('code', '', m.current_package)))
+    if (!running(e)) box.append(el('span', 'warn', '跟踪已结束。此处为最后一次收到的状态，请重新查询。'))
+  }
+  const timing = '开始 ' + date(m.started_at * 1000) + ' · 最近进度 ' + date(m.updated_at * 1000)
+  box.append(meta(timing + (m.exit_code == null ? '' : ' · 退出码 ' + m.exit_code)),
+    meta('维护任务 ' + m.task_id))
+  return box
+}
+
+function showAptLogs(e) {
+  const { run_id, uuid } = e
+  const node = inventory.find((n) => n.uuid === uuid)
+  const details = el('div', '', aptProgress(e, false))
+  const messages = el('div', 'aptLog', meta('正在读取服务端日志…'))
+  const feedback = el('p', 'meta')
+  const refreshButton = button('刷新日志', load)
+  const back = button('返回任务历史', () => {
+    const latest = inventory.find((n) => n.uuid === uuid)
+    if (latest) showNode(latest, 'history')
+    else $('drawer').close()
+  })
+  drawer('APT 执行日志', [
+    el('div', 'line', el('bdi', 'name', node?.name || uuid), meta('批次 ' + run_id)),
+    details, el('div', 'subtotal', '服务端事件', refreshButton), feedback, messages,
+  ], { subtitle: uuid, footer: [back] })
+  $('body').scrollTop = 0
+  async function load() {
+    if (refreshButton.disabled || !messages.isConnected) return
+    refreshButton.disabled = true
+    try {
+      if (running(e)) {
+        const { entries } = await api('/runs/' + run_id)
+        const entry = entries.find((item) => item.uuid === uuid && item.run_id === run_id)
+        if (!entry) throw new Error('NOT_FOUND')
+        e = entry
+        details.replaceChildren(aptProgress(e, false))
+        if (e.error) details.append(el('p', 'notice bad', explain(e.error)))
+      }
+      const { events, truncated } = await api('/nodes/' + uuid + '/logs?run_id=' + run_id)
+      feedback.textContent = truncated ? '日志已截断，仅展示已保留的事件。' : ''
+      messages.replaceChildren(...events.map((event) => el('div', 'aptLogLine',
+        el('time', 'meta', date(event.at * 1000)), el('span', '', aptStage(event)),
+        el('code', '', event.current_package || '')
+      )))
+      if (!events.length) messages.append(meta('暂无执行事件。'))
+      if (!running(e) && refreshLogs === load) refreshLogs = null
+    } catch (err) {
+      feedback.textContent = explain(err.message)
+    } finally {
+      refreshButton.disabled = false
+    }
+  }
+  if (running(e)) refreshLogs = load
+  load()
+}
+
+function reviewApt(n, operation, packageName) {
+  const token = csrf
+  const target = workerTargetVersion
+  const refreshing = operation === 'update'
+  const command = packageName ? 'patchkit update ' + packageName : 'patchkit ' + operation
+  const cancel = button('取消', () => {
+    const latest = inventory.find((item) => item.uuid === n.uuid)
+    if (latest) showNode(latest, 'maintenance')
+    else $('drawer').close()
+  })
+  const confirm = button(refreshing ? '确认刷新索引' : '确认升级软件包', () => {
+    const latest = inventory.find((item) => item.uuid === n.uuid)
+    if (aptIssue(latest) || latest.name !== n.name || latest.last?.run_id !== n.last?.run_id ||
+        latest.permissions?.checked_at !== n.permissions?.checked_at || !csrf || csrf !== token ||
+        target !== workerTargetVersion) {
+      drawer('请重新核对', [el('p', 'notice warn', '节点信息或插件配置已变化。请关闭窗口，重新核对目标和操作。')])
+      return
+    }
+    const maintenance = { operation, confirmed: true }
+    if (packageName) maintenance.package = packageName
+    submit('maintenance', { nodes: [n.uuid], maintenance })
+  }, 'primary')
+  drawer('确认 APT 维护', [
+    el('h3', 'deployLead', aptNames[operation]),
+    el('div', 'urlBox', el('bdi', 'name', n.name), meta(n.uuid)),
+    el('div', 'urlBox', el('code', '', command)),
+    el('div', 'notice warn', svgIcon('alert'), refreshing
+      ? '将连接软件源并刷新此节点的 APT 索引，不会升级软件包。'
+      : (packageName ? '仅升级指定的已安装包。' : '将按当前 APT 索引升级所有符合条件的已安装包。') +
+        '确认后将提交任务，节点执行时不会再次询问。软件包维护脚本可能重启服务或中断连接。'),
+    ...(!refreshing ? [el('p', 'deployLead', '不会降级、重装、新增或删除软件包。' +
+      (packageName ? '需要连带升级其他包时会停止。' : '部分软件包可能因依赖限制而保留。') +
+      '请确认已安排维护窗口，并准备好恢复方案。')] : []),
+    meta('仅对上方这一台节点执行。请求须在 3 分钟内启动，关闭页面不会取消已下发的任务。'),
+  ], { footer: [cancel, confirm] })
+  $('body').scrollTop = 0
+}
+
+function aptPanel(n) {
+  const reason = aptIssue(n)
+  const query = button('查询状态', () => {
+    if (!aptIssue(inventory.find((item) => item.uuid === n.uuid), true))
+      submit('maintenance', { nodes: [n.uuid], maintenance: { operation: 'status', confirmed: true } })
+  }, '', !!aptIssue(n, true))
+  const panel = el('div', 'aptPanel',
+    el('div', 'line', el('h3', '', '节点维护状态'), el('span', 'push', query)))
+  if (n.last?.action === 'maintenance') panel.append(aptProgress(n.last))
+  if (reason) {
+    panel.append(meta(reason))
+    return panel
+  }
+  const operation = el('select', '',
+    ...['update', 'upgrade-package', 'upgrade'].map((key) => new Option(aptNames[key], key)))
+  operation.setAttribute('aria-label', 'APT 维护操作')
+  const pkg = el('input', 'grantUser')
+  pkg.type = 'text'
+  pkg.placeholder = '已安装包名，例如 nginx'
+  pkg.setAttribute('aria-label', '指定软件包名')
+  pkg.autocomplete = 'off'
+  pkg.autocapitalize = 'off'
+  pkg.spellcheck = false
+  const failure = el('span', 'bad', '请填写单个有效包名，不支持选项、版本和架构后缀。')
+  failure.setAttribute('role', 'alert')
+  const note = el('p', 'meta')
+  const review = button('核对操作', () => {
+    validate()
+    if (!review.disabled) reviewApt(n, operation.value, pkg.hidden ? null : pkg.value)
+  }, 'push')
+  function validate() {
+    pkg.hidden = operation.value !== 'upgrade-package'
+    review.disabled = !pkg.hidden && !/^[a-z0-9][a-z0-9.+-]{0,253}[a-z0-9+]$/.test(pkg.value)
+    failure.hidden = !review.disabled || !pkg.value
+    pkg.setAttribute('aria-invalid', String(!failure.hidden))
+    const scope = operation.value === 'update' ? 'update' : 'upgrade'
+    const granted = n.permissions?.['apt_' + scope]
+    note.textContent = granted === 'managed' ? '已检测到助手的 ' + scope + ' 授权。' :
+      granted === 'root' ? 'Agent 以 root 运行。请先确认已安装维护助手。' :
+        '尚未确认助手的 ' + scope + ' 授权。请先核对「APT 授权命令」并检测权限。'
+  }
+  operation.onchange = pkg.oninput = validate
+  validate()
+  panel.append(
+    meta('通过 Agent 读取 patchkit status。若有进行中的维护，服务端会继续跟踪，最长 1 小时。'),
+    el('h3', 'aptHeading', '执行系统维护'),
+    el('div', 'line aptControls', operation, pkg, review),
+    failure, note,
+    el('p', 'notice warn', svgIcon('alert'), '升级会修改系统软件包，可能影响服务。下一步请核对节点和操作。')
+  )
+  return panel
+}
+
 function versionDetails(e) {
   const details = el('div', 'eventCounts')
   if (e.worker_from) details.append(el('span', 'miniTag', '原版本 v' + e.worker_from))
@@ -765,7 +1220,7 @@ function events(entries, history) {
   for (const e of entries) {
     const source = e.source === 'manual' ? '手动' : e.action === 'upgrade' ? '自动' : '定时'
     const name = history
-      ? source + actionNames[e.action]
+      ? source + (aptNames[e.operation] || actionNames[e.action])
       : inventory.find((n) => n.uuid === e.uuid)?.name || e.uuid
     const top = el('div', 'line', el('bdi', 'name', name), badge(e))
     if (history && e.snapshot_id) top.append(button('查看快照', () => history(e.snapshot_id), 'link push'))
@@ -781,7 +1236,13 @@ function events(entries, history) {
       )
     )
     if (e.action === 'upgrade' || e.worker_version || e.worker_target) event.append(versionDetails(e))
-    if (e.error) event.append(el('div', 'eventError', explain(e.error)))
+    if (e.error && e.error !== e.permissions?.error)
+      event.append(el('div', remoteDisabled(e) ? 'eventError neutral' : 'eventError bad', explain(e.error)))
+    if (e.permissions) event.append(permissionDetails(e.permissions))
+    if (e.action === 'maintenance') {
+      if (!e.maintenance && e.package) event.append(el('code', '', e.package))
+      event.append(aptProgress(e))
+    }
     if (e.counts) {
       event.append(
         el(
@@ -807,7 +1268,11 @@ function events(entries, history) {
   return list
 }
 function showBatch() {
-  drawer(batch.name, [events(batch.entries)], {
+  const list = events(batch.entries)
+  if (batch.entries.some((e) => e.permissions?.remote === 'enabled')) list.prepend(meta(permissionHelp))
+  const targets = batch.done ? grantTargets(batch.entries) : []
+  if (targets.length) list.prepend(aptGrantPanel(targets))
+  drawer(batch.name, [list], {
     subtitle: '批次 ' + batch.id,
   })
   $('body').dataset.run = batch.id
@@ -900,7 +1365,7 @@ function packageTable(rows) {
   )
 }
 
-function showNode(n) {
+function showNode(n, preferred) {
   const path = '/nodes/' + n.uuid
   const tabs = el('div', 'line tabs')
   tabs.setAttribute('role', 'tablist')
@@ -924,9 +1389,12 @@ function showNode(n) {
   if (n.last) {
     status.append(el('div', 'line', badge(n.last), meta(date(n.last.finished_at || n.last.created_at))))
   }
-  if (n.last?.error) {
-    status.append(el('div', 'notice bad', el('span', 'noticeIcon', svgIcon('alert')), el('span', '', explain(n.last.error))))
+  if (n.last?.error && n.last.error !== n.permissions?.error) {
+    const tone = remoteDisabled(n.last) ? 'neutral' : 'bad'
+    status.append(el('div', 'notice ' + tone, el('span', 'noticeIcon', svgIcon('alert')), el('span', '', explain(n.last.error))))
   }
+  status.append(permissionDetails(n.permissions))
+  if (n.permissions?.remote === 'enabled') status.append(meta(permissionHelp))
   if (n.last?.action === 'deploy' && n.last.status === 'success') {
     status.append(
       el(
@@ -936,6 +1404,11 @@ function showNode(n) {
         el('span', '', '采集器已安装。请在节点清单中勾选本节点并运行「节点自检」。')
       )
     )
+  }
+  if (hasAptTarget(n)) {
+    if (matchingWorker(n, n.last)) status.append(aptGrantPanel())
+    else if (n.worker?.status === 'outdated')
+      status.append(meta('如需生成 APT 授权命令，请先升级采集器至 v' + workerTargetVersion + '。'))
   }
   drawer(n.name, [status, tabs, area], {
     subtitle: [onlineText(n.online), n.group].filter(Boolean).join(' · '),
@@ -1024,32 +1497,37 @@ function showNode(n) {
       return content
     })
   }
-  function makeTab(text, handler, count = null) {
+  function makeTab(name, text, handler, count = null) {
     const t = button(text, handler)
+    t.dataset.view = name
     t.setAttribute('role', 'tab')
     t.setAttribute('aria-selected', 'false')
     if (count !== null) t.append(el('span', 'tabCount', count))
     return t
   }
   const currentTabCount = n.latest ? n.latest.counts.updates : null
-  const packagesTab = makeTab('软件包', () => packages(), currentTabCount)
-  const doctorTab = makeTab('自检能力', () => view(doctorTab, () => capabilities(n.doctor)))
-  const historyTab = makeTab('任务历史', () => view(historyTab, async () => {
+  const packagesTab = makeTab('packages', '软件包', () => packages(), currentTabCount)
+  const doctorTab = makeTab('doctor', '自检能力', () => view(doctorTab, () => capabilities(n.doctor)))
+  const aptTab = makeTab('maintenance', 'APT 维护', () => view(aptTab, () => aptPanel(n)))
+  const historyTab = makeTab('history', '任务历史', () => view(historyTab, async () => {
     const { entries } = await api(path + '/history')
     const upgrades = entries.filter((e) => e.action === 'upgrade')
-    if (!upgrades.length) return events(entries, packages)
-    const toggle = el('input', '')
-    toggle.type = 'checkbox'
+    const maintenance = entries.filter((e) => e.action === 'maintenance')
+    if (!upgrades.length && !maintenance.length) return events(entries, packages)
+    const filter = el('select', '', new Option('全部任务', 'all'))
+    if (maintenance.length) filter.append(new Option('APT 维护（' + maintenance.length + '）', 'maintenance'))
+    if (upgrades.length) filter.append(new Option('只看采集器升级（' + upgrades.length + '）', 'upgrade'))
+    filter.setAttribute('aria-label', '筛选任务历史')
     const timeline = el('div', '', events(entries, packages))
-    toggle.onchange = () => timeline.replaceChildren(events(toggle.checked ? upgrades : entries, packages))
-    return el('div', '',
-      el('div', 'subtotal', '共 ' + entries.length + ' 条记录',
-        el('label', 'line', toggle, '只看采集器升级（' + upgrades.length + '）')),
-      timeline
-    )
+    filter.onchange = () => timeline.replaceChildren(events(
+      filter.value === 'all' ? entries : filter.value === 'maintenance' ? maintenance : upgrades, packages))
+    return el('div', '', el('div', 'subtotal', '共 ' + entries.length + ' 条记录', filter), timeline)
   }))
-  tabs.append(packagesTab, doctorTab, historyTab)
-  if (n.last?.action === 'doctor') doctorTab.click()
+  tabs.append(packagesTab, doctorTab, aptTab, historyTab)
+  const previous = Array.from(tabs.children).find((tab) => tab.dataset.view === preferred)
+  if (previous) previous.click()
+  else if (n.last?.action === 'maintenance') aptTab.click()
+  else if (n.last?.action === 'doctor') doctorTab.click()
   else if (['deploy', 'upgrade', 'version'].includes(n.last?.action)) historyTab.click()
   else packages()
 }
@@ -1100,6 +1578,7 @@ $('clear').onclick = () => {
 }
 $('scan').onclick = () => submit('scan')
 $('doctor').onclick = () => submit('doctor')
+$('permissions').onclick = () => submit('permissions')
 $('version').onclick = () => submit('version')
 $('deploy').onclick = () => showDeployment('deploy')
 $('upgrade').onclick = () => showDeployment('upgrade')
@@ -1118,6 +1597,7 @@ $('drawer').onclick = (event) => {
   backdropDown = false
 }
 $('drawer').onclose = () => {
+  refreshLogs = null
   if (returnFocus && !document.activeElement?.id) $(returnFocus)?.focus({ preventScroll: true })
 }
 document.addEventListener('keydown', (event) => {

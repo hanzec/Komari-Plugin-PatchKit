@@ -7,6 +7,8 @@ const { parse, MIN_OUTPUT_KIB, MAX_OUTPUT_KIB, DEFAULT_OUTPUT_KIB } = require('.
 const deployment = require('./deployment')
 const { workerPrefix, workerCommand } = require('./download')
 const { workerStatus, workerResult } = require('./worker')
+const { permissionCommand, permissionResult, permissionReport, disabledPermissions } = require('./permissions')
+const apt = require('./maintenance')
 
 const COMMANDS = {
   scan: '/opt/komari/patchkit/patchkit scan',
@@ -14,16 +16,19 @@ const COMMANDS = {
 }
 
 function commandFor(run, e) {
+  if (run.action === 'maintenance') return apt.maintenanceCommand(run)
   if (run.action === 'deploy') return workerCommand(run.workerDownloadPrefix)
   if (run.action === 'upgrade') return workerCommand(run.workerDownloadPrefix, e.worker_from)
   if (run.action === 'version') return '/opt/komari/patchkit/patchkit --version'
+  if (run.action === 'permissions') return permissionCommand
   const command = COMMANDS[run.action]
   // Runs saved by the previous plugin used the unprefixed command. Preserve
   // their exact identity when polling. Older collectors ignore this variable.
   if (run.maxOutputKiB === undefined) return command
   const size = run.maxOutputKiB
   if (!Number.isInteger(size) || size < MIN_OUTPUT_KIB || size > MAX_OUTPUT_KIB) fail(400, 'INVALID_REQUEST')
-  return 'PATCHKIT_MAX_OUTPUT_KIB=' + size + ' ' + command
+  const prefix = run.checkPermissions ? permissionCommand + '\n' : ''
+  return prefix + 'PATCHKIT_MAX_OUTPUT_KIB=' + size + ' ' + command
 }
 
 const HOUR = 3600000
@@ -67,6 +72,24 @@ function summary(snap) {
   return data
 }
 
+function permissionsFor(e) {
+  // Older runs and actions without a probe can still carry an explicit Agent refusal.
+  const data = e.error === 'REMOTE_DISABLED' ? disabledPermissions : e.permissions
+  return data && e.finished != null ? permissionReport(data, iso(e.finished)) : null
+}
+
+function latestPermissions(list) {
+  let executed = false
+  for (const { e } of list) {
+    const report = permissionsFor(e)
+    if (report) return executed && report.remote === 'disabled' ? null : report
+    // A later command that actually ran supersedes a refusal. Neither an
+    // offline node nor a timeout tells us whether remote execution is enabled.
+    if (e.remoteExecuted || e.status === 'success' || e.worker_version) executed = true
+  }
+  return null
+}
+
 function entry(run, e) {
   return {
     uuid: e.uuid,
@@ -84,12 +107,17 @@ function entry(run, e) {
     worker_from: e.worker_from || null,
     worker_target: run.worker_target || null,
     worker_version: e.worker_version || null,
+    permissions: permissionsFor(e),
+    ...(run.action === 'maintenance' ? {
+      operation: run.maintenance.operation, package: run.maintenance.package || null, maintenance: e.maintenance || null,
+    } : {}),
   }
 }
 
 function engine(server, root, clock) {
   const now = clock || Date.now
   const db = store(root, now)
+  const sample = apt.progressMonitor(server, now)
   const runs = new Map()
   const history = new Map()
   const locks = new Map()
@@ -166,7 +194,7 @@ function engine(server, root, clock) {
     if (e.status === 'skipped') return
     const uncertain = e.status === 'timeout' || e.status === 'unknown'
     const lost = e.error === 'WORKER_CHANGED' || e.error === 'UPGRADE_ROLLBACK_FAILED' ||
-      e.error === 'START_FAILED' || (run.action === 'version' && e.status === 'failed') ||
+      e.error === 'START_FAILED' || (run.action === 'version' && e.status === 'failed' && e.error !== 'REMOTE_DISABLED') ||
       (writesWorker(run.action) && (uncertain || ['DEPLOY_FAILED', 'TASK_MISMATCH', 'DUPLICATE_RESULT', 'INVALID_RESULT'].includes(e.error)))
     if (!e.worker_version && !lost && run.action !== 'upgrade') return
     const data = { ...worker(e.uuid) }
@@ -205,6 +233,8 @@ function engine(server, root, clock) {
       worker_from: e.worker_from,
       worker_target: run.worker_target,
       worker_version: e.worker_version,
+      operation: run.maintenance?.operation,
+      package: run.maintenance?.package,
     })
   }
   function finish(run, e, status, error) {
@@ -236,14 +266,30 @@ function engine(server, root, clock) {
     }
   }
 
-  function enqueue(ids, action, actor, source, nodes) {
+  function maintenanceError(node, request) {
+    if (!node || node.online !== true) return 'OFFLINE'
+    if (workerStatus(worker(node.uuid).version) !== 'current') return 'WORKER_MISMATCH'
+    const p = latestPermissions(history.get(node.uuid) || [])
+    if (p?.remote === 'disabled') return 'REMOTE_DISABLED'
+    if (request.operation !== 'status') {
+      const { latest, doctor } = snapshots(node.uuid)
+      if (['not_applicable', 'no_apt'].includes(p?.apt_update) ||
+          [latest, doctor].some((s) => s && ['dnf', 'dnf5'].includes(s.backend))) return 'APT_UNSUPPORTED'
+    }
+    return null
+  }
+
+  function enqueue(ids, action, actor, source, nodes, maintenance) {
     if (stopped) fail(503, 'RPC_UNAVAILABLE')
-    if (writesWorker(action)) {
+    if (action === 'maintenance') {
+      if (source !== 'manual' || ids.length !== 1 || !apt.validRequest(maintenance)) fail(400, 'INVALID_REQUEST')
+    } else if (writesWorker(action)) {
       if (source !== 'manual' && !(action === 'upgrade' && source === 'schedule' && settings.policy.autoUpgradeWorker))
         fail(400, 'INVALID_REQUEST')
       if (!settings.workerDownloadPrefix) fail(503, 'DEPLOY_INVALID_PREFIX')
       if (!settings.workerUpgradeAvailable) fail(503, 'DEPLOY_UNAVAILABLE')
-    } else if (action !== 'scan' && !(source === 'manual' && ['doctor', 'version'].includes(action))) fail(400, 'INVALID_REQUEST')
+    } else if (action !== 'scan' && !(source === 'manual' && ['doctor', 'version', 'permissions'].includes(action)))
+      fail(400, 'INVALID_REQUEST')
     const created = now()
     // IDs sort by server submission, even when several requests share a millisecond.
     const id = String(Math.max(created * 1000, sequence + 1)).padStart(16, '0')
@@ -253,6 +299,7 @@ function engine(server, root, clock) {
       const last = (history.get(uuid) || []).find((x) => x.e.status !== 'skipped')
       const uncertain = last && last.e.status === 'unknown' && last.e.deadline > created
       let error = locks.has(uuid) || uncertain ? 'BUSY' : node.online === false ? 'OFFLINE' : null
+      if (!error && action === 'maintenance') error = maintenanceError(node, maintenance)
       const from = writesWorker(action) ? worker(uuid).version : undefined
       if (!error && action === 'upgrade') {
         const state = workerStatus(from)
@@ -268,21 +315,27 @@ function engine(server, root, clock) {
       }
     })
     const run = { id, action, actor, source, created, entries }
-    if (writesWorker(action)) {
+    if (action === 'maintenance') {
+      run.maintenance = { ...maintenance }
+      if (!entries[0].error) entries[0].command_hash = commandHash(commandFor(run, entries[0]))
+    } else if (writesWorker(action)) {
       run.digest = deployment.digest
       run.worker_target = deployment.version
       run.workerDownloadPrefix = settings.workerDownloadPrefix
       for (const e of entries) {
         if (e.status === 'pending') e.command_hash = commandHash(commandFor(run, e))
       }
-    } else if (action !== 'version') {
+    } else if (action === 'scan' || action === 'doctor') {
       run.maxOutputKiB = settings.policy.maxOutputKiB
+      // Never prepend a probe to doctor tasks submitted by an older plugin.
+      if (action === 'doctor') run.checkPermissions = true
       if (source === 'schedule' && settings.policy.autoUpgradeWorker && settings.workerUpgradeAvailable)
         run.autoUpgradeDigest = deployment.digest
     }
     db.save(run)
     index(run)
-    db.audit('submitted', { actor, source, action, run_id: id, nodes: ids })
+    db.audit('submitted', { actor, source, action, run_id: id, nodes: ids,
+      operation: maintenance?.operation, package: maintenance?.package })
     for (const e of entries) if (e.error) event(run, e, 'skipped')
     return id
   }
@@ -351,6 +404,12 @@ function engine(server, root, clock) {
     const node = nodes.get(e.uuid)
     if (!node || node.online === false) return finish(run, e, 'skipped', node ? 'OFFLINE' : 'NODE_REMOVED')
     if (run.source === 'schedule' && !schedule[e.uuid]) return finish(run, e, 'skipped', 'SCHEDULE_DISABLED')
+    if (run.action === 'maintenance') {
+      const error = maintenanceError(node, run.maintenance)
+      if (error) return finish(run, e, 'skipped', error)
+      if (run.maintenance.operation !== 'status' && now() - run.created > 180000)
+        return finish(run, e, 'skipped', 'APT_REQUEST_EXPIRED')
+    }
     if (run.action === 'upgrade') {
       if (e.worker_from !== worker(e.uuid).version) return finish(run, e, 'skipped', 'WORKER_CHANGED')
       if (run.source === 'schedule' && (node.online !== true || !autoEligible(e.uuid, run.actor)))
@@ -358,11 +417,12 @@ function engine(server, root, clock) {
     }
     const command = commandFor(run, e)
     if (e.command_hash && !matchesCommand(run, e, command))
-      return finish(run, e, 'failed', 'DEPLOY_UNAVAILABLE')
+      return finish(run, e, 'failed', run.action === 'maintenance' ? 'TASK_MISMATCH' : 'DEPLOY_UNAVAILABLE')
+    if (run.checkPermissions || run.action === 'permissions') e.command_hash = commandHash(command)
     e.status = 'sending'
     e.started = now()
     // Upgrade includes the 75 s download, bounded version probes and a 90 s doctor.
-    e.deadline = e.started + (run.action === 'upgrade' ? 210000 : 120000)
+    e.deadline = e.started + (run.action === 'maintenance' ? HOUR : run.action === 'upgrade' ? 210000 : 120000)
     try {
       db.save(run)
     } catch (err) {
@@ -408,8 +468,13 @@ function engine(server, root, clock) {
       return
     }
     if (!expired && now() >= e.deadline) return finish(run, e, 'timeout', 'SERVER_TIMEOUT')
+    // A read-only status request can attach to a locally initiated operation.
+    // Its first native task is already complete once we have a snapshot.
+    if (!expired && run.action === 'maintenance' && run.maintenance.operation === 'status' && e.maintenance)
+      return
     if (e.pollAt > now()) return
-    e.pollAt = now() + POLL[Math.min(++e.attempt, POLL.length - 1)]
+    e.pollAt = now() + (run.action === 'maintenance' && !expired
+      ? 3000 : POLL[Math.min(++e.attempt, POLL.length - 1)])
     let task
     try {
       task = await server.call('admin:getTaskById', { task_id: e.task_id })
@@ -446,14 +511,38 @@ function engine(server, root, clock) {
     if (typeof row.finished_at !== 'string' || !Number.isFinite(Date.parse(row.finished_at))) {
       return finish(run, e, 'failed', 'INVALID_RESULT')
     }
+    // Even a failed scan or installation can prove that the Agent ran the command.
+    // The Agent uses -1 when it refuses the task or cannot start the shell.
+    if (Number.isInteger(row.exit_code) && row.exit_code >= 0 && row.exit_code <= 255 && typeof row.result === 'string')
+      e.remoteExecuted = true
+    if (run.action === 'maintenance') {
+      const error = apt.maintenanceResult(run, e, row)
+      if (!error && run.maintenance.operation === 'status' && e.maintenance.status === 'running')
+        return db.save(run)
+      return finish(run, e, error ? 'failed' : 'success', error)
+    }
+    if (run.action === 'permissions') {
+      e.permissions = permissionResult(row).permissions
+      const { error } = permissionReport(e.permissions, iso(now()))
+      return finish(run, e, error ? 'failed' : 'success', error)
+    }
     if (writesWorker(run.action) || run.action === 'version') {
       const result = workerResult(run, e, row)
       if (result.version) e.worker_version = result.version
       return finish(run, e, result.error ? 'failed' : 'success', result.error)
     }
+    let output = row.result
+    if (run.checkPermissions) {
+      // The first line belongs to the shell probe. The exit code belongs to
+      // the Worker. Keep the two results independent, including on failure.
+      const end = typeof output === 'string' ? output.slice(0, 128).indexOf('\n') : -1
+      const probe = permissionResult({ result: end < 0 ? '' : output.slice(0, end + 1), exit_code: 0 })
+      e.permissions = probe.permissions
+      if (!probe.error) output = output.slice(end + 1)
+    }
     let payload
     try {
-      payload = parse(row.result, row.exit_code, run.action, run.maxOutputKiB ?? MIN_OUTPUT_KIB)
+      payload = parse(output, row.exit_code, run.action, run.maxOutputKiB ?? MIN_OUTPUT_KIB)
     } catch (err) {
       return finish(run, e, 'failed', /^[A-Z_]+$/.test(err.message) ? err.message : 'INVALID_RESULT')
     }
@@ -462,6 +551,29 @@ function engine(server, root, clock) {
     e.worker_version = payload.collector_version
     if (run.action === 'scan') e.counts = payload.counts
     finish(run, e, 'success')
+  }
+
+  async function sampleMaintenance(run, e, online) {
+    const reading = run.maintenance.operation === 'status'
+    if (reading && !e.maintenance) return
+    let row
+    try {
+      row = await sample(run, e, online)
+    } catch (_) {
+      // A progress RPC failure must not retry or abort the parent command.
+      return
+    }
+    if (!row || stopped) return
+    if (reading) {
+      const error = apt.maintenanceResult(run, e, row)
+      if (error || e.maintenance.status !== 'running') return finish(run, e, error ? 'failed' : 'success', error)
+      return db.save(run)
+    }
+    if (row.exit_code !== 0) return
+    const snapshot = apt.parseStatus(row)
+    if (!snapshot || !apt.matches(run, e, snapshot.data) ||
+        (e.maintenance && snapshot.data.updated_at < e.maintenance.updated_at)) return
+    if (apt.record(e, snapshot)) db.save(run)
   }
 
   async function prune() {
@@ -491,11 +603,18 @@ function engine(server, root, clock) {
         .slice(0, 5))
         await poll(pair, true)
       const completed = []
+      let live
+      const online = async (id) => {
+        if (!live) live = await inventory(server, true)
+        return !stopped && live.get(id)?.online === true
+      }
       for (const pair of Array.from(locks.values())) {
         if (stopped) return
         if (pair.e.status === 'sending') finish(pair.run, pair.e, 'unknown', 'DISPATCH_UNKNOWN')
         if (pair.e.status === 'waiting') await poll(pair, false)
         const { run, e } = pair
+        if (run.action === 'maintenance' && e.status === 'waiting' && !stopped)
+          await sampleMaintenance(run, e, online)
         if (run.action === 'scan' && run.source === 'schedule' && e.status === 'success' &&
           run.autoUpgradeDigest === deployment.digest && autoEligible(e.uuid, run.actor)) completed.push(pair)
       }
@@ -535,6 +654,7 @@ function engine(server, root, clock) {
     const list = history.get(id) || []
     const last = locks.get(id) || list.find((p) => p.e.error !== 'BUSY') || list[0]
     return Object.assign({}, node, data, {
+      permissions: latestPermissions(list),
       worker: {
         version: current.version,
         status: workerStatus(current.version),
@@ -568,6 +688,12 @@ function engine(server, root, clock) {
     },
     history(id) {
       return (history.get(id) || []).map((p) => entry(p.run, p.e))
+    },
+    logs(uuid, id) {
+      const run = runs.get(id)
+      const e = run?.entries.find((item) => item.uuid === uuid)
+      if (!e || run.action !== 'maintenance') fail(404, 'NOT_FOUND')
+      return { run_id: id, events: e.events || [], truncated: e.truncated === true }
     },
     run(id) {
       const run = runs.get(id)

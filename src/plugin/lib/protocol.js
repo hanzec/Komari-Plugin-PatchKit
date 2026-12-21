@@ -162,7 +162,7 @@ function validateEnvelope(data, action) {
   check(data && typeof data === 'object' && !Array.isArray(data))
   check(
     (data.schema === 1 && ['0.1.0', '0.1.1', '0.1.2'].includes(data.collector_version)) ||
-      (data.schema === 2 && data.collector_version === '0.1.2'),
+      (data.schema === 2 && ['0.1.2', '0.1.3'].includes(data.collector_version)),
     'UNSUPPORTED_PROTOCOL'
   )
   check(data.action === action, 'ACTION_MISMATCH')
@@ -236,4 +236,4 @@ function parse(output, exitCode, action, maxOutputKiB = DEFAULT_OUTPUT_KIB) {
   return validateSuccess(data, data.schema === 2)
 }
 
-module.exports = { parse, validateSnapshot, MIN_OUTPUT_KIB, MAX_OUTPUT_KIB, DEFAULT_OUTPUT_KIB }
+module.exports = { parse, decode, validateSnapshot, MIN_OUTPUT_KIB, MAX_OUTPUT_KIB, DEFAULT_OUTPUT_KIB }

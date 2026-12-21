@@ -1,7 +1,30 @@
 // HTTP contracts for /api/patchkit/v1. GET inputs combine route parameters
 // and query strings. POST inputs are JSON bodies.
 export type ScanAction = 'doctor' | 'scan'
-export type Action = ScanAction | 'version' | 'deploy' | 'upgrade'
+export type QueryAction = ScanAction | 'version' | 'permissions'
+export type Action = QueryAction | 'deploy' | 'upgrade' | 'maintenance'
+export type MaintenanceRequest =
+  | { operation: 'status' | 'update' | 'upgrade'; confirmed: true }
+  | { operation: 'upgrade-package'; confirmed: true; package: string }
+export interface MaintenancePhase {
+  stage: 'starting' | 'downloading' | 'installing' | 'configuring' | 'finished'
+  progress: number | null
+  current_package: string | null
+}
+export interface MaintenanceLogs {
+  run_id: string
+  events: (MaintenancePhase & { at: number })[]
+  truncated: boolean
+}
+export type MaintenanceStatus = { status: 'idle' } | MaintenancePhase & {
+  task_id: string
+  action: 'update' | 'upgrade' | 'upgrade-package'
+  package: string | null
+  status: 'running' | 'success' | 'failed'
+  started_at: number
+  updated_at: number
+  exit_code: number | null
+}
 export type RunStatus =
   | 'pending' | 'sending' | 'waiting' | 'success' | 'skipped' | 'failed' | 'unknown' | 'timeout'
 
@@ -81,6 +104,18 @@ export type CompactScan = Omit<ScanSummary, 'snapshot_id' | 'received_at' | 'sch
   packages: CompactPackage[]
 }
 
+export type AptPermission = 'managed' | 'allowed' | 'denied' | 'unknown' | 'root' | 'no_sudo' | 'no_apt' | 'not_applicable'
+
+export interface PermissionReport {
+  checked_at: string
+  remote: 'enabled' | 'disabled' | 'unknown'
+  uid: number | null
+  apt_update: AptPermission
+  apt_upgrade: AptPermission
+  error: 'REMOTE_DISABLED' | 'PERMISSION_CHECK_FAILED' | 'APT_MISSING' | 'SUDO_MISSING' | 'APT_PERMISSION_DENIED' | null
+  warning: 'ROOT_EXECUTION' | 'APT_PERMISSION_UNKNOWN' | null
+}
+
 export interface RunEntry {
   uuid: string
   run_id: string
@@ -97,6 +132,10 @@ export interface RunEntry {
   worker_from: string | null
   worker_target: string | null
   worker_version: string | null
+  permissions: PermissionReport | null
+  operation?: MaintenanceRequest['operation']
+  package?: string | null
+  maintenance?: MaintenanceStatus | null
 }
 
 export interface InventoryNode {
@@ -107,6 +146,7 @@ export interface InventoryNode {
 }
 
 export interface NodeSummary extends InventoryNode {
+  permissions: PermissionReport | null
   worker: {
     version: string | null
     status: 'unknown' | 'outdated' | 'current' | 'newer'
@@ -136,9 +176,11 @@ export interface Endpoints {
     { group?: string; status?: string },
     { nodes: NodeSummary[]; csrf: string; policy: Policy; workerDownloadUrl: string | null
       workerTargetVersion: string; workerUpgradeAvailable: boolean }>
-  '/scans': Endpoint<'POST', { nodes: string[]; action: ScanAction | 'version' }, { run_id: string }>
+  '/scans': Endpoint<'POST', { nodes: string[]; action: QueryAction }, { run_id: string }>
   '/deployments': Endpoint<'POST', { nodes: string[]; confirmed: true }, { run_id: string }>
   '/upgrades': Endpoint<'POST', { nodes: string[]; confirmed: true }, { run_id: string }>
+  '/maintenance': Endpoint<'POST', { nodes: string[]; maintenance: MaintenanceRequest }, { run_id: string }>
+  '/nodes/:uuid/logs': Endpoint<'GET', { uuid: string; run_id: string }, MaintenanceLogs>
   '/schedule': Endpoint<'POST', { nodes: string[]; enabled: boolean }, { ok: true }>
   '/runs/:id': Endpoint<'GET', { id: string }, { run_id: string; entries: RunEntry[] }>
   '/nodes/:uuid/history': Endpoint<'GET', { uuid: string }, { entries: RunEntry[] }>

@@ -1,6 +1,7 @@
 import { fail, uuid, runId, session, protection, inventory } from './identity'
 import { summary } from './engine'
-import type { ApiError, Endpoints, NodeSummary, Policy, ScanSummary } from './contracts'
+import { validRequest } from './maintenance'
+import type { ApiError, Endpoints, MaintenanceRequest, NodeSummary, Policy, ScanSummary } from './contracts'
 import type { HostRequest, Inventory, KomariServer, Service } from './host'
 
 const PREFIX = '/api/patchkit/v1'
@@ -10,7 +11,7 @@ const PREFIX = '/api/patchkit/v1'
 interface RawRequest {
   id: string
   query: NonNullable<HostRequest['query']>
-  body?: { nodes: string[]; action?: unknown; enabled?: unknown; confirmed?: unknown }
+  body?: { nodes: string[]; action?: unknown; enabled?: unknown; confirmed?: unknown; maintenance?: unknown }
 }
 
 interface Context {
@@ -33,6 +34,8 @@ function pageNumber(value: string | undefined, fallback: number, max: number): n
 }
 
 function rank(node: NodeSummary): number {
+  if (node.permissions?.remote === 'disabled') return 4
+  if (node.permissions?.error) return 0
   if (node.last && ['failed', 'unknown', 'timeout'].includes(node.last.status)) return 0
   if (node.stale) return 1
   if (node.latest && node.latest.counts.security_marked) return 2
@@ -47,7 +50,7 @@ export function routes(server: KomariServer, service: Service): void {
     parse: (raw: RawRequest) => Endpoints[Path]['request'],
     handle: (ctx: Context, input: Endpoints[Path]['request']) => Endpoints[Path]['response']
   ): void {
-    const queued = path === '/scans' || path === '/deployments' || path === '/upgrades'
+    const queued = path === '/scans' || path === '/deployments' || path === '/upgrades' || path === '/maintenance'
     server.route(method, PREFIX + path, async (req, res) => {
       res.setHeader('Content-Type', 'application/json; charset=utf-8')
       res.setHeader('Cache-Control', 'no-store')
@@ -94,8 +97,9 @@ export function routes(server: KomariServer, service: Service): void {
   )
 
   route('/scans', 'POST',
-    ({ body }) => {
-      valid(body !== undefined && (body.action === 'scan' || body.action === 'doctor' || body.action === 'version'))
+    ({ body, query }) => {
+      valid(body !== undefined && (body.action === 'scan' || body.action === 'doctor' || body.action === 'version' ||
+        (body.action === 'permissions' && Object.keys(query).length === 0)))
       return { nodes: body.nodes, action: body.action }
     },
     ({ nodes, user }, input) => ({
@@ -114,6 +118,25 @@ export function routes(server: KomariServer, service: Service): void {
       })
     )
   }
+
+  route('/maintenance', 'POST',
+    ({ body, query }) => {
+      valid(body !== undefined && body.nodes.length === 1 && Object.keys(query).length === 0 &&
+        validRequest(body.maintenance))
+      return { nodes: body.nodes, maintenance: body.maintenance as MaintenanceRequest }
+    },
+    ({ nodes, user }, input) => ({
+      run_id: service.enqueue(input.nodes, 'maintenance', user, 'manual', nodes, input.maintenance),
+    })
+  )
+
+  route('/nodes/:uuid/logs', 'GET',
+    ({ id, query }) => {
+      valid(typeof query.run_id === 'string' && runId(query.run_id) && Object.keys(query).length === 1)
+      return { uuid: id, run_id: query.run_id }
+    },
+    (_, input) => service.logs(input.uuid, input.run_id)
+  )
 
   route('/schedule', 'POST',
     ({ body }) => {

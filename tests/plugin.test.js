@@ -10,6 +10,8 @@ const { routes } = require(path.join(plugin, 'lib/api'))
 const deployment = require(path.join(plugin, 'lib/deployment'))
 const { workerPrefix, workerCommand } = require(path.join(plugin, 'lib/download'))
 const { validVersion, workerStatus } = require(path.join(plugin, 'lib/worker'))
+const { permissionCommand } = require(path.join(plugin, 'lib/permissions'))
+const maintenance = require(path.join(plugin, 'lib/maintenance'))
 const defaultPrefix = 'https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download'
 const mirror = 'https://worker.example.org:8443/komari/patchkit'
 const apt = require('../doc/examples/apt.json')
@@ -24,9 +26,15 @@ const prefix = '/api/patchkit/v1'
 const body = { nodes: [A], action: 'scan' }
 const versionCommand = '/opt/komari/patchkit/patchkit --version'
 const oldScan = { ...apt, collector_version: '0.1.1' }
+const previousScan = require('../doc/examples/apt-v2.json')
+const currentScan = { ...previousScan, collector_version: deployment.version }
+const currentDoctor = { ...require('../doc/examples/doctor-v2.json'), collector_version: deployment.version }
 const upgrade = { nodes: [A], confirmed: true }
 const upgradeOK = 'PATCHKIT-UPGRADE/1 OK ' + deployment.digest
-const expectedCommand = (action, kib = 4096) => `PATCHKIT_MAX_OUTPUT_KIB=${kib} /opt/komari/patchkit/patchkit ${action}`
+const expectedCommand = (action, kib = 4096) => (action === 'doctor' ? permissionCommand + '\n' : '') +
+  `PATCHKIT_MAX_OUTPUT_KIB=${kib} /opt/komari/patchkit/patchkit ${action}`
+const checkPermissions = { nodes: [A], action: 'permissions' }
+const rootHeader = 'PATCHKIT-PERMISSIONS/1 0 root root\n'
 
 function harness(t) {
   let ms = Date.parse('2026-01-01T00:00:00Z')
@@ -55,12 +63,18 @@ function harness(t) {
         assert.equal(params.wait_seconds, 0)
         assert.equal(params.clients.length, 1)
         if (params.command.includes('PATCHKIT-UPGRADE/1')) {
-          assert.ok([defaultPrefix, mirror].some(prefix => ['0.1.0', '0.1.1'].some(from =>
+          assert.ok([defaultPrefix, mirror].some(prefix => ['0.1.0', '0.1.1', '0.1.2'].some(from =>
             params.command === workerCommand(prefix, from))))
-        } else if (params.command === versionCommand) {
+        } else if (params.command.startsWith('export PATH=') && params.command.includes('PATCHKIT_TASK_ID=')) {
+          assert.match(params.command, /\nPATCHKIT_TASK_ID=\d{16} \/opt\/komari\/patchkit\/patchkit (upgrade|update( [a-z0-9.+-]+)?) >\/dev\/null 2>&1\n/)
+        } else if (params.command === versionCommand || params.command === permissionCommand ||
+                   params.command === '/opt/komari/patchkit/patchkit status') {
           assert.equal(Object.keys(params).length, 3)
         } else if (!deployment.command || !params.command.includes('PATCHKIT-DEPLOY/1')) {
-          assert.match(params.command, /^PATCHKIT_MAX_OUTPUT_KIB=[1-9]\d{1,3} \/opt\/komari\/patchkit\/patchkit (scan|doctor)$/)
+          const cmd = params.command.replace(permissionCommand + '\n', '')
+          const match = /^PATCHKIT_MAX_OUTPUT_KIB=([1-9]\d{1,3}) .* (scan|doctor)$/.exec(cmd)
+          assert.ok(match)
+          assert.equal(params.command, expectedCommand(match[2], match[1]))
         } else {
           assert.ok([deployment.command, deployment.command.replace(defaultPrefix, mirror)].includes(params.command))
         }
@@ -117,7 +131,8 @@ function harness(t) {
     Object.assign(task.results[0], {
       exit_code: exit,
       finished_at: new Date(ms).toISOString(),
-      result: typeof payload === 'string' ? payload : 'PATCHKIT/' + payload.schema + ' ' + JSON.stringify(payload) + '\n',
+      result: typeof payload === 'string' ? payload : (task.command.startsWith(permissionCommand + '\n') ? rootHeader : '') +
+        'PATCHKIT/' + payload.schema + ' ' + JSON.stringify(payload) + '\n',
     })
   }
   return {
@@ -147,6 +162,316 @@ function harness(t) {
   }
 }
 
+const statusCmd = '/opt/komari/patchkit/patchkit status'
+function requestApt(operation, pkg) {
+  const maintenance = { operation, confirmed: true }
+  if (pkg !== undefined) maintenance.package = pkg
+  return { nodes: [A], maintenance }
+}
+
+async function currentWorker(h) {
+  await h.start({ ...body, action: 'version' })
+  h.complete(h.tasks[0], deployment.version + '\n')
+  await h.tick(2000)
+}
+const initial = { stage: 'starting', current_package: null, progress: null, at: 1800000000 }
+const installing = { stage: 'installing', current_package: 'nginx', progress: 51, at: initial.at + 4 }
+const finished = { stage: 'finished', current_package: null, progress: 100, at: initial.at + 9 }
+function sampleApt(id, events, exit = null, action = 'upgrade-package') {
+  const { stage, progress, current_package, at } = events[events.length - 1]
+  return {
+    task_id: id, action, package: action === 'upgrade-package' ? 'nginx' : null,
+    status: exit === null ? 'running' : exit === 0 ? 'success' : 'failed',
+    stage, progress, current_package, started_at: initial.at, updated_at: at, exit_code: exit, events,
+  }
+}
+
+test('maintenance requires an explicit single-node request, current worker and restricted package syntax', async t => {
+  const h = harness(t)
+  const single = requestApt('upgrade-package', 'nginx')
+  const send = data => h.request('/maintenance', data)
+  assert.equal((await send(single)).status, 403)
+  await h.request('/nodes')
+  for (const pkg of ['', 'nginx-','nginx=1', '--help', '+nginx', 'nginx:amd64', 'nginx a', 'nginx;id',
+    'a\nb', 'a', 'a'.repeat(256), 1, null, undefined]) {
+    assert.equal((await send(requestApt('upgrade-package', pkg))).status, 400)
+  }
+  for (const data of [
+    { ...single, nodes: [A, B] }, { ...single, command: 'x' }, requestApt('upgrade', 'nginx'),
+    { ...single, maintenance: { ...single.maintenance, confirmed: false } },
+    { ...single, maintenance: { ...single.maintenance, cmd: 'x' } }, requestApt('history'), requestApt('logs'),
+  ]) assert.equal((await send(data)).status, 400)
+  assert.equal((await h.request('/maintenance', single, principal, {}, { action: 'abc' })).status, 400)
+  assert.equal((await h.request('/scans', { ...body, action: 'maintenance' })).status, 400)
+  assert.throws(() => h.svc.enqueue([A], 'maintenance', USER, 'schedule', new Map(), single.maintenance))
+  const skipped = await send(single)
+  assert.equal(h.svc.run(skipped.run_id)[0].error, 'WORKER_MISMATCH')
+  await currentWorker(h)
+  const expires = await send(single)
+  await h.tick(181000)
+  assert.equal(h.svc.run(expires.run_id)[0].error, 'APT_REQUEST_EXPIRED')
+  assert.equal(h.tasks.length, 1)
+  assert.equal(maintenance.validRequest(requestApt('upgrade-package', 'g++').maintenance), true)
+  assert.throws(() => maintenance.maintenanceCommand({ id: expires.run_id, maintenance: requestApt('update', 'x').maintenance }))
+})
+
+test('live Agent samples survive reload, merge into server logs, and never redispatch the upgrade', async t => {
+  const h = harness(t)
+  await currentWorker(h)
+  const { run_id } = await h.request('/maintenance', requestApt('upgrade-package', 'nginx'))
+  const log = (node = A) => h.request('/nodes/' + node + '/logs', undefined, principal, {}, { run_id })
+  await h.tick()
+  const primary = h.tasks[1]
+  assert.ok(primary.command.includes('PATCHKIT_TASK_ID=' + run_id + ' /opt/komari/patchkit/patchkit update nginx '))
+  assert.ok(primary.command.endsWith(statusCmd + '\nexit "$rc"'))
+  await h.tick(3000)
+  assert.equal(h.tasks[2].command, statusCmd)
+  h.complete(h.tasks[2], JSON.stringify(sampleApt(run_id, [initial, installing])))
+  await h.tick(1000)
+  const row = h.svc.run(run_id)[0]
+  assert.equal(row.status, 'waiting')
+  assert.equal(row.maintenance.progress, 51)
+  assert.equal('events' in row.maintenance, false)
+  assert.equal((await log(B)).status, 404)
+  assert.deepEqual((await log()).events, [initial, installing])
+  h.reload()
+  await h.request('/nodes')
+  assert.equal(h.svc.run(run_id)[0].maintenance.current_package, 'nginx')
+  const busy = await h.request('/maintenance', requestApt('update'))
+  assert.equal(h.svc.run(busy.run_id)[0].error, 'BUSY')
+  await h.tick()
+  assert.equal(h.tasks[3].command, statusCmd)
+  h.complete(h.tasks[3], JSON.stringify(sampleApt(B, [initial])))
+  await h.tick(1000)
+  assert.equal(h.svc.run(run_id)[0].maintenance.progress, 51)
+  h.complete(primary, JSON.stringify(sampleApt(run_id, [installing, finished], 0)))
+  await h.tick(3000)
+  h.reload()
+  assert.equal(h.svc.run(run_id)[0].status, 'success')
+  assert.deepEqual(await log(), { status: 200, run_id, events: [initial, installing, finished], truncated: false })
+  assert.equal(h.tasks.filter(x => x.command.includes('PATCHKIT_TASK_ID=')).length, 1)
+  assert.equal(h.svc.history(A).find(e => e.run_id === run_id).maintenance.exit_code, 0)
+  delete h.nodes[A]
+  assert.equal((await log()).status, 403)
+  h.nodes[A] = { uuid: A }
+  await h.tick(31 * 86400000)
+  assert.equal((await log()).status, 404)
+})
+
+test('status can follow an SSH transaction without writing, and rejects a switched task', async t => {
+  for (const changed of [true, false]) {
+    const h = harness(t)
+    await currentWorker(h)
+    const { run_id } = await h.request('/maintenance', requestApt('status'))
+    await h.tick()
+    h.complete(h.tasks[1], JSON.stringify(sampleApt(A, [initial])))
+    await h.tick(2000)
+    assert.equal(h.svc.run(run_id)[0].maintenance.task_id, A)
+    await h.tick(1000)
+    h.complete(h.tasks[2], JSON.stringify(sampleApt(changed ? B : A, [initial, finished], 0)))
+    await h.tick(1000)
+    assert.equal(h.svc.run(run_id)[0].error, changed ? 'APT_STATUS_CHANGED' : null)
+    assert.equal(h.svc.run(run_id)[0].status, changed ? 'failed' : 'success')
+    assert.ok(h.tasks.slice(1).every(item => item.command === statusCmd))
+  }
+})
+
+test('idle, immediate completion, APT errors, and task mismatch never overwrite query snapshots', async t => {
+  const h = harness(t)
+  await currentWorker(h)
+  for (const [operation, code, payload, expected] of [
+    ['status', 0, () => '{"status":"idle"}', null],
+    ['update', 0, id => JSON.stringify(sampleApt(id, [initial, finished], 0, 'update')), null],
+    ['upgrade', 100, id => JSON.stringify(sampleApt(id, [initial, { ...finished, progress: null }], 100, 'upgrade')), 'APT_FAILED'],
+    ['upgrade', 1, () => 'APT_HELPER_UNAVAILABLE\n', 'APT_HELPER_UNAVAILABLE'],
+    ['upgrade', 0, id => JSON.stringify(sampleApt(id, [initial, finished], 0, 'update')), 'APT_STATUS_CHANGED'],
+    ['status', 0, () => '{"status":"idle","token":"private"}', 'INVALID_RESULT'],
+    ['status', -1, () => 'Remote control is disabled.', 'REMOTE_DISABLED'],
+  ]) {
+    const { run_id } = await h.request('/maintenance', requestApt(operation))
+    await h.tick()
+    h.complete(h.tasks.at(-1), payload(run_id), code)
+    await h.tick(2000)
+    const row = h.svc.run(run_id)[0]
+    assert.equal(row.error, expected)
+    assert.equal(JSON.stringify(row).includes('private'), false)
+    assert.equal(row.snapshot_id, null)
+  }
+  const blocked = await h.request('/maintenance', requestApt('upgrade'))
+  assert.equal(h.svc.run(blocked.run_id)[0].error, 'REMOTE_DISABLED')
+})
+
+test('status validates keys, event bounds and time order, and limits server log size', () => {
+  const example = require('../doc/examples/status.json')
+  const parsed = maintenance.parseStatus({ result: JSON.stringify(example) })
+  assert.deepEqual({ ...parsed.data, events: parsed.events }, example)
+  assert.equal(maintenance.matches({ id: example.task_id, maintenance: requestApt('upgrade-package', 'nginx').maintenance },
+    { maintenance: parsed.data }, { ...parsed.data, started_at: example.started_at + 1 }), false)
+  assert.equal(maintenance.parseStatus({ result: '{"status":"running","status":"idle"}' }), null)
+  const data = sampleApt(A, [initial, installing])
+  for (const extra of [
+    { progress: 101 }, { exit_code: 0 }, { current_package: '<alert>' }, { task_id: '' },
+    { events: [{ ...initial, at: 1 }] }, { events: [{ ...initial, token: 'private' }] },
+    { events: Array(65).fill(initial) }, { stage: 'unexpected' }, { source: 'url' },
+  ]) assert.equal(maintenance.parseStatus({ result: JSON.stringify({ ...data, ...extra }) }), null)
+  const entry = {}
+  for (let i = 0; i < 1025; i++) {
+    const event = { ...installing, at: installing.at + i }
+    const row = { result: JSON.stringify(sampleApt(A, [event])) }
+    assert.ok(maintenance.record(entry, maintenance.parseStatus(row)))
+    assert.equal(maintenance.record(entry, maintenance.parseStatus(row)), false)
+  }
+  assert.equal(entry.events.length, 1024)
+  assert.equal(entry.truncated, true)
+})
+
+test('only an authenticated manual request can dispatch the fixed permission probe', async (t) => {
+  const h = harness(t)
+  const post = (...args) => h.request('/scans', ...args)
+  assert.equal((await post(checkPermissions)).status, 403)
+  assert.equal((await h.request('/nodes')).nodes[0].permissions, null)
+  assert.equal((await post(checkPermissions, { ...principal, roles: [] })).status, 403)
+  assert.equal((await post({ ...checkPermissions, nodes: [USER] })).status, 403)
+  assert.equal((await post({ ...checkPermissions, command: 'anything' })).status, 400)
+  assert.equal((await post(checkPermissions, principal, {}, { uid: '0' })).status, 400)
+  assert.throws(() => h.svc.enqueue([A], 'permissions', USER, 'schedule', new Map()), /INVALID_REQUEST/)
+  await h.tick()
+  assert.equal(h.tasks.length, 0)
+  const run = await h.start(checkPermissions)
+  assert.equal(h.tasks[0].command, permissionCommand)
+  assert.equal(h.svc.run(run)[0].permissions, null)
+  h.tasks[0].command += '\nother'
+  h.complete(h.tasks[0], rootHeader)
+  await h.tick(2000)
+  assert.equal(h.svc.run(run)[0].error, 'TASK_MISMATCH')
+  assert.equal(h.svc.describe(h.nodes[A]).permissions, null)
+})
+
+test('permission reports retain both APT decisions across reloads and do not change Worker or snapshots', async (t) => {
+  const h = harness(t)
+  await h.start()
+  h.complete(h.tasks[0])
+  await h.tick(2000)
+  const before = h.svc.describe(h.nodes[A])
+  for (const [fields, error, warning] of [
+    ['1000 allowed denied', 'APT_PERMISSION_DENIED', null],
+    ['1000 denied allowed', 'APT_PERMISSION_DENIED', null],
+    ['1000 no_sudo no_sudo', 'SUDO_MISSING', null],
+    ['1000 no_apt no_apt', 'APT_MISSING', null],
+    ['1000 allowed unknown', null, 'APT_PERMISSION_UNKNOWN'],
+    ['1000 allowed allowed', null, null],
+    ['0 root root', null, 'ROOT_EXECUTION'],
+    ['0 not_applicable not_applicable', null, 'ROOT_EXECUTION'],
+  ]) {
+    const run = await h.start(checkPermissions)
+    h.reload()
+    h.complete(h.tasks.at(-1), 'PATCHKIT-PERMISSIONS/1 ' + fields + '\n')
+    await h.tick(2000)
+    h.reload()
+    const [row] = (await h.request('/runs/' + run)).entries
+    const [uid, apt_update, apt_upgrade] = fields.split(' ')
+    assert.equal(row.status, error ? 'failed' : 'success')
+    assert.equal(row.error, error)
+    assert.deepEqual(row.permissions, {
+      uid: Number(uid), remote: 'enabled', apt_update, apt_upgrade, error, warning, checked_at: row.finished_at,
+    })
+    const node = (await h.request('/nodes')).nodes.find(n => n.uuid === A)
+    assert.deepEqual(node.permissions, row.permissions)
+    assert.deepEqual((await h.request('/nodes/' + A + '/history')).entries[0], row)
+    assert.deepEqual(node.worker, before.worker)
+    assert.deepEqual(node.latest, before.latest)
+    assert.equal(node.doctor, null)
+  }
+})
+
+test('disabled remote execution is distinct from offline, timeout and malformed replies and can be rechecked', async (t) => {
+  const h = harness(t)
+  const report = () => h.svc.describe(h.nodes[A]).permissions
+  h.status[A].online = false
+  assert.equal(h.svc.run(await h.start(checkPermissions))[0].error, 'OFFLINE')
+  assert.equal(report(), null)
+  h.status[A].online = true
+  await h.start(checkPermissions)
+  await h.tick(120000)
+  assert.equal(report(), null)
+  const invalid = await h.start(checkPermissions)
+  h.complete(h.tasks.at(-1), 'private-diagnostic', -1)
+  await h.tick(2000)
+  assert.equal(report().remote, 'unknown')
+  assert.equal(report().error, 'PERMISSION_CHECK_FAILED')
+  assert.doesNotMatch(fs.readFileSync(path.join(h.root, 'runs', invalid + '.json'), 'utf8'), /private-diagnostic/)
+  for (const action of ['permissions', 'doctor', 'scan', 'version']) {
+    const run = await h.start({ nodes: [A], action })
+    h.complete(h.tasks.at(-1), 'Remote control is disabled.', -1)
+    await h.tick(2000)
+    h.reload()
+    const row = h.svc.run(run)[0]
+    assert.equal(row.error, 'REMOTE_DISABLED')
+    assert.equal(report().remote, 'disabled')
+    assert.equal(report().uid, null)
+    assert.deepEqual(report(), row.permissions)
+    assert.equal((await h.request('/nodes')).nodes.at(-1).uuid, A)
+  }
+  h.status[A].online = false
+  await h.start(checkPermissions)
+  assert.equal(report().remote, 'disabled')
+  h.status[A].online = true
+  const unavailable = await h.start()
+  h.complete(h.tasks.at(-1), error, 1)
+  await h.tick(2000)
+  h.reload()
+  assert.equal(h.svc.run(unavailable)[0].error, 'BUS_UNAVAILABLE')
+  assert.equal(report(), null)
+  await h.start()
+  h.complete(h.tasks.at(-1), 'Remote control is disabled.', -1)
+  await h.tick(2000)
+  assert.equal(report().remote, 'disabled')
+  await h.start()
+  h.complete(h.tasks.at(-1))
+  await h.tick(2000)
+  assert.equal(report(), null)
+  await h.start(checkPermissions)
+  h.complete(h.tasks.at(-1), rootHeader)
+  await h.tick(2000)
+  assert.equal(report().remote, 'enabled')
+  assert.equal(report().warning, 'ROOT_EXECUTION')
+})
+
+test('doctor and permission outcomes are independent, including a missing Worker and legacy in-flight tasks', async (t) => {
+  const h = harness(t)
+  const self = { nodes: [A], action: 'doctor' }
+  const frame = 'PATCHKIT/' + doctor.schema + ' ' + JSON.stringify(doctor) + '\n'
+  const prior = await h.start(self)
+  const file = path.join(h.root, 'runs', prior + '.json')
+  const stored = JSON.parse(fs.readFileSync(file))
+  delete stored.data.checkPermissions
+  delete stored.data.entries[0].command_hash
+  fs.writeFileSync(file, JSON.stringify(stored))
+  h.tasks[0].command = 'PATCHKIT_MAX_OUTPUT_KIB=4096 /opt/komari/patchkit/patchkit doctor'
+  h.reload()
+  h.complete(h.tasks[0], frame)
+  await h.tick(2000)
+  assert.equal(h.svc.run(prior)[0].status, 'success')
+  assert.equal(h.svc.run(prior)[0].permissions, null)
+  const run = await h.start(self)
+  h.complete(h.tasks[1], 'PATCHKIT-PERMISSIONS/1 1000 allowed denied\r\n' + frame)
+  await h.tick(2000)
+  h.reload()
+  assert.equal(h.svc.run(run)[0].status, 'success')
+  assert.equal(h.svc.run(run)[0].permissions.error, 'APT_PERMISSION_DENIED')
+  const failed = await h.start(self)
+  h.complete(h.tasks[2], rootHeader + 'worker not found', 127)
+  await h.tick(2000)
+  const node = h.svc.describe(h.nodes[A])
+  assert.equal(node.doctor.snapshot_id, run)
+  assert.equal(node.permissions.warning, 'ROOT_EXECUTION')
+  assert.equal(h.svc.run(failed)[0].error, 'START_FAILED')
+  const missing = await h.start(self)
+  h.complete(h.tasks[3], frame)
+  await h.tick(2000)
+  assert.equal(h.svc.run(missing)[0].permissions.error, 'PERMISSION_CHECK_FAILED')
+})
+
 test('Worker version detection is read-only, numeric and independent of PackageKit', async (t) => {
   const h = harness(t)
   const data = await h.request('/nodes')
@@ -160,7 +485,9 @@ test('Worker version detection is read-only, numeric and independent of PackageK
     assert.equal(validVersion(invalid), false)
     assert.throws(() => workerCommand(defaultPrefix, invalid), /WORKER_CHANGED/)
   }
-  for (const [answer, status] of [['0.1.1', 'outdated'], [deployment.version, 'current'], ['0.1.10', 'newer']]) {
+  for (const [answer, status] of [
+    ['0.1.1', 'outdated'], ['0.1.2', 'outdated'], [deployment.version, 'current'], ['0.1.10', 'newer'],
+  ]) {
     const id = await h.start({ nodes: [A], action: 'version' })
     const task = h.tasks.at(-1)
     assert.equal(task.command, versionCommand)
@@ -222,7 +549,7 @@ test('a mixed batch skips unknown, current, newer or busy nodes and never downgr
     await h.tick(2000)
     await h.start({ nodes: [B], action: 'doctor' })
     assert.deepEqual((await submit()).map(e => e.error), ['WORKER_NEWER', 'BUSY'])
-    h.complete(h.tasks[1], doctor)
+    h.complete(h.tasks[1], currentDoctor)
     await h.tick(2000)
     assert.deepEqual((await submit()).map(e => e.error), ['WORKER_NEWER', 'WORKER_CURRENT'])
     await h.tick()
@@ -235,13 +562,13 @@ test('upgrades bind each original version and mirror across reload and keep the 
     h.config.workerDownloadPrefix = mirror
     const scan = await h.start({ nodes: [A, B], action: 'scan' })
     await h.tick(1000)
-    h.complete(h.tasks[0], oldScan)
+    h.complete(h.tasks[0], previousScan)
     h.complete(h.tasks[1], { ...apt, collector_version: '0.1.0' })
     await h.tick(2000)
     const { run_id } = await h.request('/upgrades', { nodes: [A, B], confirmed: true })
     await h.tick()
-    assert.equal(h.tasks[2].command, workerCommand(mirror, '0.1.1'))
-    assert.ok(h.tasks[2].command.includes("from='0.1.1'"))
+    assert.equal(h.tasks[2].command, workerCommand(mirror, '0.1.2'))
+    assert.ok(h.tasks[2].command.includes("from='0.1.2'"))
     assert.ok(h.tasks[2].command.includes(mirror + deployment.assetPath))
     h.config.workerDownloadPrefix = ''
     h.reload()
@@ -252,7 +579,7 @@ test('upgrades bind each original version and mirror across reload and keep the 
     await h.tick(2000)
     const rows = h.svc.run(run_id)
     assert.deepEqual(rows.map(r => [r.status, r.error, r.worker_from, r.worker_target, r.worker_version]), [
-      ['failed', 'UPGRADE_ROLLED_BACK', '0.1.1', deployment.version, '0.1.1'],
+      ['failed', 'UPGRADE_ROLLED_BACK', '0.1.2', deployment.version, '0.1.2'],
       ['success', null, '0.1.0', deployment.version, deployment.version],
     ])
     h.reload()
@@ -315,7 +642,7 @@ test('automatic upgrades require opt-in both before and after a successful sched
   h.complete(h.tasks[1], oldScan)
   await h.tick(2000)
   assert.equal(h.tasks.length, 2)
-  for (const [i, reply, exit] of [[2, error, 1], [3, apt, 0], [4, oldScan, 0]]) {
+  for (const [i, reply, exit] of [[2, error, 1], [3, currentScan, 0], [4, oldScan, 0]]) {
     await h.tick(hour)
     assert.equal(h.tasks[i].command, expectedCommand('scan'))
     if (i === 4) {

@@ -20,7 +20,9 @@ add_custom_command(OUTPUT "${compiler}"
     DEPENDS package.json package-lock.json
     WORKING_DIRECTORY "${npm_dir}" VERBATIM)
 
-set(scripts script.js lib/api.js lib/download.js lib/engine.js lib/identity.js lib/protocol.js lib/store.js lib/worker.js pages/app.js)
+set(runtime lib/download.js lib/engine.js lib/identity.js lib/maintenance.js lib/permissions.js lib/protocol.js
+            lib/store.js lib/worker.js pages/app.js)
+set(scripts script.js lib/api.js ${runtime})
 set(resources komari-plugin.json pages/index.html pages/style.css)
 set(files ${scripts} ${resources})
 set(outputs ${files})
@@ -30,9 +32,18 @@ add_custom_command(OUTPUT ${outputs}
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different komari-plugin.json "${stage}/"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different pages/index.html pages/style.css "${stage}/pages/"
     DEPENDS "${compiler}" tsconfig.json script.ts lib/api.ts lib/contracts.d.ts lib/host.d.ts
-            lib/download.js lib/engine.js lib/identity.js lib/protocol.js lib/store.js lib/worker.js pages/app.js ${resources}
+            ${runtime} ${resources}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" VERBATIM)
 add_custom_target(plugin_typescript DEPENDS ${outputs})
+
+# Build both the inert setup file and its copyable fallback from one source.
+set(grants "${stage}/pages/apt-grants.js")
+set(apt_policy "${CMAKE_CURRENT_BINARY_DIR}/apt-policy.sh")
+add_custom_command(OUTPUT "${grants}" "${apt_policy}"
+    COMMAND "${CMAKE_COMMAND}" "-DOUTPUT=${grants}" "-DPOLICY=${apt_policy}" "-DVERSION=${PROJECT_VERSION}"
+            -P "${PROJECT_SOURCE_DIR}/cmake/AptGrants.cmake"
+    DEPENDS pages/apt-grants.js.in apt-policy.sh.in apt-maintenance.sh "${PROJECT_SOURCE_DIR}/cmake/AptGrants.cmake"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" VERBATIM)
 
 if(PATCHKIT_BUILD_COLLECTOR AND PATCHKIT_STATIC_MUSL)
     set(binary "-DCOLLECTOR=$<TARGET_FILE:patchkit>")
@@ -42,15 +53,15 @@ set(deployment "${stage}/lib/deployment.js")
 add_custom_command(OUTPUT "${deployment}"
     COMMAND "${CMAKE_COMMAND}" ${binary} "-DVERSION=${PROJECT_VERSION}"
             "-DMANIFEST=${CMAKE_CURRENT_SOURCE_DIR}/komari-plugin.json"
-            "-DTEMPLATE=${CMAKE_CURRENT_SOURCE_DIR}/deploy.sh.in" "-DOUTPUT=${deployment}"
+            "-DTEMPLATE=${CMAKE_CURRENT_SOURCE_DIR}/deploy.sh.in" "-DOUTPUT=${deployment}" "-DPOLICY=${apt_policy}"
             -P "${PROJECT_SOURCE_DIR}/cmake/Deployment.cmake"
-    DEPENDS ${dependency} deploy.sh.in komari-plugin.json "${PROJECT_SOURCE_DIR}/cmake/Deployment.cmake" VERBATIM)
+    DEPENDS ${dependency} "${apt_policy}" deploy.sh.in komari-plugin.json "${PROJECT_SOURCE_DIR}/cmake/Deployment.cmake" VERBATIM)
 
 # Komari expects the manifest at the root. Only include runtime files.
 add_custom_command(OUTPUT "${archive}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${PATCHKIT_DIST}"
-    COMMAND "${CMAKE_COMMAND}" -E tar cf "${archive}" --format=zip --mtime=2000-01-01 -- ${files} lib/deployment.js
-    DEPENDS ${outputs} "${deployment}"
+    COMMAND "${CMAKE_COMMAND}" -E tar cf "${archive}" --format=zip --mtime=2000-01-01 -- ${files} lib/deployment.js pages/apt-grants.js
+    DEPENDS ${outputs} "${deployment}" "${grants}"
     WORKING_DIRECTORY "${stage}" VERBATIM)
 add_custom_target(plugin ALL DEPENDS "${archive}")
 add_dependencies(plugin plugin_typescript)

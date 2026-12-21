@@ -1,33 +1,111 @@
 # PatchKit v1 内部接口
 
+本文描述 v0.1.3。已发布的 v0.1.2 没有 `permissions` 动作、权限报告和 APT 维护命令。两版沿用相同的 HTTP 前缀和采集器查询格式，支持的版本号见[采集器协议](#采集器协议)。
+
 同源前缀为 `/api/patchkit/v1`。所有请求都要求 Komari 用户会话、admin 角色、用户 UUID 和实时节点范围。1.7.0 用户管理员拥有全局节点权限。访客返回 401，非管理员、Agent、API Key 或越界访问返回 403。服务端仅从当前清单投影 UUID、名称、分组及在线状态，已被移除的节点不会出现在接口中。
 
 请求和响应的 TypeScript 定义见 [contracts.d.ts](../src/plugin/lib/contracts.d.ts)，Komari 宿主接口见 [host.d.ts](../src/plugin/lib/host.d.ts)，路由实现见 [api.ts](../src/plugin/lib/api.ts)。
 
 | 方法 | 路径 | 请求和响应 |
 | --- | --- | --- |
-| GET | `/nodes` | 可选 `group`、`status`。返回 `nodes`、`csrf`、`policy`、`workerDownloadUrl`、`workerTargetVersion` 和 `workerUpgradeAvailable`。每行含 `worker`、`latest`、`doctor`、`last`、`stale`、`scheduled` 和 `next_at` |
+| GET | `/nodes` | 可选 `group`、`status`。返回 `nodes`、`csrf`、`policy`、`workerDownloadUrl`、`workerTargetVersion` 和 `workerUpgradeAvailable`。每行含 `worker`、`permissions`、`latest`、`doctor`、`last`、`stale`、`scheduled` 和 `next_at` |
 | GET | `/nodes/:uuid/packages` | 可选 `snapshot_id`、`classification=security` 或 `unknown`、`page`（从 1 起）、`limit`（默认 25，上限 100）。返回 `snapshot`、筛选后可见数 `total` 及 `packages` |
 | GET | `/nodes/:uuid/history` | `entries` 按服务端批次顺序倒序，成功扫描记录可用 `snapshot_id` 打开历史包清单 |
-| POST | `/scans` | `{"nodes":["<uuid>"],"action":"scan"}`，动作也可为 `doctor` 或 `version`。HTTP 202 返回 `run_id` |
+| POST | `/scans` | `{"nodes":["<uuid>"],"action":"scan"}`，动作也可为 `doctor`、`version` 或 `permissions`。HTTP 202 返回 `run_id` |
 | POST | `/deployments` | 只接受 `{"nodes":["<uuid>"],"confirmed":true}`，HTTP 202 返回 `{"run_id":"<id>"}`，任务动作是 `deploy` |
 | POST | `/upgrades` | 同样只接受节点和确认标志，HTTP 202 返回 `run_id`，任务动作是 `upgrade`。逐个节点判定是否符合升级条件 |
 | GET | `/runs/:id` | 返回 `run_id`、范围内的 `entries`，含动作、来源、任务 ID、时间、状态和错误码 |
+| POST | `/maintenance` | 单节点操作，见[APT 任务进度查询](#apt-任务进度查询)。HTTP 202 返回 `run_id` |
+| GET | `/nodes/:uuid/logs` | 必填 `run_id`，返回 `{run_id,events,truncated}`，仅支持该节点的维护批次 |
 | POST | `/schedule` | `{"nodes":["<uuid>"],"enabled":true}` 启用，false 停用，返回 `{"ok":true}`，只影响指定节点 |
 
-POST 必须使用 `application/json`，头 `X-PatchKit-CSRF` 使用当前用户从 /nodes 获得的令牌。令牌有效期一小时，重载后失效。校验浏览器 Origin 和 Fetch Metadata，核对可用的 Referer。每次接收 1–100 个不重复的规范小写 UUID，宿主限制请求体 8192 字节。错误以 `{"error":"CODE"}` 返回，宿主提前拒绝的请求可能使用其他格式。没有 plans、apply 等路由。
+POST 必须使用 `application/json`，头 `X-PatchKit-CSRF` 使用当前用户从 /nodes 获得的令牌。令牌有效期一小时，重载后失效。校验浏览器 Origin 和 Fetch Metadata，核对可用的 Referer。每次接收 1–100 个不重复的规范小写 UUID（维护接口限 1 个），宿主限制请求体 8192 字节。错误以 `{"error":"CODE"}` 返回，宿主提前拒绝的请求可能使用其他格式。没有 plans、apply 等路由。
+
+## 执行权限检测
+
+管理员用 `POST /scans` 提交 `{"nodes":["<uuid>"],"action":"permissions"}`，不接受查询参数、命令或身份覆盖。Agent 运行[固定脚本](../src/plugin/lib/permissions.js)，无需采集器。单独检测和新建的手动自检都会返回权限报告。列表刷新、定时扫描、升级脚本内部的自检不触发权限检测。
+
+`GET /nodes` 的节点以及批次和历史接口的任务条目新增 `permissions`，无结果时为 `null`。以下示例中，sudo 策略允许助手刷新索引，未确认助手的完整升级授权，且原生 `apt upgrade` 明确被拒绝。
+
+```json
+{
+  "checked_at": "2026-01-01T00:00:00.000Z",
+  "remote": "enabled",
+  "uid": 1000,
+  "apt_update": "managed",
+  "apt_upgrade": "denied",
+  "error": "APT_PERMISSION_DENIED",
+  "warning": null
+}
+```
+
+- `checked_at` 为服务端记录的完成时间。远程状态 `remote` 为 `enabled`、`disabled` 或 `unknown`，有效 UID 无法确认时为 `null`。
+- `apt_update` 和 `apt_upgrade` 各自取 `managed`、`allowed`、`denied` 或 `unknown`。两项也可同时取 `root`、`no_sudo`、`no_apt` 或 `not_applicable`。具体含义见[执行权限检测](deployment.md#执行权限检测)。
+- `error` 取 `null`、`APT_PERMISSION_DENIED`、`SUDO_MISSING`、`APT_MISSING`、`PERMISSION_CHECK_FAILED` 或 `REMOTE_DISABLED`。单独检测有错误时任务失败。自检任务按采集器结果判定，权限错误单独展示，不覆盖成功快照。`warning` 取 `null`、`ROOT_EXECUTION` 或 `APT_PERMISSION_UNKNOWN`，不阻止操作。
+- 只有 Agent 回报退出码 `-1` 和 `Remote control is disabled.` 时显示灰色。后续命令确已执行时清除旧禁用状态，即便查询本身失败。重新检测可获取新的身份和授权信息。离线、超时、命令错配不会改变上次检测结论。
+
+检测用 `sudo -n -k -l -u root --` 列出固定命令的策略，不执行助手或 APT，也不验证免密执行。助手可执行时，`update` 匹配即令 `apt_update` 为 `managed`，`upgrade` 和 `upgrade-package` 同时匹配才令 `apt_upgrade` 为 `managed`。其他情况逐项查询 `/usr/bin/apt update` 或 `/usr/bin/apt upgrade`。此时 `allowed` 只表示原生命令获授权，`denied` 表示明确拒绝，要求密码、超时或无法识别则返回 `unknown`。
+
+脚本输出一行 `PATCHKIT-PERMISSIONS/1 <uid> <apt_update> <apt_upgrade>`，独立检测要求退出码 0。自检时同一任务先运行脚本，再执行原采集器命令。插件只剥离经过校验的首行（最多 128 字节的 ASCII），剩余回包和退出码按原采集器协议处理。旧批次继续使用原命令。权限结果保存在批次文件中，随历史保留期清理，不写入采集器 JSON 或版本文件，不保存 sudo 原始输出。
+
+## 节点本地 APT 维护
+
+v0.1.3 的 [APT 授权界面](deployment.md#配置和撤销-apt-授权)在浏览器本地生成命令，由节点管理员通过 SSH 审核并执行。「单行命令」调用 `/opt/komari/patchkit/apt-policy-v0.1.3.sh`，「完整脚本」通过标准输入提供同一份[管理脚本](../src/plugin/apt-policy.sh.in)。授权和撤销参数为指定账号、`grant` 或 `revoke`，以及 `update`、`upgrade` 两项中的一项或两项。单独传入 `install-helper` 时只安装助手，不修改 sudoers。插件不会提交账号或远程修改 sudoers。管理员通过独立的 `POST /maintenance` 接口确认系统维护。`POST /upgrades` 仅升级 PatchKit 采集器。
+
+[采集器 CLI](../src/collector/cli.cpp) 接受三种[本地维护命令](deployment.md#apt-维护命令)，以 `/usr/bin/sudo -n -k -u root -- /opt/komari/patchkit/apt-maintenance` 调用[维护助手](../src/plugin/apt-maintenance.sh)。助手只接收一个固定动作参数。
+
+| CLI | 助手动作 | 标准输入 |
+| --- | --- | --- |
+| `patchkit update` | `update` | 可选任务 ID 行 |
+| `patchkit upgrade` | `upgrade` | 可选任务 ID 行 |
+| `patchkit update <包名>` | `upgrade-package` | 包名加 LF，然后是可选任务 ID 行 |
+
+包名为 2–255 个 ASCII 字符，首字符为小写字母或数字，其余允许小写字母、数字、`.`、`+`、`-`，末字符只能是小写字母、数字或 `+`。包名不进入 sudo 命令参数。助手内部的 `verify` 由 APT 在调用 dpkg 前触发，不包含在生成的 sudoers 授权中。
+
+本地维护命令直接返回执行输出和退出状态，不产生 `PATCHKIT/2` JSON 或扫描快照。参数不合法时 CLI 退出 2，无法启动 sudo 时退出 126。维护操作不使用查询的 90 秒时限或 `PATCHKIT_MAX_OUTPUT_KIB`。
+
+### APT 任务进度查询
+
+`patchkit status` 只读，每次返回一行 JSON 后退出。格式独立于扫描协议。尚无状态时返回 `{"status":"idle"}`。记录不可读、已损坏或运行中的写入进程意外消失时返回 `{"error":"STATUS_UNAVAILABLE"}`，退出 1。参见[运行中样例](examples/status.json)和[服务端校验](../src/plugin/lib/maintenance.js)。
+
+| 字段 | 含义 |
+| --- | --- |
+| `task_id` | 维护任务 ID。服务端发起时为 16 位批次 ID，通过 `PATCHKIT_TASK_ID` 传入采集器。本地未指定时由助手生成 UUID。与 Komari 原生任务 ID 分开 |
+| `action`、`package` | `update`、`upgrade` 或 `upgrade-package`。仅最后一种带包名，其余为 null |
+| `status`、`exit_code` | `running` 时退出码为 null，`success` 为 0，`failed` 为非零 |
+| `started_at`、`updated_at` | 节点时间，Unix 秒 |
+| `stage`、`progress`、`current_package` | `starting`、`downloading`、`installing`、`configuring`、`finished`。阶段百分比为 0–100 的整数。未知百分比及包名为 null |
+| `events` | 按时间排序的最近 32 条以内的事件。每条包含 `at`（Unix 秒）、`stage`、`progress`、`current_package`。最后一项与快照匹配 |
+
+助手从 APT 的状态文件描述符提取进度，互斥执行并原子替换 `/run/komari-patchkit/status`。只保留当前或最近一次任务。服务端通过如下请求创建批次。
+
+```json
+{
+  "nodes": ["aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"],
+  "maintenance": { "operation": "upgrade-package", "package": "nginx", "confirmed": true }
+}
+```
+
+每次只允许一个节点，操作为 `status`、`update`、`upgrade` 或 `upgrade-package`。仅单包操作接受且要求 `package`。禁止额外字段和查询参数。只读查询也提交 `confirmed: true`。采集器版本必须匹配。写命令在节点再次检查版本和请求时效，提交超过 180 秒仍未开始就拒绝。只允许管理员手动提交，无自动重试。
+
+- 批次动作统一为 `maintenance`。条目另有 `operation`、`package` 和去掉事件列表的 `maintenance` 快照。主任务的原生任务 ID 保存在条目 `task_id`，与 `maintenance.task_id` 含义不同。
+- 服务端在维护期间约每 3 秒通过 Agent 提交一次固定的 `patchkit status`，每台同时最多跟踪一个辅助查询。每个查询会在 Komari 产生原生任务记录。只接收匹配节点、命令、任务 ID、操作和包名的结果。写命令结束时再读取一次状态，校验最终状态与退出码。原始 APT 输出不随写任务上传。
+- 单独查询读到本地运行中的任务时，服务端继续追踪同一 ID，任务被替换则返回 `APT_STATUS_CHANGED`。原生 RPC 临时失败不会重发升级命令。跟踪超时不会终止节点上的维护。
+- 事件按重叠窗口去重，每个维护批次在服务端最多保存 1024 条。缺失首段、窗口不重叠或超出上限时标记 `truncated`。通过节点日志接口按批次读取。插件重载后可继续跟踪，日志、快照与批次一起按 `historyDays` 清理。节点没有历史或日志查询子命令。
 
 ## 安装采集器
 
 管理员在补丁管理页勾选节点、点击「安装采集器」并核对目标，再点「确认安装」后，前端提交 `POST /api/patchkit/v1/deployments`。安装和升级接口拒绝查询参数，请求体只能包含节点列表和布尔值 `confirmed: true`。浏览器不能提交版本、下载地址、SHA-256、安装路径、命令或 `action`。安装只允许首次部署或同版本重装。旧版本须走独立的升级流程。
 
-v0.1.2 从 Komari 原生设置读取 `workerDownloadPrefix`，留空使用本项目 GitHub Releases。服务端校验并去掉前缀末尾斜杠，追加 `/v{版本号}/patchkit-linux-amd64`，通过 `GET /nodes` 顶层的 `workerDownloadUrl` 返回完整地址。前缀无效时此字段为 `null`，安装请求返回 HTTP 503 和 `DEPLOY_INVALID_PREFIX`，不影响自检和扫描。格式及示例见[配置下载镜像](deployment.md#配置下载镜像)。
+自 v0.1.2 起，插件从 Komari 原生设置读取 `workerDownloadPrefix`，留空使用本项目 GitHub Releases。服务端校验并去掉前缀末尾斜杠，追加 `/v{版本号}/patchkit-linux-amd64`，通过 `GET /nodes` 顶层的 `workerDownloadUrl` 返回完整地址。前缀无效时此字段为 `null`，安装请求返回 HTTP 503 和 `DEPLOY_INVALID_PREFIX`，不影响自检和扫描。格式及示例见[配置下载镜像](deployment.md#配置下载镜像)。
 
 服务端创建安装或升级批次时保存下载前缀、目标版本和二进制 SHA-256，按节点保存固定命令的 SHA-256。重载后可用原摘要核对已下发任务。尚在排队的命令若因构建变化而无法重建，返回 `DEPLOY_UNAVAILABLE`。早期批次没有命令摘要时仍比较完整命令。Linux x86-64 节点上的 root Agent 通过 `admin:exec` 收到部署命令，使用 `flock` 锁定安装目录，使用 `curl` 和 GNU Coreutils 下载并校验固定版本的文件。只有 SHA-256 与完整构建内嵌的值一致且版本匹配时，才原子替换 `/opt/komari/patchkit/patchkit`。
 
-v0.1.2 的 musl 全静态构建会将配套采集器的 SHA-256 写入插件。单独编译插件或使用系统 GLib 的动态开发构建时，插件缺少校验值，安装请求返回 HTTP 503 和 `DEPLOY_UNAVAILABLE`。下载地址不可达或缺少相应文件时，节点返回 `DEPLOY_DOWNLOAD`。校验值不一致时返回 `DEPLOY_CHECKSUM`，原文件保留。
+musl 全静态构建会将配套采集器的 SHA-256 写入插件。单独编译插件或使用系统 GLib 的动态开发构建时，插件缺少校验值，安装请求返回 HTTP 503 和 `DEPLOY_UNAVAILABLE`。下载地址不可达或缺少相应文件时，节点返回 `DEPLOY_DOWNLOAD`。校验值不一致时返回 `DEPLOY_CHECKSUM`，原文件保留。
 
-提交成功仅表示已创建批次。通过 `GET /api/patchkit/v1/runs/:id` 查看各节点结果。安装任务成功时退出码为 0，回包为 `PATCHKIT-DEPLOY/1 OK <sha256>`，校验值须与该批次一致。安装不生成查询快照，完成后需另外发起 `doctor` 验证 PackageKit。`deploy` 是插件任务动作，采集器的查询命令和回包仍只支持 `doctor`、`scan`。
+v0.1.3 远程安装或升级时，若节点的 `/usr/bin/apt-get` 可执行，还会在采集器目录写入归 root 所有的 `apt-policy-v0.1.3.sh`。已存在的同名脚本也须通过所有者、权限和 SHA-256 校验。部署不执行授权，不自动安装 `apt-maintenance` 或修改 sudoers。
+
+提交成功仅表示已创建批次。通过 `GET /api/patchkit/v1/runs/:id` 查看各节点结果。安装任务成功时退出码为 0，回包为 `PATCHKIT-DEPLOY/1 OK <sha256>`，校验值须与该批次一致。安装不生成查询快照，完成后需另外发起 `doctor` 验证 PackageKit。`deploy` 是插件任务动作，采集器的 PackageKit 查询命令为 `doctor` 和 `scan`，`status` 另用独立的 JSON 格式。
 
 ## 版本检测与升级
 
@@ -42,24 +120,24 @@ v0.1.2 的 musl 全静态构建会将配套采集器的 SHA-256 写入插件。�
 
 ## 任务与持久化
 
-服务端每个节点单独调用一次异步 `admin:exec`，保留 task_id、clients 和 queued_clients。新批次首轮下发一台，此后按并发上限继续。已知离线、繁忙的节点单独记录。约在 2、5、10 秒间隔后轮询，此后间隔 15 秒。按任务 ID、固定命令、原目标和结果行 client 核对归属。退出码及完成时间都到齐后解析。重复结果拒绝入库。采集器查询限时 90 秒。服务端等待升级最多 210 秒，其他任务最多 120 秒，再观察 5 分钟的迟到结果，只写审计。
+服务端每个节点单独调用一次异步 `admin:exec`，保留 task_id、clients 和 queued_clients。新批次首轮下发一台，此后按并发上限继续。已知离线、繁忙的节点单独记录。约在 2、5、10 秒间隔后轮询，此后间隔 15 秒。按任务 ID、固定命令、原目标和结果行 client 核对归属。退出码及完成时间都到齐后解析。重复结果拒绝入库。采集器查询限时 90 秒。APT 维护的主任务按约 3 秒间隔轮询，跟踪上限 1 小时。服务端等待采集器升级最多 210 秒，其他任务最多 120 秒，再观察 5 分钟的迟到结果，只写审计。
 
 批次 ID 和扫描快照 ID 是服务端生成的 16 位十进制字符串。节点内按服务端提交顺序比较新旧。状态从 pending 进入 sending、waiting，最终状态为 success、failed、skipped、unknown 或 timeout。每次下发前保存 sending。有任务 ID 的等待项重载后继续轮询，发送中失去 ID 标为 unknown，不自动重发。数据文件以 `{version:1,data:...}` 封装，在单实例事件循环上同步写入同目录临时文件再重命名。读取损坏文件时保留带 `.corrupt-时间戳` 的副本并输出插件日志。
 
 ## 采集器协议
 
-采集器在标准输出写入协议头、一个空格、单行 UTF-8 JSON 和一个 LF，成功退出 0，失败退出非零值。协议头的版本号必须与 JSON 的 `schema` 相同。v0.1.2 插件接受以下组合。
+采集器执行 `doctor` 或 `scan` 时，在标准输出写入协议头、一个空格、单行 UTF-8 JSON 和一个 LF，成功退出 0，失败退出非零值。协议头的版本号必须与 JSON 的 `schema` 相同。v0.1.3 插件接受以下组合。
 
 | 协议头 | `schema` | `collector_version` | 包记录 |
 | --- | ---: | --- | --- |
-| `PATCHKIT/2` | 2 | `0.1.2` | 精简字段 |
+| `PATCHKIT/2` | 2 | `0.1.2`、`0.1.3` | 精简字段 |
 | `PATCHKIT/1` | 1 | `0.1.0`、`0.1.1`、早期预览版 `0.1.2` | 完整字段 |
 
-旧版插件无法识别新协议。请先更新插件，再按[节点部署说明](deployment.md)替换采集器。
+v0.1.2 正式版插件接受上表中除 `0.1.3` 外的组合。v0.1.3 采集器只输出 `PATCHKIT/2`，插件会拒绝标为 `PATCHKIT/1` 的 `0.1.3` 数据。请先更新插件，再按[节点部署说明](deployment.md)替换采集器。
 
 ### JSON 文档与样例
 
-[JSON Schema](result.schema.json) 定义了协议头之后的 JSON 对象。下表中的文件为便于阅读保留了缩进。实际传输时使用单行 JSON，前面加对应的协议头和空格，结尾加 LF。
+[JSON Schema](result.schema.json) 定义了协议头之后的 JSON 对象。下表保留了 v0.1.2 的历史样例。v0.1.3 继续使用相同的 v2 字段，`collector_version` 为 `0.1.3`。样例为便于阅读保留了缩进。实际传输时使用单行 JSON，前面加对应的协议头和空格，结尾加 LF。
 
 | 场景 | `PATCHKIT/2` | `PATCHKIT/1` |
 | --- | --- | --- |
@@ -78,7 +156,7 @@ v0.1.2 的 musl 全静态构建会将配套采集器的 SHA-256 写入插件。�
 
 ### 回包上限
 
-插件在创建批次时保存 `policy.maxOutputKiB`，默认 4096，范围 64–8192。新批次按以下形式执行自检和扫描。
+插件在创建批次时保存 `policy.maxOutputKiB`，默认 4096，范围 64–8192。新批次按以下形式调用采集器。v0.1.3 的手动自检在此之前还会执行权限检测。
 
 ```sh
 PATCHKIT_MAX_OUTPUT_KIB=4096 /opt/komari/patchkit/patchkit doctor
@@ -95,6 +173,6 @@ Komari Agent 1.7.0 默认对任务结果的 JSON-RPC 请求使用 gzip。PatchKi
 
 `doctor` 查询系统 D-Bus 上的 PackageKit 服务属性，并以当前身份执行 `GetUpdates`。`packagekit_version` 记录服务版本，静态链接的客户端版本不参与该字段。`scan` 按完整包 ID 去重，同一 ID 的任一条记录带有 `PK_INFO_ENUM_SECURITY` 时保留安全标记。已安装版本按包名和架构匹配，重启建议按完整 ID 匹配。
 
-v0.1.2 的全静态采集器不依赖节点的动态加载器或 GLib 共享库。`--version` 可直接运行。`doctor` 和 `scan` 仍需访问系统 D-Bus 与 PackageKit 服务。连接总线失败通常返回 `BUS_UNAVAILABLE`，无法读取 PackageKit 服务属性通常返回 `SERVICE_UNAVAILABLE`。授权失败和超时分别返回 `NOT_AUTHORIZED` 和 `TIMEOUT`。插件保留已知错误码，实际显示的文案由前端映射。
+全静态采集器不依赖节点的动态加载器或 GLib 共享库。`--version` 可直接运行。`doctor` 和 `scan` 仍需访问系统 D-Bus 与 PackageKit 服务。连接总线失败通常返回 `BUS_UNAVAILABLE`，无法读取 PackageKit 服务属性通常返回 `SERVICE_UNAVAILABLE`。授权失败和超时分别返回 `NOT_AUTHORIZED` 和 `TIMEOUT`。插件保留已知错误码，实际显示的文案由前端映射。
 
 协议头必须唯一。拒绝重复键、自报主机或任务身份、未知字段、重复 ID、矛盾计数、动作错配和不一致的分类证据。未标记的包统一保留为 unknown。清单截断时总数大于保留行数，未截断时两者必须相等。插件不保存原始命令回显、标准错误或采集器自报错误文本。

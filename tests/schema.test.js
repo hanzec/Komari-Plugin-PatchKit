@@ -16,11 +16,13 @@ test('JSON Schema and the plugin accept matching frames and reconstruct identica
   for (const name of ['apt', 'dnf', 'doctor', 'error']) {
     const v1 = require('../doc/examples/' + name + '.json')
     const v2 = require('../doc/examples/' + name + '-v2.json')
-    for (const value of [v1, v2]) {
+    for (const value of [v1, v2, { ...v2, collector_version: '0.1.3' }]) {
       assert.ok(validate(value), ajv.errorsText(validate.errors))
       const wire = 'PATCHKIT/' + value.schema + ' ' + JSON.stringify(value) + '\n'
       if (value.error) assert.throws(() => parse(wire, 1, value.action), { message: value.error.code })
-      else assert.deepEqual(parse(wire, 0, value.action), { ...v1, schema: value.schema })
+      else assert.deepEqual(parse(wire, 0, value.action), {
+        ...v1, schema: value.schema, collector_version: value.collector_version,
+      })
     }
   }
 })
@@ -30,7 +32,9 @@ test('JSON Schema rejects mixed package formats, unknown versions and unexpected
   const compact = require('../doc/examples/apt-v2.json')
   const row = compact.packages[0]
   for (const invalid of [
+    { ...legacy, collector_version: '0.1.3' },
     { ...compact, collector_version: '0.1.1' },
+    { ...compact, collector_version: '0.1.4' },
     { ...compact, schema: 3 },
     { ...compact, packages: legacy.packages },
     { ...legacy, packages: compact.packages },

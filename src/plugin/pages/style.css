@@ -225,7 +225,7 @@ code { font: 12.5px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberat
 #refresh.is-loading .refreshIcon { animation: spin 0.8s linear infinite }
 
 /* ── Controls ── */
-button, select, input[type=search] {
+button, select, input[type=search], .grantUser {
   background: var(--card);
   color: var(--text);
   border: 1px solid var(--edge);
@@ -484,6 +484,7 @@ select.is-active {
 .seg-good { background: var(--green-dot) }
 .seg-bad { background: var(--red-dot) }
 .seg-warn { background: var(--amber-dot) }
+.seg-neutral { background: var(--muted) }
 .seg-run { background: var(--blue-dot); opacity: .7 }
 
 /* ── Main Panel ── */
@@ -957,6 +958,124 @@ dialog::backdrop {
   font-size: 12px;
 }
 .nodeSummary .notice { margin: 0 }
+.permissionDetails {
+  display: grid;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.permissionDetails .line { gap: 6px }
+.permissionDetails .capCard { padding: 8px 10px }
+.permissionDetails .notice { margin: 0; padding: 7px 10px }
+.eventCard .permissionDetails { margin-top: 10px }
+
+.aptGrant {
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--subtle);
+  color: var(--text-2);
+  font-size: 13px;
+}
+.aptGrant summary {
+  padding-block: 11px;
+  cursor: pointer;
+  color: var(--blue);
+  font-weight: 600;
+}
+.aptGrant summary .meta { margin-left: 8px }
+.grantContent, .grantPreview { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px }
+.grantContent { padding-bottom: 12px }
+.grantContent .notice { margin: 0 }
+.grantTargets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  max-height: 100px;
+  overflow: auto;
+}
+.grantUsage {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 6px 18px;
+  padding: 10px 12px;
+  margin: 0;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+}
+.grantUsage dd { margin: 0; color: var(--muted) }
+.grantUser { width: min(100%, 350px) }
+.grantUser[aria-invalid=true] { border-color: var(--red-dot) }
+.grantFormats label {
+  flex: 1;
+  padding: 9px 12px;
+  cursor: pointer;
+  font-weight: 600;
+  gap: 7px;
+  border: 1px solid var(--edge);
+  border-radius: var(--r-md);
+  background: var(--card);
+}
+.grantFormats label:has(:checked) {
+  color: var(--blue);
+  background: var(--blue-bg);
+  border-color: var(--blue-dot);
+}
+.grantFormats input { margin: 0; cursor: pointer; accent-color: var(--brand) }
+.grantControls { gap: 4px 16px }
+.grantControls label { cursor: pointer; gap: 6px; min-height: 40px }
+.grantControls button { margin-left: auto }
+.grantPreview [role=status]:empty { display: none }
+.grantCommand {
+  width: 100%;
+  resize: vertical;
+  overflow: auto;
+  white-space: pre-wrap;
+  padding: 10px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--edge);
+  background: var(--card);
+  color: var(--text);
+  font: 12.5px/1.55 ui-monospace, SFMono-Regular, Consolas, monospace;
+  overflow-wrap: anywhere;
+}
+
+/* APT maintenance, task snapshots and server-side logs */
+.aptPanel, .aptProgress {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+.aptPanel .notice { margin: 0 }
+.aptHeading { margin-top: 6px; border-top: 1px solid var(--line); padding-top: 16px }
+.aptProgress {
+  margin-top: 10px;
+  padding: 12px;
+  gap: 6px;
+  background: var(--subtle);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  color: var(--text-2);
+}
+.aptPanel .aptProgress { margin-top: 0 }
+.aptProgress progress {
+  display: block;
+  width: 100%;
+  height: 10px;
+  accent-color: var(--brand);
+}
+.aptLog { margin-top: 10px }
+.aptLogLine {
+  display: grid;
+  grid-template-columns: 146px 126px minmax(0, 1fr);
+  align-items: baseline;
+  gap: 12px;
+  border-bottom: 1px solid var(--line);
+  padding: 9px 0;
+  font-size: 13px;
+}
+.aptLogLine code { color: var(--text-2) }
 
 /* Drawer Tabs */
 .tabs {
@@ -1194,9 +1313,9 @@ dialog::backdrop {
   margin-top: 8px;
   padding: 8px 10px;
   border-radius: var(--r-sm);
-  background: var(--red-bg);
-  border: 1px solid var(--red-edge);
-  color: var(--red);
+  background: var(--wash);
+  border: 1px solid var(--tone-edge);
+  color: var(--tone);
   font-size: 12.5px;
 }
 
@@ -1411,6 +1530,7 @@ dialog::backdrop {
   .resetBtn { grid-column: 1 / -1; justify-self: start }
   .actions, .workerInfo, .workerBar .actionGroup { flex-basis: 100%; margin-left: 0 }
   .actionGroup { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); width: 100% }
+  .toolbar .actionGroup { grid-template-columns: repeat(4, minmax(0, 1fr)) }
   .actionGroup button { padding-inline: 4px }
   #outdated { min-height: 32px }
   .snapStats { grid-template-columns: repeat(2, minmax(0, 1fr)) }
@@ -1437,12 +1557,25 @@ dialog::backdrop {
   .packages td::before { content: attr(data-label); grid-row: 1; grid-column: 1; margin: 0; padding-top: 2px }
   .packages td > * { grid-column: 2; justify-self: start }
   .verChip { white-space: normal; overflow-wrap: anywhere }
-  button, select, input[type=search] { min-height: 42px }
-  input[type=search] { font-size: 16px }
+  button, select, input[type=search], .grantUser { min-height: 42px }
+  input[type=search], .grantUser { font-size: 16px }
   .drawerFoot button { flex: 1 }
 }
 
+@media (max-width: 620px) {
+  .aptControls { display: grid; grid-template-columns: minmax(0, 1fr) }
+  .aptControls select, .aptControls button { width: 100%; margin: 0; max-width: none }
+  .aptLogLine { grid-template-columns: auto 1fr; gap: 4px 12px }
+  .aptLogLine code { grid-column: 1 / -1 }
+  .aptLogLine code:empty { display: none }
+  .grantControls, .grantFormats, .grantIdentity { display: grid; grid-template-columns: minmax(0, 1fr) }
+  .grantControls select, .grantControls button, .grantUser { width: 100%; margin: 0; max-width: none }
+  .grantCommand[rows="2"] { min-height: 116px }
+}
+
 @media (max-width: 520px) {
+  .grantUsage { grid-template-columns: minmax(0, 1fr); gap: 2px }
+  .grantUsage dd:not(:last-child) { margin-bottom: 6px }
   .actionGroup button svg { display: none }
   .actionGroup button { font-size: 13px }
   #nodes tbody tr:not(.skelRow) {
@@ -1463,7 +1596,10 @@ dialog::backdrop {
 }
 
 @media (max-width: 390px) {
+  .tabs { flex-wrap: wrap }
+  .tabs button { padding-inline: 6px }
   :root { --pad: 12px }
+  .toolbar .actionGroup { grid-template-columns: repeat(2, minmax(0, 1fr)) }
   .metricIcon { display: none }
   .metrics button { padding: 11px 12px; gap: 4px }
   .metricValue { font-size: 22px }
@@ -1471,6 +1607,15 @@ dialog::backdrop {
   .brandText .meta { font-size: 11.5px }
   #refresh { padding-inline: 10px; font-size: 12.5px }
 }
+
+/* A disabled Agent still allows selection, another check, and history access. */
+#nodes tbody tr.remoteDisabled {
+  filter: grayscale(1);
+  color: var(--muted);
+  background: var(--code-bg);
+}
+#nodes tbody tr.remoteDisabled .name { color: var(--muted) }
+#nodes tbody tr.remoteDisabled:hover { background: var(--line) }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {

@@ -6,6 +6,8 @@ export PATH
 umask 077
 from='@FROM_VERSION@'
 tmp=
+policy_tmp=
+policy_added=
 backup=
 code=DEPLOY_FAILED
 fail() {
@@ -29,6 +31,8 @@ abort() {
         fi
     fi
     if [ -n "$tmp" ]; then rm -f -- "$tmp" || :; fi
+    if [ -n "$policy_tmp" ]; then rm -f -- "$policy_tmp" || :; fi
+    if [ -n "$policy_added" ]; then rm -f -- "$policy_added" || :; fi
     printf 'PATCHKIT-@MODE@/1 %s\n' "$code"
     exit 1
 }
@@ -80,6 +84,27 @@ chmod 0755 "$tmp" || fail DEPLOY_PERMISSION
 candidate=$(timeout -k 1 5 "$tmp" --version) || fail DEPLOY_FAILED
 [ "$candidate" = '@VERSION@' ] || fail DEPLOY_FAILED
 check_current
+# Stage a versioned, non-executable copy for the administrator. This task
+# never runs the policy script or modifies sudoers.
+if [ -x /usr/bin/apt-get ]; then
+    policy="$dir/apt-policy-v@VERSION@.sh"
+    if [ -e "$policy" ] || [ -L "$policy" ]; then
+        [ -f "$policy" ] || fail DEPLOY_PERMISSION
+        trusted "$policy"
+        printf '%s  %s\n' '@POLICY_DIGEST@' "$policy" | sha256sum -c --status - || fail DEPLOY_CHECKSUM
+    else
+        policy_tmp=$(mktemp "$dir/.apt-policy.XXXXXXXX") || fail DEPLOY_PERMISSION
+        cat > "$policy_tmp" <<'PATCHKIT_POLICY'
+@APT_POLICY@
+PATCHKIT_POLICY
+        printf '%s  %s\n' '@POLICY_DIGEST@' "$policy_tmp" | sha256sum -c --status - || fail DEPLOY_CHECKSUM
+        chmod 0644 "$policy_tmp"
+        ln -T -- "$policy_tmp" "$policy" || fail DEPLOY_PERMISSION
+        policy_added=$policy
+        rm -f -- "$policy_tmp"
+        policy_tmp=
+    fi
+fi
 if [ -n "$from" ]; then
     backup=$previous
     ln -T -- "$target" "$backup" || { backup=; fail DEPLOY_FAILED; }

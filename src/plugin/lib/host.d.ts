@@ -1,4 +1,4 @@
-import type { Action, InventoryNode, NodeSummary, PackageRow, Policy, RunEntry, ScanSummary } from './contracts'
+import type { Action, InventoryNode, MaintenanceLogs, MaintenanceRequest, NodeSummary, PackageRow, Policy, RunEntry, ScanSummary } from './contracts'
 
 export interface HostRequest {
   url: string
@@ -35,7 +35,9 @@ export interface Service {
   ready(): Promise<{ policy: Policy; origin?: string; workerDownloadUrl: string | null
     workerTargetVersion: string; workerUpgradeAvailable: boolean }>
   describe(node: InventoryNode): NodeSummary
-  enqueue(ids: string[], action: Action, user: string, source: 'manual', nodes: Inventory): string
+  enqueue(ids: string[], action: Exclude<Action, 'maintenance'>, user: string, source: 'manual', nodes: Inventory): string
+  enqueue(ids: string[], action: 'maintenance', user: string, source: 'manual', nodes: Inventory, request: MaintenanceRequest): string
+  logs(uuid: string, runId: string): MaintenanceLogs
   enqueue(ids: string[], action: 'scan' | 'upgrade', user: string, source: 'schedule', nodes: Inventory): string
   setSchedule(ids: string[], enabled: boolean, user: string): void
   run(id: string): RunEntry[]

@@ -1,6 +1,6 @@
 add_test(NAME plugin COMMAND "${NODE_EXECUTABLE}" --test
          "${CMAKE_CURRENT_SOURCE_DIR}/plugin.test.js" "${CMAKE_CURRENT_SOURCE_DIR}/protocol.test.js"
-         "${CMAKE_CURRENT_SOURCE_DIR}/schema.test.js")
+         "${CMAKE_CURRENT_SOURCE_DIR}/schema.test.js" "${CMAKE_CURRENT_SOURCE_DIR}/permissions.test.js")
 set_tests_properties(plugin PROPERTIES ENVIRONMENT "PATCHKIT_PLUGIN_DIR=${PROJECT_BINARY_DIR}/plugin")
 if(PATCHKIT_BUILD_COLLECTOR)
     find_package(GTest CONFIG REQUIRED)
@@ -25,6 +25,7 @@ if(PATCHKIT_BUILD_COLLECTOR)
 
     add_executable(cli_test cli_test.cpp)
     target_link_libraries(cli_test PRIVATE patchkit_cli GTest::gtest)
+    target_link_options(cli_test PRIVATE "LINKER:--wrap=execve")
     if(PATCHKIT_STATIC_MUSL)
         target_link_options(cli_test PRIVATE -static)
     endif()

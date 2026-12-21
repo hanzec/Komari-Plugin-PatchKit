@@ -1,0 +1,115 @@
+# Run locally as a node administrator. There are no APT operations during setup.
+set -efu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+umask 077
+cd /
+dir=/opt/komari/patchkit
+helper=$dir/apt-maintenance
+rules=/etc/sudoers.d
+fail() { printf 'PatchKit: %s\n' "$1" >&2; exit 1; }
+trusted() {
+    [ ! -L "$1" ] && [ "$(stat -c %u "$1")" = 0 ] || fail "Untrusted path $1"
+    perm=$(stat -c %a "$1")
+    [ "$((0$perm & 022))" = 0 ] || fail "Writable path $1"
+}
+[ "$(id -u)" = 0 ] || fail 'Administrator required'
+if [ "$#" = 1 ] && [ "$1" = install-helper ]; then
+    mode=install-helper
+    user=
+    shift
+else
+    [ "$#" -ge 3 ] || fail 'Expected account, grant or revoke, and actions'
+    user=$1
+    mode=$2
+    shift 2
+    case "$user" in ''|root|[!a-z_]*|*[!a-z0-9_-]*) fail 'Invalid account' ;; esac
+    [ "${#user}" -le 32 ] || fail 'Invalid account'
+    case "$mode" in grant|revoke) ;; *) fail 'Invalid operation' ;; esac
+    case "$#:$*" in 1:update|1:upgrade|'2:update upgrade') ;; *) fail 'Invalid selection' ;; esac
+fi
+trusted /etc
+trusted "$rules"
+exec 9<"$rules"
+flock -x 9
+visudo -cq || fail 'Repair the existing sudo configuration first'
+stage=$(mktemp -d "$rules/.patchkit.XXXXXXXX")
+pending=
+helper_tmp=
+helper_added=
+cleanup() {
+    trap - EXIT
+    if [ -n "$pending" ]; then
+        for action in $pending; do
+            dest=$rules/komari-patchkit-$user-$action
+            if [ "$mode" = grant ]; then rm -f -- "$dest"; else mv -T "$stage/$action.old" "$dest"; fi
+        done
+    fi
+    if [ -n "$helper_added" ]; then rm -f -- "$helper"; fi
+    if [ -n "$helper_tmp" ]; then rm -f -- "$helper_tmp"; fi
+    rm -f -- "$stage/update" "$stage/upgrade" "$stage/update.old" "$stage/upgrade.old"
+    rmdir "$stage"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+if [ "$mode" = grant ]; then
+    uid=$(id -u "$user") || fail 'Unknown Agent account'
+    [ "$uid" != 0 ] && [ "$(id -nu "$uid")" = "$user" ] || fail 'Use a non-root Agent account'
+fi
+if [ "$mode" != revoke ]; then
+    for p in /opt /opt/komari "$dir" "$dir/patchkit"; do trusted "$p"; done
+    [ -f "$dir/patchkit" ] && [ -x "$dir/patchkit" ] || fail 'Worker missing'
+    for tool in apt-get dpkg dpkg-deb dpkg-query setsid env sudo mkfifo date; do
+        [ -x "/usr/bin/$tool" ] || fail "Missing /usr/bin/$tool"
+    done
+    helper_tmp=$(mktemp "$dir/.maintenance.XXXXXXXX")
+    cat > "$helper_tmp" <<'PATCHKIT_HELPER'
+@HELPER@
+PATCHKIT_HELPER
+    chmod 0755 "$helper_tmp"
+    if [ -e "$helper" ] || [ -L "$helper" ]; then
+        trusted "$helper"
+        [ -f "$helper" ] && [ -x "$helper" ] && cmp -s "$helper_tmp" "$helper" ||
+            fail 'Existing helper differs. Review it before replacing it.'
+    else
+        ln -T "$helper_tmp" "$helper"
+        helper_added=yes
+    fi
+    if [ "$mode" = install-helper ]; then
+        helper_added=
+        echo 'PatchKit helper installed. No sudoers entry added.'
+        exit 0
+    fi
+fi
+for action do
+    dest=$rules/komari-patchkit-$user-$action
+    entry="$user ALL=(root) NOPASSWD: NOSETENV: $helper"
+    printf '%s %s\n' "$entry" "$action" > "$stage/$action"
+    if [ "$action" = upgrade ]; then
+        printf '%s upgrade-package\n' "$entry" >> "$stage/$action"
+    fi
+    chmod 0440 "$stage/$action"
+    visudo -cqf "$stage/$action" || fail 'Invalid sudoers entry'
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+        trusted "$dest"
+        [ -f "$dest" ] && cmp -s "$stage/$action" "$dest" || fail "Conflicting rule $dest"
+        if [ "$mode" = revoke ]; then
+            mv -T "$dest" "$stage/$action.old"
+            pending="$pending $action"
+        fi
+    elif [ "$mode" = grant ]; then
+        ln -T "$stage/$action" "$dest"
+        pending="$pending $action"
+    fi
+done
+visudo -cq || fail 'Invalid sudoers configuration'
+if [ "$mode" = grant ]; then
+    for action do
+        sudo -n -l -U "$user" -u root -- "$helper" "$action" >/dev/null || fail 'Rule not active'
+        if [ "$action" = upgrade ]; then
+            sudo -n -l -U "$user" -u root -- "$helper" upgrade-package >/dev/null || fail 'Rule not active'
+        fi
+    done
+fi
+pending=
+helper_added=
+printf 'PatchKit %s OK (%s): %s\n' "$mode" "$user" "$*"
