@@ -1,18 +1,22 @@
 'use strict'
 
+const crypto = require('crypto')
 const { inventory, taskId, fail } = require('./identity')
 const { store } = require('./store')
 const { parse, MIN_OUTPUT_KIB, MAX_OUTPUT_KIB, DEFAULT_OUTPUT_KIB } = require('./protocol')
 const deployment = require('./deployment')
 const { workerPrefix, workerCommand } = require('./download')
+const { workerStatus, workerResult } = require('./worker')
 
 const COMMANDS = {
   scan: '/opt/komari/patchkit/patchkit scan',
   doctor: '/opt/komari/patchkit/patchkit doctor',
 }
 
-function commandFor(run) {
+function commandFor(run, e) {
   if (run.action === 'deploy') return workerCommand(run.workerDownloadPrefix)
+  if (run.action === 'upgrade') return workerCommand(run.workerDownloadPrefix, e.worker_from)
+  if (run.action === 'version') return '/opt/komari/patchkit/patchkit --version'
   const command = COMMANDS[run.action]
   // Runs saved by the previous plugin used the unprefixed command. Preserve
   // their exact identity when polling. Older collectors ignore this variable.
@@ -26,6 +30,16 @@ const HOUR = 3600000
 const POLL = [2000, 5000, 10000, 15000]
 const iso = (t) => (t == null ? null : new Date(t).toISOString())
 const active = (e) => ['pending', 'sending', 'waiting'].includes(e.status)
+const writesWorker = (action) => action === 'deploy' || action === 'upgrade'
+const commandHash = command => crypto.createHash('sha256').update(command).digest('hex')
+function matchesCommand(run, e, command) {
+  // A plugin upgrade can change the template while a task is already on the Agent.
+  // Only use stored hashes for comparison, never execute text read from storage.
+  if (typeof command !== 'string') return false
+  if (e.command_hash) return commandHash(command) === e.command_hash
+  if (run.action === 'upgrade' && run.worker_target !== deployment.version) return false
+  return command === commandFor(run, e)
+}
 function policy(config) {
   const bounded = (key, fallback, min, max) => {
     const value = config[key]
@@ -35,6 +49,7 @@ function policy(config) {
     return fallback
   }
   return {
+    autoUpgradeWorker: config.autoUpgradeWorker === true,
     intervalHours: bounded('intervalHours', 6, 1, 168),
     jitterMinutes: bounded('jitterMinutes', 15, 0, 60),
     concurrency: bounded('concurrency', 5, 1, 5),
@@ -66,6 +81,9 @@ function entry(run, e) {
     finished_at: iso(e.finished),
     counts: e.counts || null,
     snapshot_id: e.status === 'success' && run.action === 'scan' ? run.id : null,
+    worker_from: e.worker_from || null,
+    worker_target: run.worker_target || null,
+    worker_version: e.worker_version || null,
   }
 }
 
@@ -76,6 +94,7 @@ function engine(server, root, clock) {
   const history = new Map()
   const locks = new Map()
   const cache = new Map()
+  const workers = new Map()
   const late = new Set()
   let sequence = 0
   let schedule = db.schedules()
@@ -109,6 +128,8 @@ function engine(server, root, clock) {
         origin: config.origin,
         workerDownloadPrefix: prefix,
         workerDownloadUrl: prefix === null ? null : prefix + deployment.assetPath,
+        workerTargetVersion: deployment.version,
+        workerUpgradeAvailable: !!(prefix && deployment.digest && deployment.upgradeCommand),
       }
     }
     return settings
@@ -118,6 +139,47 @@ function engine(server, root, clock) {
     const { intervalHours, jitterMinutes } = options
     const delay = Math.floor(Math.random() * (jitterMinutes * 60000 + 1))
     return { actor, intervalHours, jitterMinutes, next: now() + intervalHours * HOUR + delay }
+  }
+
+  function snapshots(id) {
+    if (!cache.has(id)) cache.set(id, {
+      latest: summary(db.snapshot(id, 'latest')),
+      doctor: summary(db.snapshot(id, 'doctor')),
+    })
+    return cache.get(id)
+  }
+  function worker(id) {
+    if (!workers.has(id)) {
+      let data = db.worker(id)
+      if (!data) {
+        // Before version management the most recent query was the only evidence.
+        const { latest, doctor } = snapshots(id)
+        const snap = !doctor || (latest && latest.snapshot_id > doctor.snapshot_id) ? latest : doctor
+        data = { version: snap ? snap.collector_version : null,
+          checked: snap ? Date.parse(snap.received_at) : null, blocked: null }
+      }
+      workers.set(id, data)
+    }
+    return workers.get(id)
+  }
+  function recordWorker(run, e) {
+    if (e.status === 'skipped') return
+    const uncertain = e.status === 'timeout' || e.status === 'unknown'
+    const lost = e.error === 'WORKER_CHANGED' || e.error === 'UPGRADE_ROLLBACK_FAILED' ||
+      e.error === 'START_FAILED' || (run.action === 'version' && e.status === 'failed') ||
+      (writesWorker(run.action) && (uncertain || ['DEPLOY_FAILED', 'TASK_MISMATCH', 'DUPLICATE_RESULT', 'INVALID_RESULT'].includes(e.error)))
+    if (!e.worker_version && !lost && run.action !== 'upgrade') return
+    const data = { ...worker(e.uuid) }
+    if (e.worker_version || lost) {
+      data.version = e.worker_version || null
+      data.checked = e.finished
+    }
+    // An ambiguous dispatch or a rollback must never start an unattended retry loop.
+    if (run.action === 'upgrade' && e.status !== 'success') data.blocked = run.worker_target
+    if (e.status === 'success' && data.blocked &&
+      ['current', 'newer'].includes(workerStatus(e.worker_version, data.blocked))) data.blocked = null
+    db.saveWorker(e.uuid, data)
+    workers.set(e.uuid, data)
   }
 
   function index(run) {
@@ -140,6 +202,9 @@ function engine(server, root, clock) {
       uuid: e.uuid,
       task_id: e.task_id,
       error: e.error,
+      worker_from: e.worker_from,
+      worker_target: run.worker_target,
+      worker_version: e.worker_version,
     })
   }
   function finish(run, e, status, error) {
@@ -148,6 +213,7 @@ function engine(server, root, clock) {
     const previous = { status: e.status, error: e.error, finished: e.finished }
     Object.assign(e, { status, error: error || null, finished: now() })
     try {
+      recordWorker(run, e)
       db.save(run)
     } catch (err) {
       Object.assign(e, previous)
@@ -172,11 +238,12 @@ function engine(server, root, clock) {
 
   function enqueue(ids, action, actor, source, nodes) {
     if (stopped) fail(503, 'RPC_UNAVAILABLE')
-    if (action === 'deploy') {
-      if (source !== 'manual') fail(400, 'INVALID_REQUEST')
+    if (writesWorker(action)) {
+      if (source !== 'manual' && !(action === 'upgrade' && source === 'schedule' && settings.policy.autoUpgradeWorker))
+        fail(400, 'INVALID_REQUEST')
       if (!settings.workerDownloadPrefix) fail(503, 'DEPLOY_INVALID_PREFIX')
-      if (!deployment.digest) fail(503, 'DEPLOY_UNAVAILABLE')
-    } else if (action !== 'scan' && action !== 'doctor') fail(400, 'INVALID_REQUEST')
+      if (!settings.workerUpgradeAvailable) fail(503, 'DEPLOY_UNAVAILABLE')
+    } else if (action !== 'scan' && !(source === 'manual' && ['doctor', 'version'].includes(action))) fail(400, 'INVALID_REQUEST')
     const created = now()
     // IDs sort by server submission, even when several requests share a millisecond.
     const id = String(Math.max(created * 1000, sequence + 1)).padStart(16, '0')
@@ -185,9 +252,15 @@ function engine(server, root, clock) {
       if (!node) fail(403, 'FORBIDDEN')
       const last = (history.get(uuid) || []).find((x) => x.e.status !== 'skipped')
       const uncertain = last && last.e.status === 'unknown' && last.e.deadline > created
-      const error = locks.has(uuid) || uncertain ? 'BUSY' : node.online === false ? 'OFFLINE' : null
+      let error = locks.has(uuid) || uncertain ? 'BUSY' : node.online === false ? 'OFFLINE' : null
+      const from = writesWorker(action) ? worker(uuid).version : undefined
+      if (!error && action === 'upgrade') {
+        const state = workerStatus(from)
+        if (state !== 'outdated') error = 'WORKER_' + state.toUpperCase()
+      }
       return {
         uuid,
+        worker_from: from,
         status: error ? 'skipped' : 'pending',
         error,
         task_id: null,
@@ -195,10 +268,18 @@ function engine(server, root, clock) {
       }
     })
     const run = { id, action, actor, source, created, entries }
-    if (action === 'deploy') {
+    if (writesWorker(action)) {
       run.digest = deployment.digest
+      run.worker_target = deployment.version
       run.workerDownloadPrefix = settings.workerDownloadPrefix
-    } else run.maxOutputKiB = settings.policy.maxOutputKiB
+      for (const e of entries) {
+        if (e.status === 'pending') e.command_hash = commandHash(commandFor(run, e))
+      }
+    } else if (action !== 'version') {
+      run.maxOutputKiB = settings.policy.maxOutputKiB
+      if (source === 'schedule' && settings.policy.autoUpgradeWorker && settings.workerUpgradeAvailable)
+        run.autoUpgradeDigest = deployment.digest
+    }
     db.save(run)
     index(run)
     db.audit('submitted', { actor, source, action, run_id: id, nodes: ids })
@@ -242,16 +323,46 @@ function engine(server, root, clock) {
     for (const [actor, ids] of grouped) enqueue(ids, 'scan', actor, 'schedule', nodes)
   }
 
+  function autoEligible(id, actor) {
+    return settings.policy.autoUpgradeWorker && settings.workerUpgradeAvailable &&
+      schedule[id] && schedule[id].actor === actor && worker(id).blocked !== deployment.version &&
+      workerStatus(worker(id).version) === 'outdated'
+  }
+
+  async function scheduleUpgrades(completed) {
+    if (!completed.length) return
+    const nodes = await inventory(server, true)
+    if (stopped) return
+    const grouped = new Map()
+    for (const { run, e } of completed) {
+      const node = nodes.get(e.uuid)
+      if (!node || node.online !== true || !autoEligible(e.uuid, run.actor)) continue
+      if (!grouped.has(run.actor)) grouped.set(run.actor, [])
+      grouped.get(run.actor).push(e.uuid)
+    }
+    for (const [actor, ids] of grouped) enqueue(ids, 'upgrade', actor, 'schedule', nodes)
+  }
+
   async function dispatch(run, e, nodes) {
     if (stopped) return
-    if (run.action === 'deploy' && (!deployment.digest || run.digest !== deployment.digest))
+    if (writesWorker(run.action) && (!deployment.digest || run.digest !== deployment.digest ||
+      (run.worker_target && run.worker_target !== deployment.version)))
       return finish(run, e, 'failed', 'DEPLOY_UNAVAILABLE')
     const node = nodes.get(e.uuid)
     if (!node || node.online === false) return finish(run, e, 'skipped', node ? 'OFFLINE' : 'NODE_REMOVED')
     if (run.source === 'schedule' && !schedule[e.uuid]) return finish(run, e, 'skipped', 'SCHEDULE_DISABLED')
+    if (run.action === 'upgrade') {
+      if (e.worker_from !== worker(e.uuid).version) return finish(run, e, 'skipped', 'WORKER_CHANGED')
+      if (run.source === 'schedule' && (node.online !== true || !autoEligible(e.uuid, run.actor)))
+        return finish(run, e, 'skipped', 'AUTO_UPGRADE_DISABLED')
+    }
+    const command = commandFor(run, e)
+    if (e.command_hash && !matchesCommand(run, e, command))
+      return finish(run, e, 'failed', 'DEPLOY_UNAVAILABLE')
     e.status = 'sending'
     e.started = now()
-    e.deadline = e.started + 120000
+    // Upgrade includes the 75 s download, bounded version probes and a 90 s doctor.
+    e.deadline = e.started + (run.action === 'upgrade' ? 210000 : 120000)
     try {
       db.save(run)
     } catch (err) {
@@ -262,7 +373,7 @@ function engine(server, root, clock) {
     try {
       task = await server.call('admin:exec', {
         clients: [e.uuid],
-        command: commandFor(run),
+        command,
         wait_seconds: 0,
       })
     } catch (err) {
@@ -308,7 +419,7 @@ function engine(server, root, clock) {
     if (
       !task ||
       task.task_id !== e.task_id ||
-      task.command !== commandFor(run) ||
+      !matchesCommand(run, e, task.command) ||
       !Array.isArray(task.clients) ||
       task.clients.length !== 1 ||
       task.clients[0] !== e.uuid ||
@@ -335,14 +446,10 @@ function engine(server, root, clock) {
     if (typeof row.finished_at !== 'string' || !Number.isFinite(Date.parse(row.finished_at))) {
       return finish(run, e, 'failed', 'INVALID_RESULT')
     }
-    if (run.action === 'deploy') {
-      const result = typeof row.result === 'string' ? row.result.trim() : ''
-      if (row.exit_code === 0 && result === 'PATCHKIT-DEPLOY/1 OK ' + run.digest)
-        return finish(run, e, 'success')
-      if (row.exit_code === -1 && result === 'Remote control is disabled.')
-        return finish(run, e, 'failed', 'REMOTE_DISABLED')
-      const code = /^PATCHKIT-DEPLOY\/1 (DEPLOY_(UNSUPPORTED|PERMISSION|DOWNLOAD|CHECKSUM|FAILED))$/.exec(result)
-      return finish(run, e, 'failed', code && row.exit_code === 1 ? code[1] : 'DEPLOY_FAILED')
+    if (writesWorker(run.action) || run.action === 'version') {
+      const result = workerResult(run, e, row)
+      if (result.version) e.worker_version = result.version
+      return finish(run, e, result.error ? 'failed' : 'success', result.error)
     }
     let payload
     try {
@@ -352,6 +459,7 @@ function engine(server, root, clock) {
     }
     db.saveSnapshot(e.uuid, run, payload, now())
     cache.delete(e.uuid)
+    e.worker_version = payload.collector_version
     if (run.action === 'scan') e.counts = payload.counts
     finish(run, e, 'success')
   }
@@ -382,11 +490,16 @@ function engine(server, root, clock) {
         .filter((p) => p.e.pollAt <= now())
         .slice(0, 5))
         await poll(pair, true)
+      const completed = []
       for (const pair of Array.from(locks.values())) {
         if (stopped) return
         if (pair.e.status === 'sending') finish(pair.run, pair.e, 'unknown', 'DISPATCH_UNKNOWN')
         if (pair.e.status === 'waiting') await poll(pair, false)
+        const { run, e } = pair
+        if (run.action === 'scan' && run.source === 'schedule' && e.status === 'success' &&
+          run.autoUpgradeDigest === deployment.digest && autoEligible(e.uuid, run.actor)) completed.push(pair)
       }
+      await scheduleUpgrades(completed)
       await scheduleDue()
       const all = Array.from(locks.values())
       const room = settings.policy.concurrency - all.filter((x) => x.e.status !== 'pending').length
@@ -417,15 +530,17 @@ function engine(server, root, clock) {
 
   function describe(node) {
     const id = node.uuid
-    if (!cache.has(id))
-      cache.set(id, {
-        latest: summary(db.snapshot(id, 'latest')),
-        doctor: summary(db.snapshot(id, 'doctor')),
-      })
-    const data = cache.get(id)
+    const data = snapshots(id)
+    const current = worker(id)
     const list = history.get(id) || []
     const last = locks.get(id) || list.find((p) => p.e.error !== 'BUSY') || list[0]
     return Object.assign({}, node, data, {
+      worker: {
+        version: current.version,
+        status: workerStatus(current.version),
+        checked_at: iso(current.checked),
+        auto_blocked: current.blocked === deployment.version,
+      },
       scheduled: !!schedule[id],
       next_at: iso(schedule[id] && schedule[id].next),
       stale: !!data.latest && now() - Date.parse(data.latest.received_at) > settings.policy.staleHours * HOUR,

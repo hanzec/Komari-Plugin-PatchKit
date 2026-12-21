@@ -18,6 +18,8 @@ interface Context {
   user: string
   policy: Policy
   workerDownloadUrl: string | null
+  workerTargetVersion: string
+  workerUpgradeAvailable: boolean
 }
 
 function valid(condition: boolean): asserts condition {
@@ -45,7 +47,7 @@ export function routes(server: KomariServer, service: Service): void {
     parse: (raw: RawRequest) => Endpoints[Path]['request'],
     handle: (ctx: Context, input: Endpoints[Path]['request']) => Endpoints[Path]['response']
   ): void {
-    const queued = path === '/scans' || path === '/deployments'
+    const queued = path === '/scans' || path === '/deployments' || path === '/upgrades'
     server.route(method, PREFIX + path, async (req, res) => {
       res.setHeader('Content-Type', 'application/json; charset=utf-8')
       res.setHeader('Cache-Control', 'no-store')
@@ -60,7 +62,8 @@ export function routes(server: KomariServer, service: Service): void {
         const nodes: Inventory = await inventory(server, path === '/nodes' || queued)
         if (body && !body.nodes.every((node) => nodes.has(node))) fail(403, 'FORBIDDEN')
         if (path.includes(':uuid') && (!uuid(id) || !nodes.has(id))) fail(403, 'FORBIDDEN')
-        const data = handle({ nodes, user, policy: config.policy, workerDownloadUrl: config.workerDownloadUrl }, input)
+        const { policy, workerDownloadUrl, workerTargetVersion, workerUpgradeAvailable } = config
+        const data = handle({ nodes, user, policy, workerDownloadUrl, workerTargetVersion, workerUpgradeAvailable }, input)
         res.statusCode = queued ? 202 : 200
         res.end(JSON.stringify(data))
       } catch (err) {
@@ -80,19 +83,19 @@ export function routes(server: KomariServer, service: Service): void {
 
   route('/nodes', 'GET',
     ({ query }) => ({ group: query.group, status: query.status }),
-    ({ nodes, user, policy, workerDownloadUrl }, { group, status }) => {
+    ({ nodes, user, policy, workerDownloadUrl, workerTargetVersion, workerUpgradeAvailable }, { group, status }) => {
       const list = Array.from(nodes.values())
         .map(service.describe)
         .filter((n) => (group == null || n.group === group) &&
           (!status || (n.last ? n.last.status : 'unchecked') === status))
       list.sort((a, b) => rank(a) - rank(b))
-      return { nodes: list, csrf: csrf.issue(user), policy, workerDownloadUrl }
+      return { nodes: list, csrf: csrf.issue(user), policy, workerDownloadUrl, workerTargetVersion, workerUpgradeAvailable }
     }
   )
 
   route('/scans', 'POST',
     ({ body }) => {
-      valid(body !== undefined && (body.action === 'scan' || body.action === 'doctor'))
+      valid(body !== undefined && (body.action === 'scan' || body.action === 'doctor' || body.action === 'version'))
       return { nodes: body.nodes, action: body.action }
     },
     ({ nodes, user }, input) => ({
@@ -100,15 +103,17 @@ export function routes(server: KomariServer, service: Service): void {
     })
   )
 
-  route('/deployments', 'POST',
-    ({ body, query }) => {
-      valid(body !== undefined && body.confirmed === true && Object.keys(query).length === 0)
-      return { nodes: body.nodes, confirmed: true }
-    },
-    ({ nodes, user }, input) => ({
-      run_id: service.enqueue(input.nodes, 'deploy', user, 'manual', nodes),
-    })
-  )
+  for (const action of ['deploy', 'upgrade'] as const) {
+    route(action === 'deploy' ? '/deployments' : '/upgrades', 'POST',
+      ({ body, query }) => {
+        valid(body !== undefined && body.confirmed === true && Object.keys(query).length === 0)
+        return { nodes: body.nodes, confirmed: true }
+      },
+      ({ nodes, user }, input) => ({
+        run_id: service.enqueue(input.nodes, action, user, 'manual', nodes),
+      })
+    )
+  }
 
   route('/schedule', 'POST',
     ({ body }) => {

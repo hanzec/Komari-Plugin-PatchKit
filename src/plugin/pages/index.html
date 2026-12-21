@@ -110,12 +110,30 @@
               检查更新
             </button>
           </div>
-          <span class="actionDivider" aria-hidden="true"></span>
-          <button type="button" id="deploy" class="deployBtn" aria-haspopup="dialog" aria-controls="drawer" disabled>
+        </div>
+      </div>
+      <div class="line workerBar" role="group" aria-label="采集器版本管理">
+        <div class="line workerInfo">
+          <strong>采集器</strong>
+          <span id="workerTarget" class="meta">目标版本 —</span>
+          <button type="button" id="outdated" aria-pressed="false" aria-controls="nodes" disabled>待升级 —</button>
+          <span class="meta" id="autoUpgrade"></span>
+        </div>
+        <div class="actionGroup push">
+          <button type="button" id="version" title="读取所选节点的采集器版本" disabled>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6M7 10l2 2 4-4"/></svg>
+            检测版本
+          </button>
+          <button type="button" id="deploy" class="deployBtn" title="首次安装或重装同版本的采集器" aria-haspopup="dialog" aria-controls="drawer" disabled>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12M7 10l5 5 5-5M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4"/></svg>
             安装采集器
           </button>
+          <button type="button" id="upgrade" class="deployBtn" title="只升级已选的待升级节点。版本未知时请先检测版本。" aria-haspopup="dialog" aria-controls="drawer" disabled>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 10 7-7 7 7M12 3v13M4 20h16"/></svg>
+            升级采集器
+          </button>
         </div>
+        <p class="meta" id="workerHint" hidden></p>
       </div>
       <div class="line filters">
         <label class="search" id="searchWrap">
@@ -129,6 +147,8 @@
           <option value="error">任务异常</option>
           <option value="stale">采集过期</option>
           <option value="security">有安全更新</option>
+          <option value="outdated">采集器待升级</option>
+          <option value="unknownWorker">版本未知或未检测</option>
           <option value="unchecked">未检查</option>
           <option value="running">进行中</option>
           <option value="scheduled">定时扫描</option>
@@ -152,12 +172,13 @@
             <th>需重启</th>
             <th>最近扫描成功</th>
             <th>本次状态</th>
+            <th>采集器版本</th>
             <th class="arrowCol" aria-label="查看详情"></th>
           </tr></thead>
           <tbody id="rows">
-            <tr class="skelRow" aria-hidden="true"><td></td><td colspan="8"><div class="skelBar w40"></div><div class="skelBar w20 sm"></div></td></tr>
-            <tr class="skelRow" aria-hidden="true"><td></td><td colspan="8"><div class="skelBar w32"></div><div class="skelBar w16 sm"></div></td></tr>
-            <tr class="skelRow" aria-hidden="true"><td></td><td colspan="8"><div class="skelBar w36"></div><div class="skelBar w24 sm"></div></td></tr>
+            <tr class="skelRow" aria-hidden="true"><td></td><td colspan="9"><div class="skelBar w40"></div><div class="skelBar w20 sm"></div></td></tr>
+            <tr class="skelRow" aria-hidden="true"><td></td><td colspan="9"><div class="skelBar w32"></div><div class="skelBar w16 sm"></div></td></tr>
+            <tr class="skelRow" aria-hidden="true"><td></td><td colspan="9"><div class="skelBar w36"></div><div class="skelBar w24 sm"></div></td></tr>
           </tbody>
         </table>
       </div>

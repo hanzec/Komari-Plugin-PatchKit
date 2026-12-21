@@ -1,11 +1,12 @@
 // HTTP contracts for /api/patchkit/v1. GET inputs combine route parameters
 // and query strings. POST inputs are JSON bodies.
 export type ScanAction = 'doctor' | 'scan'
-export type Action = ScanAction | 'deploy'
+export type Action = ScanAction | 'version' | 'deploy' | 'upgrade'
 export type RunStatus =
   | 'pending' | 'sending' | 'waiting' | 'success' | 'skipped' | 'failed' | 'unknown' | 'timeout'
 
 export interface Policy {
+  autoUpgradeWorker: boolean
   intervalHours: number
   jitterMinutes: number
   concurrency: number
@@ -93,6 +94,9 @@ export interface RunEntry {
   finished_at: string | null
   counts: Counts | null
   snapshot_id: string | null
+  worker_from: string | null
+  worker_target: string | null
+  worker_version: string | null
 }
 
 export interface InventoryNode {
@@ -103,6 +107,12 @@ export interface InventoryNode {
 }
 
 export interface NodeSummary extends InventoryNode {
+  worker: {
+    version: string | null
+    status: 'unknown' | 'outdated' | 'current' | 'newer'
+    checked_at: string | null
+    auto_blocked: boolean
+  }
   latest: ScanSummary | null
   doctor: DoctorSummary | null
   scheduled: boolean
@@ -124,9 +134,11 @@ interface Endpoint<Method extends 'GET' | 'POST', Request, Response> {
 export interface Endpoints {
   '/nodes': Endpoint<'GET',
     { group?: string; status?: string },
-    { nodes: NodeSummary[]; csrf: string; policy: Policy; workerDownloadUrl: string | null }>
-  '/scans': Endpoint<'POST', { nodes: string[]; action: ScanAction }, { run_id: string }>
+    { nodes: NodeSummary[]; csrf: string; policy: Policy; workerDownloadUrl: string | null
+      workerTargetVersion: string; workerUpgradeAvailable: boolean }>
+  '/scans': Endpoint<'POST', { nodes: string[]; action: ScanAction | 'version' }, { run_id: string }>
   '/deployments': Endpoint<'POST', { nodes: string[]; confirmed: true }, { run_id: string }>
+  '/upgrades': Endpoint<'POST', { nodes: string[]; confirmed: true }, { run_id: string }>
   '/schedule': Endpoint<'POST', { nodes: string[]; enabled: boolean }, { ok: true }>
   '/runs/:id': Endpoint<'GET', { id: string }, { run_id: string; entries: RunEntry[] }>
   '/nodes/:uuid/history': Endpoint<'GET', { uuid: string }, { entries: RunEntry[] }>

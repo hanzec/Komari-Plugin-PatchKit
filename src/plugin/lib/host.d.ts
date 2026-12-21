@@ -32,10 +32,11 @@ interface StoredScan {
 
 // The JS engine owns persisted state and sends only sanitized node summaries to the API.
 export interface Service {
-  ready(): Promise<{ policy: Policy; origin?: string; workerDownloadUrl: string | null }>
+  ready(): Promise<{ policy: Policy; origin?: string; workerDownloadUrl: string | null
+    workerTargetVersion: string; workerUpgradeAvailable: boolean }>
   describe(node: InventoryNode): NodeSummary
   enqueue(ids: string[], action: Action, user: string, source: 'manual', nodes: Inventory): string
-  enqueue(ids: string[], action: 'scan', user: string, source: 'schedule', nodes: Inventory): string
+  enqueue(ids: string[], action: 'scan' | 'upgrade', user: string, source: 'schedule', nodes: Inventory): string
   setSchedule(ids: string[], enabled: boolean, user: string): void
   run(id: string): RunEntry[]
   history(uuid: string): RunEntry[]

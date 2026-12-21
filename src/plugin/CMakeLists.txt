@@ -20,7 +20,7 @@ add_custom_command(OUTPUT "${compiler}"
     DEPENDS package.json package-lock.json
     WORKING_DIRECTORY "${npm_dir}" VERBATIM)
 
-set(scripts script.js lib/api.js lib/download.js lib/engine.js lib/identity.js lib/protocol.js lib/store.js pages/app.js)
+set(scripts script.js lib/api.js lib/download.js lib/engine.js lib/identity.js lib/protocol.js lib/store.js lib/worker.js pages/app.js)
 set(resources komari-plugin.json pages/index.html pages/style.css)
 set(files ${scripts} ${resources})
 set(outputs ${files})
@@ -30,7 +30,7 @@ add_custom_command(OUTPUT ${outputs}
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different komari-plugin.json "${stage}/"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different pages/index.html pages/style.css "${stage}/pages/"
     DEPENDS "${compiler}" tsconfig.json script.ts lib/api.ts lib/contracts.d.ts lib/host.d.ts
-            lib/download.js lib/engine.js lib/identity.js lib/protocol.js lib/store.js pages/app.js ${resources}
+            lib/download.js lib/engine.js lib/identity.js lib/protocol.js lib/store.js lib/worker.js pages/app.js ${resources}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" VERBATIM)
 add_custom_target(plugin_typescript DEPENDS ${outputs})
 

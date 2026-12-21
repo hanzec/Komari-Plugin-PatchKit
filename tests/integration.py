@@ -2,9 +2,10 @@
 
 Run after building dist/, from a machine with a local Docker daemon and access
 to the Ubuntu and Rocky repositories. No host paths, sockets or buses mounted.
-The release download is simulated. The v0.1.0 Python reference is built
-temporarily for comparison with the installed collector. A separate final
-transport check replays a large synthetic response on one disposable node.
+The release download and the older Worker's --version output are simulated.
+The new Worker and its post-upgrade diagnostic run against the container's
+actual system bus. The v0.1.0 Python reference is built temporarily for
+comparison. A final transport check replays a large synthetic response.
 """
 
 import argparse
@@ -175,15 +176,21 @@ class Api:
             item.get("key") == "workerDownloadPrefix" and item["type"] == "string"
             and item["default"] == RELEASE_PREFIX for item in form["data"]
         ), "Missing managed worker download prefix or wrong default")
+        check(defaults["autoUpgradeWorker"] is False and self.nodes()["policy"]["autoUpgradeWorker"] is False
+              and any(item.get("key") == "autoUpgradeWorker" and item["type"] == "switch"
+                      and item["default"] is False for item in form["data"]),
+              "Automatic Worker upgrades must be opt-in")
         check(defaults["maxOutputKiB"] == 4096 and any(
             item.get("key") == "maxOutputKiB" and item["type"] == "number" and item["default"] == 4096
             for item in form["data"]
         ), "Missing managed collector output limit or wrong default")
-        for saved in (dict(defaults, intervalHours=2, jitterMinutes=0, concurrency=1, maxOutputKiB=64),
+        for saved in (dict(defaults, intervalHours=2, jitterMinutes=0, concurrency=1,
+                           maxOutputKiB=64, autoUpgradeWorker=True),
                       dict(defaults, maxOutputKiB=8192),
                       dict(defaults, maxOutputKiB=OUTPUT_KIB)):
             self.request("admin/plugin/configuration", {"short": "patchkit", "data": saved})
             policy = self.nodes()["policy"]
+            check(policy["autoUpgradeWorker"] is saved["autoUpgradeWorker"], "Worker upgrade switch not reloaded")
             check(policy["maxOutputKiB"] == saved["maxOutputKiB"] and all(saved[k] == v for k, v in policy.items()),
                   "Settings not applied after reload")
         try:
@@ -200,8 +207,9 @@ class Api:
         return result
 
     def run(self, action, ids, error=None, *, limit_kib=OUTPUT_KIB):
-        if action == "deploy":
-            submission = self.request(PREFIX + "deployments", {"nodes": ids, "confirmed": True}, status=202)
+        if action in ("deploy", "upgrade"):
+            path = "deployments" if action == "deploy" else "upgrades"
+            submission = self.request(PREFIX + path, {"nodes": ids, "confirmed": True}, status=202)
         else:
             submission = self.request(PREFIX + "scans", {"action": action, "nodes": ids}, status=202)
         run_id = submission["run_id"]
@@ -218,17 +226,26 @@ class Api:
                       f"Unexpected {action} result: {row}")
             return entries
 
-        entries = wait_for(f"Agent {action}", finished, timeout=150)
+        entries = wait_for(f"Agent {action}", finished, timeout=240 if action == "upgrade" else 150)
         payloads = {}
         for row in entries:
             task = self.request("admin/task/" + row["task_id"])["data"]
             if action == "deploy":
                 check("PATCHKIT_MAX_OUTPUT_KIB" not in task["command"], "Output limit leaked into deployment")
                 continue
+            result, = task["results"]
+            check(result["client"] == row["uuid"], "Wrong Agent result owner")
+            if action in ("version", "upgrade"):
+                if action == "version":
+                    check(task["command"] == f"{REMOTE} --version", "Unexpected Worker version command")
+                else:
+                    check(MIRROR_URL in task["command"], "Worker upgrade did not use the configured mirror")
+                check(result["exit_code"] == (1 if error else 0), f"Unexpected {action} exit code")
+                payloads[row["uuid"]] = result["result"].strip()
+                continue
             check(task["command"] == f"PATCHKIT_MAX_OUTPUT_KIB={limit_kib} {REMOTE} {action}",
                   "Wrong Agent command or output limit")
-            result, = task["results"]
-            check(result["client"] == row["uuid"] and result["exit_code"] == 0, "Wrong Agent result")
+            check(result["exit_code"] == 0, "Wrong Agent result")
             frame = result["result"]
             check((len(frame.encode()) > limit_kib * 1024) == (error == "OUTPUT_TOO_LARGE"),
                   "Unexpected Agent response size for configured limit")
@@ -269,7 +286,7 @@ def verify_install(container, digest, expected_urls):
     check(modes == ["0:0:755", "0:0:755"], f"{container}: incorrect installation permissions: {modes}")
     check(docker("exec", container, "ls", "-A", INSTALL_DIR) == "patchkit", "Unexpected install leftovers")
     check(docker("exec", container, "sha256sum", REMOTE).split()[0] == digest,
-          f"{container}: installed binary differs from release")
+          f"{container}: unexpected installed Worker digest")
 
 
 def isolate_native(container):
@@ -421,6 +438,67 @@ def verify(api, containers, digest):
                   actual.get("counts", actual.get("packagekit_version")), flush=True)
 
 
+def verify_upgrades(api, containers, digest, fixtures):
+    ids = list(containers)
+    initial = api.nodes()
+    check(initial["workerTargetVersion"] == VERSION and initial["workerUpgradeAvailable"] is True,
+          "Worker upgrade target does not match the release")
+    snapshots = {n["uuid"]: (n["doctor"], n["latest"]) for n in initial["nodes"]}
+    old_version = "0.1.1"
+    old = fixtures / "older-worker"
+    old.write_bytes(f'#!/bin/sh\n[ "$1" = --version ] && echo {old_version}\n'.encode())
+    old_digest = hashlib.sha256(old.read_bytes()).hexdigest()
+    downloads = [RELEASE_URL, MIRROR_URL, MIRROR_URL]
+    for container in containers.values():
+        # Restore the mirror after the checksum rejection test. Only the old
+        # program is a stub, so the replacement must run its own real doctor.
+        docker("exec", container, "cp", REMOTE, "/run/patchkit-release")
+        docker("cp", old, container + ":/run/older-worker")
+        docker("exec", container, "install", "-m", "0755", "/run/older-worker", REMOTE)
+
+    def verify_state(version, expected_digest):
+        nodes = api.nodes()["nodes"]
+        check(sorted(n["uuid"] for n in nodes) == sorted(ids), "Worker action changed node inventory")
+        for node in nodes:
+            uid, worker = node["uuid"], node["worker"]
+            check(worker["version"] == version and worker["checked_at"]
+                  and worker["status"] == ("current" if version == VERSION else "outdated"),
+                  f"Incorrect Worker state: {worker}")
+            check((node["doctor"], node["latest"]) == snapshots[uid], "Worker action changed saved snapshots")
+            verify_install(containers[uid], expected_digest, downloads)
+
+    probe, versions = api.run("version", ids)
+    check(versions == dict.fromkeys(ids, old_version), "Agent did not detect the older Worker")
+    verify_state(old_version, old_digest)
+
+    # Disconnect new clients without stopping the bus or PackageKit. Each
+    # successful rename is paired with a restore even if the other node fails.
+    socket = "/run/dbus/system_bus_socket"
+    with ExitStack() as restore:
+        for container in containers.values():
+            docker("exec", container, "mv", socket, socket + ".saved")
+            restore.callback(docker, "exec", container, "mv", socket + ".saved", socket)
+        rollback, frames = api.run("upgrade", ids, error="UPGRADE_ROLLED_BACK")
+        check(frames == dict.fromkeys(ids, "PATCHKIT-UPGRADE/1 UPGRADE_ROLLED_BACK"), "Wrong rollback response")
+    downloads.append(MIRROR_URL)
+    verify_state(old_version, old_digest)
+
+    success, frames = api.run("upgrade", ids)
+    check(frames == dict.fromkeys(ids, "PATCHKIT-UPGRADE/1 OK " + digest), "Wrong upgrade response")
+    downloads.append(MIRROR_URL)
+    verify_state(VERSION, digest)
+    for uid in ids:
+        history = api.request(PREFIX + f"nodes/{uid}/history")["entries"]
+        check([(r["run_id"], r["action"], r["error"]) for r in history[:3]] == [
+            (success, "upgrade", None), (rollback, "upgrade", "UPGRADE_ROLLED_BACK"), (probe, "version", None)
+        ], "Missing Worker version or upgrade history")
+        for row, installed in zip(history[:2], (VERSION, old_version)):
+            check(row["source"] == "manual" and row["worker_from"] == old_version
+                  and row["worker_target"] == VERSION and row["worker_version"] == installed,
+                  f"Incorrect upgrade history: {row}")
+    print("Both Workers rolled back intact without D-Bus, then upgraded and passed self-check", flush=True)
+
+
 def verify_large_response(api, uid, container, fixtures):
     # Exercise the actual Agent transport independent of repository size. Replay
     # the same valid frame after lowering the limit to test server enforcement.
@@ -493,6 +571,7 @@ def main():
                    "--disable-auto-update", "--custom-ipv4", "127.0.0.1", "--custom-ipv6", "::1",
                    token=registration["token"])
         verify(api, containers, digest)
+        verify_upgrades(api, containers, digest, fixtures)
         apt_id = next(uid for uid, node in containers.items() if node == nodes["apt"])
         verify_large_response(api, apt_id, nodes["apt"], fixtures)
     print("PASS: Ubuntu 24.04 + Rocky Linux 9, temporary containers and network removed")

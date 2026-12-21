@@ -9,6 +9,7 @@ const { engine } = require(path.join(plugin, 'lib/engine'))
 const { routes } = require(path.join(plugin, 'lib/api'))
 const deployment = require(path.join(plugin, 'lib/deployment'))
 const { workerPrefix, workerCommand } = require(path.join(plugin, 'lib/download'))
+const { validVersion, workerStatus } = require(path.join(plugin, 'lib/worker'))
 const defaultPrefix = 'https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download'
 const mirror = 'https://worker.example.org:8443/komari/patchkit'
 const apt = require('../doc/examples/apt.json')
@@ -21,6 +22,10 @@ const principal = { type: 'user', user_uuid: USER, roles: ['admin'], is_api_key:
 const origin = 'https://monitor.example.org'
 const prefix = '/api/patchkit/v1'
 const body = { nodes: [A], action: 'scan' }
+const versionCommand = '/opt/komari/patchkit/patchkit --version'
+const oldScan = { ...apt, collector_version: '0.1.1' }
+const upgrade = { nodes: [A], confirmed: true }
+const upgradeOK = 'PATCHKIT-UPGRADE/1 OK ' + deployment.digest
 const expectedCommand = (action, kib = 4096) => `PATCHKIT_MAX_OUTPUT_KIB=${kib} /opt/komari/patchkit/patchkit ${action}`
 
 function harness(t) {
@@ -49,7 +54,12 @@ function harness(t) {
         const client = params.clients[0]
         assert.equal(params.wait_seconds, 0)
         assert.equal(params.clients.length, 1)
-        if (!deployment.command || !params.command.includes('PATCHKIT-DEPLOY/1')) {
+        if (params.command.includes('PATCHKIT-UPGRADE/1')) {
+          assert.ok([defaultPrefix, mirror].some(prefix => ['0.1.0', '0.1.1'].some(from =>
+            params.command === workerCommand(prefix, from))))
+        } else if (params.command === versionCommand) {
+          assert.equal(Object.keys(params).length, 3)
+        } else if (!deployment.command || !params.command.includes('PATCHKIT-DEPLOY/1')) {
           assert.match(params.command, /^PATCHKIT_MAX_OUTPUT_KIB=[1-9]\d{1,3} \/opt\/komari\/patchkit\/patchkit (scan|doctor)$/)
         } else {
           assert.ok([deployment.command, deployment.command.replace(defaultPrefix, mirror)].includes(params.command))
@@ -136,6 +146,316 @@ function harness(t) {
     },
   }
 }
+
+test('Worker version detection is read-only, numeric and independent of PackageKit', async (t) => {
+  const h = harness(t)
+  const data = await h.request('/nodes')
+  assert.equal(data.workerTargetVersion, require(path.join(plugin, 'komari-plugin.json')).version)
+  assert.equal(data.workerUpgradeAvailable, !!deployment.digest)
+  assert.equal(data.policy.autoUpgradeWorker, false)
+  assert.equal(data.nodes[0].worker.status, 'unknown')
+  assert.equal(workerStatus('1.2.9', '1.2.10'), 'outdated')
+  assert.equal(workerStatus('1.10.1', '1.9.9'), 'newer')
+  for (const invalid of ['1.2', '0.1.01', '0.1.1;true', '0.1.1\n', 'v0.1.1', '0.1.1-rc', {}, null]) {
+    assert.equal(validVersion(invalid), false)
+    assert.throws(() => workerCommand(defaultPrefix, invalid), /WORKER_CHANGED/)
+  }
+  for (const [answer, status] of [['0.1.1', 'outdated'], [deployment.version, 'current'], ['0.1.10', 'newer']]) {
+    const id = await h.start({ nodes: [A], action: 'version' })
+    const task = h.tasks.at(-1)
+    assert.equal(task.command, versionCommand)
+    h.complete(task, answer + '\r\n')
+    await h.tick(2000)
+    h.reload()
+    const [node] = (await h.request('/nodes')).nodes
+    assert.equal(node.worker.version, answer)
+    assert.equal(node.worker.status, status)
+    assert.equal(node.worker.checked_at, h.svc.run(id)[0].finished_at)
+    assert.equal(node.latest, null)
+    assert.equal(node.doctor, null)
+  }
+  for (const [answer, code, error] of [['0.1.1\n0.1.1', 0, 'INVALID_RESULT'], ['not found', 127, 'START_FAILED'],
+    ['Remote control is disabled.', -1, 'REMOTE_DISABLED']]) {
+    const id = await h.start({ nodes: [A], action: 'version' })
+    h.complete(h.tasks.at(-1), answer, code)
+    await h.tick(2000)
+    assert.equal(h.svc.run(id)[0].error, error)
+    assert.equal(h.svc.describe(h.nodes[A]).worker.status, 'unknown')
+  }
+})
+
+test('upgrade requires admin confirmation and cannot be smuggled into a scan or supplied by the browser', async (t) => {
+  const h = harness(t)
+  const request = (...args) => h.request('/upgrades', ...args)
+  assert.equal((await request(upgrade)).status, 403)
+  await h.request('/nodes')
+  assert.equal((await request(upgrade, { ...principal, roles: [] })).status, 403)
+  assert.equal((await request({ ...upgrade, nodes: [USER] })).status, 403)
+  assert.equal((await request(upgrade, principal, { origin: 'https://other.invalid' })).status, 403)
+  assert.equal((await request(upgrade, principal, {}, { version: '1.0.0' })).status, 400)
+  for (const extra of [{ confirmed: false }, { confirmed: 'true' }, { version: '1.0.0' },
+    { command: 'anything' }, { worker_from: '0.1.1' }, { workerDownloadPrefix: mirror }]) {
+    assert.equal((await request({ ...upgrade, ...extra })).status, 400)
+  }
+  assert.equal((await h.request('/scans', { ...body, action: 'upgrade' })).status, 400)
+  assert.throws(() => h.svc.enqueue([A], 'upgrade', USER, 'schedule', new Map()), /INVALID_REQUEST/)
+  if (!deployment.digest) assert.equal((await request(upgrade)).error, 'DEPLOY_UNAVAILABLE')
+  h.config.workerDownloadPrefix = 'http://mirror.example.org'
+  h.reload()
+  await h.request('/nodes')
+  assert.equal((await request(upgrade)).error, 'DEPLOY_INVALID_PREFIX')
+  assert.equal(h.tasks.length, 0)
+})
+
+test('a mixed batch skips unknown, current, newer or busy nodes and never downgrades',
+  { skip: !deployment.digest }, async (t) => {
+    const h = harness(t)
+    const submit = async () => {
+      const result = await h.request('/upgrades', { nodes: [A, B], confirmed: true })
+      assert.equal(result.status, 202)
+      return h.svc.run(result.run_id)
+    }
+    await h.request('/nodes')
+    assert.deepEqual((await submit()).map(e => e.error), ['WORKER_UNKNOWN', 'WORKER_UNKNOWN'])
+    await h.start({ ...body, action: 'version' })
+    h.complete(h.tasks[0], '0.1.10')
+    await h.tick(2000)
+    await h.start({ nodes: [B], action: 'doctor' })
+    assert.deepEqual((await submit()).map(e => e.error), ['WORKER_NEWER', 'BUSY'])
+    h.complete(h.tasks[1], doctor)
+    await h.tick(2000)
+    assert.deepEqual((await submit()).map(e => e.error), ['WORKER_NEWER', 'WORKER_CURRENT'])
+    await h.tick()
+    assert.equal(h.tasks.length, 2)
+  })
+
+test('upgrades bind each original version and mirror across reload and keep the last scan unchanged',
+  { skip: !deployment.digest }, async (t) => {
+    const h = harness(t)
+    h.config.workerDownloadPrefix = mirror
+    const scan = await h.start({ nodes: [A, B], action: 'scan' })
+    await h.tick(1000)
+    h.complete(h.tasks[0], oldScan)
+    h.complete(h.tasks[1], { ...apt, collector_version: '0.1.0' })
+    await h.tick(2000)
+    const { run_id } = await h.request('/upgrades', { nodes: [A, B], confirmed: true })
+    await h.tick()
+    assert.equal(h.tasks[2].command, workerCommand(mirror, '0.1.1'))
+    assert.ok(h.tasks[2].command.includes("from='0.1.1'"))
+    assert.ok(h.tasks[2].command.includes(mirror + deployment.assetPath))
+    h.config.workerDownloadPrefix = ''
+    h.reload()
+    h.complete(h.tasks[2], 'PATCHKIT-UPGRADE/1 UPGRADE_ROLLED_BACK\n', 1)
+    await h.tick(2000)
+    assert.equal(h.tasks[3].command, workerCommand(mirror, '0.1.0'))
+    h.complete(h.tasks[3], upgradeOK + '\n')
+    await h.tick(2000)
+    const rows = h.svc.run(run_id)
+    assert.deepEqual(rows.map(r => [r.status, r.error, r.worker_from, r.worker_target, r.worker_version]), [
+      ['failed', 'UPGRADE_ROLLED_BACK', '0.1.1', deployment.version, '0.1.1'],
+      ['success', null, '0.1.0', deployment.version, deployment.version],
+    ])
+    h.reload()
+    await h.request('/nodes')
+    for (const id of [A, B]) assert.equal(h.svc.packages(id).id, scan)
+    assert.equal(h.svc.describe(h.nodes[A]).worker.auto_blocked, true)
+    assert.equal(h.svc.describe(h.nodes[B]).worker.status, 'current')
+    assert.equal(h.svc.history(A)[0].action, 'upgrade')
+    await h.request('/upgrades', upgrade)
+    await h.tick()
+    h.complete(h.tasks[4], upgradeOK)
+    await h.tick(2000)
+    assert.equal(h.svc.describe(h.nodes[A]).worker.auto_blocked, false)
+    assert.equal(h.svc.describe(h.nodes[A]).worker.status, 'current')
+  })
+
+test('an ambiguous or failed upgrade never implies an installed target', { skip: !deployment.digest }, async (t) => {
+  const h = harness(t)
+  for (const [result, exit, code] of [
+    ['PATCHKIT-UPGRADE/1 UPGRADE_ROLLBACK_FAILED', 1, 'UPGRADE_ROLLBACK_FAILED'],
+    ['PATCHKIT-UPGRADE/1 WORKER_CHANGED', 1, 'WORKER_CHANGED'],
+    ['PATCHKIT-DEPLOY/1 OK ' + deployment.digest, 0, 'DEPLOY_FAILED'],
+    ['PATCHKIT-UPGRADE/1 OK ' + '0'.repeat(64), 0, 'DEPLOY_FAILED'],
+    [upgradeOK, 1, 'DEPLOY_FAILED'],
+    [upgradeOK + '\n' + upgradeOK, 0, 'DEPLOY_FAILED'],
+  ]) {
+    await h.start()
+    h.complete(h.tasks.at(-1), oldScan)
+    await h.tick(2000)
+    const { run_id } = await h.request('/upgrades', upgrade)
+    await h.tick()
+    h.complete(h.tasks.at(-1), result, exit)
+    await h.tick(2000)
+    assert.equal(h.svc.run(run_id)[0].error, code)
+    assert.equal(h.svc.describe(h.nodes[A]).worker.version, null)
+    assert.equal(h.svc.describe(h.nodes[A]).worker.auto_blocked, true)
+  }
+})
+
+const hour = 3600000
+async function scheduleWorker(h, ids = [A]) {
+  Object.assign(h.config, { intervalHours: 1, jitterMinutes: 0, autoUpgradeWorker: true })
+  await h.request('/nodes')
+  await h.request('/schedule', { nodes: ids, enabled: true })
+  await h.tick(hour)
+}
+
+test('automatic upgrades require opt-in both before and after a successful scheduled scan', async (t) => {
+  const h = harness(t)
+  Object.assign(h.config, { intervalHours: 1, jitterMinutes: 0, autoUpgradeWorker: 'true' })
+  assert.equal((await h.request('/nodes')).policy.autoUpgradeWorker, false)
+  await h.request('/schedule', { nodes: [A], enabled: true })
+  await h.tick(hour)
+  h.config.autoUpgradeWorker = true
+  h.reload()
+  h.complete(h.tasks[0], oldScan)
+  await h.tick(2000)
+  assert.equal(h.tasks.length, 1)
+  await h.start()
+  h.complete(h.tasks[1], oldScan)
+  await h.tick(2000)
+  assert.equal(h.tasks.length, 2)
+  for (const [i, reply, exit] of [[2, error, 1], [3, apt, 0], [4, oldScan, 0]]) {
+    await h.tick(hour)
+    assert.equal(h.tasks[i].command, expectedCommand('scan'))
+    if (i === 4) {
+      h.config.autoUpgradeWorker = false
+      h.reload()
+    }
+    h.complete(h.tasks[i], reply, exit)
+    await h.tick(2000)
+    assert.equal(h.tasks.length, i + 1)
+  }
+})
+
+test('automatic upgrade holds after rollback through reload, history pruning and later scans',
+  { skip: !deployment.digest }, async (t) => {
+    const h = harness(t)
+    h.config.historyDays = 1
+    await scheduleWorker(h)
+    h.complete(h.tasks[0], oldScan)
+    await h.tick(2000)
+    const row = h.svc.history(A)[0]
+    assert.equal(row.source, 'schedule')
+    assert.equal(row.action, 'upgrade')
+    assert.equal(row.worker_from, '0.1.1')
+    assert.equal(h.tasks[1].command, workerCommand(defaultPrefix, '0.1.1'))
+    h.complete(h.tasks[1], 'PATCHKIT-UPGRADE/1 UPGRADE_ROLLED_BACK', 1)
+    await h.tick(2000)
+    h.reload()
+    await h.tick(2 * 24 * hour)
+    assert.equal(h.tasks[2].command, expectedCommand('scan'))
+    h.complete(h.tasks[2], oldScan)
+    await h.tick(2000)
+    h.reload()
+    await h.request('/nodes')
+    assert.equal(h.svc.history(A).length, 1)
+    assert.equal(h.svc.describe(h.nodes[A]).worker.auto_blocked, true)
+    assert.equal(h.tasks.length, 3)
+    await h.request('/upgrades', upgrade)
+    await h.tick()
+    h.complete(h.tasks[3], upgradeOK)
+    await h.tick(2000)
+    assert.equal(h.svc.describe(h.nodes[A]).worker.auto_blocked, false)
+    const audit = fs.readFileSync(path.join(h.root, 'audit', '2026-01-01.jsonl'), 'utf8')
+    assert.match(audit, /UPGRADE_ROLLED_BACK/)
+    assert.match(audit, /"worker_from":"0.1.1"/)
+    assert.doesNotMatch(audit, /https:|PATCHKIT-UPGRADE/)
+  })
+
+test('disabling automatic upgrades cancels queued work and leaves the already dispatched upgrade alone',
+  { skip: !deployment.digest }, async (t) => {
+    const h = harness(t)
+    await scheduleWorker(h, [A, B])
+    await h.tick(1000)
+    h.complete(h.tasks[0], oldScan)
+    h.complete(h.tasks[1], oldScan)
+    await h.tick(2000)
+    assert.equal(h.tasks.length, 3)
+    const run = h.svc.history(A)[0].run_id
+    assert.deepEqual(h.svc.run(run).map(e => e.status), ['waiting', 'pending'])
+    h.config.autoUpgradeWorker = false
+    h.reload()
+    await h.tick(121000)
+    assert.deepEqual(h.svc.run(run).map(e => e.status), ['waiting', 'skipped'])
+    assert.equal(h.svc.run(run)[1].error, 'AUTO_UPGRADE_DISABLED')
+    h.complete(h.tasks[2], upgradeOK)
+    await h.tick(6000)
+    assert.equal(h.svc.run(run)[0].status, 'success')
+    assert.equal(h.tasks.length, 3)
+  })
+
+test('late Worker replies are audit only and an uncertain dispatch is never resubmitted',
+  { skip: !deployment.digest }, async (t) => {
+    const h = harness(t)
+    await scheduleWorker(h)
+    h.complete(h.tasks[0], oldScan)
+    await h.tick(2000)
+    await h.tick(210000)
+    assert.equal(h.svc.history(A)[0].error, 'SERVER_TIMEOUT')
+    h.reload()
+    h.complete(h.tasks[1], upgradeOK)
+    await h.tick(16000)
+    assert.equal(h.svc.describe(h.nodes[A]).worker.version, null)
+    assert.equal(h.svc.describe(h.nodes[A]).worker.auto_blocked, true)
+    await h.tick(hour)
+    h.complete(h.tasks[2], oldScan)
+    await h.tick(2000)
+    assert.equal(h.tasks.length, 3)
+    assert.equal(h.svc.describe(h.nodes[A]).worker.version, '0.1.1')
+    await h.start({ ...body, action: 'version' })
+    h.complete(h.tasks[3], deployment.version)
+    await h.tick(2000)
+    h.reload()
+    const verified = (await h.request('/nodes')).nodes[0].worker
+    assert.equal(verified.status, 'current')
+    assert.equal(verified.auto_blocked, false)
+  })
+
+test('previously dispatched upgrades can finish across a plugin update without sending a changed script',
+  { skip: !deployment.digest }, async (t) => {
+    const h = harness(t)
+    await h.start({ nodes: [A, B], action: 'scan' })
+    await h.tick(1000)
+    for (const task of h.tasks) h.complete(task, oldScan)
+    await h.tick(2000)
+    const { run_id } = await h.request('/upgrades', { nodes: [A, B], confirmed: true })
+    await h.tick()
+    h.complete(h.tasks[2], upgradeOK)
+    const original = deployment.upgradeCommand
+    try {
+      deployment.upgradeCommand += '\n# different build'
+      h.reload()
+      await h.tick(2000)
+      assert.deepEqual(h.svc.run(run_id).map(e => [e.status, e.error]), [
+        ['success', null], ['failed', 'DEPLOY_UNAVAILABLE'],
+      ])
+      assert.equal(h.tasks.length, 3)
+    } finally {
+      deployment.upgradeCommand = original
+    }
+  })
+
+test('old snapshots seed Worker state and untrusted persisted source versions cannot reach Agent',
+  { skip: !deployment.digest }, async (t) => {
+    const h = harness(t)
+    await h.start()
+    h.complete(h.tasks[0], oldScan)
+    await h.tick(2000)
+    fs.unlinkSync(path.join(h.root, 'nodes', A, 'worker.json'))
+    h.reload()
+    assert.equal((await h.request('/nodes')).nodes[0].worker.status, 'outdated')
+    const { run_id } = await h.request('/upgrades', upgrade)
+    const file = path.join(h.root, 'runs', run_id + '.json')
+    const saved = JSON.parse(fs.readFileSync(file))
+    saved.data.entries[0].worker_from = "0.1.1' &"
+    fs.writeFileSync(file, JSON.stringify(saved))
+    h.reload()
+    await h.tick()
+    assert.equal(h.tasks.length, 1)
+    assert.equal(fs.existsSync(file), false)
+    assert.throws(() => h.svc.run(run_id), /NOT_FOUND/)
+  })
 
 test('deploy requires explicit confirmation and accepts no command, URL or path', async (t) => {
   const h = harness(t)

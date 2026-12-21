@@ -1,6 +1,6 @@
 # Komari PatchKit v0.1.2 本地预览版
 
-Komari 管理员可用原版 Agent 部署采集器、盘点 Linux 节点的软件包更新，查看安全标记、重启提示、历史快照和失败原因。采集器只提供 `doctor` 和 `scan` 两个查询命令。插件不会安装系统补丁、重启节点或强制刷新仓库。
+Komari 管理员可用原版 Agent 安装和升级 PatchKit 采集器（Worker），盘点 Linux 节点的软件包更新，查看安全标记、重启提示、历史快照和失败原因。插件不会升级 Komari Agent、安装系统补丁、重启节点或强制刷新仓库。
 
 **v0.1.2 尚未发布。** 这版将 musl、GLib、GObject、GIO 和 PackageKit 客户端静态链接到 Linux x86-64 采集器。节点无需为采集器安装共享库。查询更新仍需节点自己的系统 D-Bus、PackageKit 服务和发行版后端。
 
@@ -15,9 +15,16 @@ Komari 管理员可用原版 Agent 部署采集器、盘点 Linux 节点的软�
 ## 本地试用 v0.1.2
 
 1. 在装有 CMake 3.25+ 和 Docker 的主机上，从仓库根目录执行 `cmake -P cmake/Build.cmake`。构建产物位于 `dist/`。
-2. 在 Komari 后台「插件管理」上传 `dist/komari-plugin-patchkit.zip`，确认权限后启用。服务器启用插件不会自动向节点写入文件。
-3. 预览版在 GitHub 上还没有下载附件。将同一次构建的 `dist/patchkit-linux-amd64` 放到节点可访问的 [HTTPS 镜像](doc/deployment.md#配置下载镜像)，设置下载前缀后在补丁管理页确认安装。也可以将该文件和 `SHA256SUMS` 复制到测试节点[手动部署](doc/deployment.md#手动部署)。
-4. 进入 **插件设置 → Komari PatchKit → 打开补丁管理**，勾选该节点，点 **节点自检**。自检通过后点 **检查更新**。点节点行查看软件包、自检能力和任务历史。
+2. 在 Komari 后台「插件管理」上传 `dist/komari-plugin-patchkit.zip`，确认权限后启用。首次安装采集器需要管理员确认。
+3. 预览版在 GitHub 上还没有下载附件。将同一次构建的 `dist/patchkit-linux-amd64` 放到节点可访问的 [HTTPS 镜像](doc/deployment.md#配置下载镜像)，设置下载前缀。也可将该文件和 `SHA256SUMS` 复制到测试节点[手动部署](doc/deployment.md#手动部署)。
+4. 进入 **插件设置 → Komari PatchKit → 打开补丁管理**。新节点勾选后点 **安装采集器**，已有 v0.1.1 的节点按下文升级。远程安装与升级要求 Agent 以 root 身份运行并允许远程任务，节点需提供 `curl`、GNU `coreutils` 和 `flock`。
+5. 首次安装或手动部署后，勾选节点，点 **节点自检**。通过后点 **检查更新**。点节点行查看软件包、自检能力和任务历史。
+
+### 采集器版本管理
+
+目标版本由当前插件构建决定。勾选节点，点 **检测版本** 读取 `--version`，无需 PackageKit。点 **待升级** 筛选旧版节点，勾选后点 **升级采集器**，核对版本、节点和下载地址，点 **确认升级**。仅首次安装或重装同版本时使用 **安装采集器**。仍在使用 v0.1.0 旧路径的节点需[迁移到新路径](doc/deployment.md#4-存储升级和退出)。
+
+升级后自动运行 `doctor`，失败时尝试恢复旧文件。点节点行进入 **任务历史 → 只看采集器升级** 查看版本变化和回滚结果。**自动升级默认关闭**，管理员开启后，仅对已启用定时扫描、定时扫描成功且在线的旧版节点生效。详见[升级与回滚](doc/deployment.md#升级与回滚)。
 
 ## 正式版 v0.1.1 远程安装
 
@@ -45,11 +52,12 @@ Komari 管理员可用原版 Agent 部署采集器、盘点 Linux 节点的软�
 | 并发节点上限 | 5 台 | 1–5 台，手动与定时共用 |
 | 单节点回包上限 | 4096 KiB（4 MiB） | 64–8192 KiB 的整数，仅对新建自检和扫描任务生效 |
 | 采集过期时间 | 12 小时 | 1–720 小时 |
-| Worker 二进制下载地址前缀 | 本项目 GitHub Releases | HTTPS 目录，留空恢复默认，仅影响新建安装任务 |
-| 扫描历史 / 操作审计 | 30 / 90 天 | 分别为 1–365 天 |
+| Worker 二进制下载地址前缀 | 本项目 GitHub Releases | HTTPS 目录，留空恢复默认，仅影响新建安装和升级任务 |
+| 自动升级采集器 | 关闭 | 定时扫描成功后升级符合条件的旧版节点。不会首次安装或降级 |
+| 任务历史 / 操作审计 | 30 / 90 天 | 分别为 1–365 天，任务历史含升级记录 |
 | 管理后台来源 | 空 | 填写完整来源，例如 `https://monitor.example.com`，不带路径或末尾斜杠 |
 
-在 **插件设置 → Komari PatchKit → 采集器安装** 修改下载前缀后点「保存并重载」。默认前缀为 `https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download`。例如填入 `https://mirror.example.com/patchkit`，v0.1.2 会自动追加 `/v0.1.2/patchkit-linux-amd64`，安装确认页会显示完整地址。
+在 **插件设置 → Komari PatchKit → 采集器安装与升级** 修改下载前缀或自动升级开关后点「保存并重载」。默认前缀为 `https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download`。例如填入 `https://mirror.example.com/patchkit`，v0.1.2 会自动追加 `/v0.1.2/patchkit-linux-amd64`，安装和升级确认页会显示完整地址。
 
 数值应填整数，越界时记录告警并采用默认值。调整间隔或错峰时间会为已启用的节点重新计时。配置保存由 Komari 负责，重载后旧页面如提示 CSRF 校验失败，请刷新列表。插件使用同源请求，提交必须携带 Origin、有效的用户令牌和 JSON 请求体。Komari 1.7.0 插件请求对象不提供 Host，默认要求浏览器发送 `Sec-Fetch-Site: same-origin`。缺少该头时需配置准确的管理后台来源。反向代理应保留浏览器提交的来源和 Fetch Metadata。
 
@@ -114,7 +122,7 @@ cmake --build --preset plugin
 node --test tests/*.test.js
 ```
 
-生成的脚本位于 `build/plugin/`，可上传的插件为 `dist/komari-plugin-patchkit.zip`。**单独构建的插件没有采集器校验值，不能远程安装。** 可以手动部署采集器后测试查询。全静态构建会将采集器的 SHA-256 写入插件。远程安装时，GitHub 或镜像上的文件必须与同次构建的二进制完全一致。
+生成的脚本位于 `build/plugin/`，可上传的插件为 `dist/komari-plugin-patchkit.zip`。**单独构建的插件没有采集器校验值，不能远程安装或升级。** 可以手动部署采集器后测试查询。全静态构建会将采集器的 SHA-256 写入插件。远程安装或升级时，GitHub 或镜像上的文件必须与同次构建的二进制完全一致。
 
 各构建方式默认共用 `dist/` 下的插件 ZIP。切换到开发构建后，若要再次打包完整产物，请重新执行全静态构建并校验 `SHA256SUMS`。
 
@@ -142,7 +150,9 @@ cmake -DPATCHKIT_COVERAGE=ON -P cmake/Build.cmake
 python tests/integration.py --server /path/to/komari-linux-amd64 --agent /path/to/komari-agent-linux-amd64
 ```
 
-脚本创建一次性测试实例和两个独立容器，使用原生上传、配置、启用和 Agent 任务接口。安装测试用本地构建产物模拟 GitHub 和镜像下载，核对切换前缀后的实际请求地址、安装结果和校验失败时原文件是否保留。查询测试覆盖系统总线不可达、PackageKit 服务不可用，以及 v0.1.0 参考实现、本地原生采集器和远程回包的对照。最后通过 Agent 回放 1,000 条合成记录，核对调低上限后的超限处理和历史分页。脚本在测试容器内安装依赖，不挂载宿主机目录或总线，结束时移除测试容器与网络。参见[验收记录](doc/acceptance.md)和[内部接口](doc/protocol.md)。
+脚本创建一次性测试实例和两个独立容器，使用原生上传、配置、启用和 Agent 任务接口。安装测试用本地构建产物模拟 GitHub 和镜像下载，核对切换前缀后的实际请求地址、安装结果和校验失败时原文件是否保留。查询测试覆盖系统总线不可达、PackageKit 服务不可用，以及 v0.1.0 参考实现、本地原生采集器和远程回包的对照。
+
+升级测试模拟旧版的 `--version`，临时隔离容器内的系统总线，检查新版自检失败时能否恢复旧文件，再恢复总线验证升级成功。最后通过 Agent 回放 1,000 条合成记录，核对调低上限后的超限处理和历史分页。脚本在测试容器内安装依赖，不挂载宿主机目录或总线，结束时移除测试容器与网络。参见[验收记录](doc/acceptance.md)和[内部接口](doc/protocol.md)。
 
 ### 目录说明
 

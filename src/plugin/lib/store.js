@@ -3,16 +3,24 @@ const fs = require('fs')
 const path = require('path')
 const { uuid, runId, taskId } = require('./identity')
 const { validStoredPrefix } = require('./download')
+const { validVersion, workerStatus } = require('./worker')
 const { validateSnapshot, MIN_OUTPUT_KIB, MAX_OUTPUT_KIB } = require('./protocol')
+
+function validAction(run) {
+  if (run.action === 'scan') return true
+  if (run.action === 'doctor' || run.action === 'version') return run.source === 'manual'
+  if (!/^[0-9a-f]{64}$/.test(run.digest) || !validStoredPrefix(run.workerDownloadPrefix)) return false
+  if (run.action === 'deploy') return run.source === 'manual'
+  return run.action === 'upgrade' && validVersion(run.worker_target) && run.workerDownloadPrefix !== undefined
+}
 
 function validRun(run, id) {
   return (
     run.id === id &&
     runId(id) &&
     uuid(run.actor) &&
-    (['doctor', 'scan'].includes(run.action) ||
-      (run.action === 'deploy' && run.source === 'manual' && /^[0-9a-f]{64}$/.test(run.digest) &&
-        validStoredPrefix(run.workerDownloadPrefix))) &&
+    validAction(run) &&
+    (run.worker_target === undefined || validVersion(run.worker_target)) &&
     ['manual', 'schedule'].includes(run.source) &&
     (run.maxOutputKiB === undefined ||
       (Number.isInteger(run.maxOutputKiB) && run.maxOutputKiB >= MIN_OUTPUT_KIB && run.maxOutputKiB <= MAX_OUTPUT_KIB)) &&
@@ -22,6 +30,12 @@ function validRun(run, id) {
     run.entries.every(
       (e) =>
         uuid(e.uuid) &&
+        (e.worker_from == null || validVersion(e.worker_from)) &&
+        (e.worker_version == null || validVersion(e.worker_version)) &&
+        (e.command_hash === undefined || (['deploy', 'upgrade'].includes(run.action) &&
+          typeof e.command_hash === 'string' && /^[a-f0-9]{64}$/.test(e.command_hash))) &&
+        (run.action !== 'upgrade' || e.status === 'skipped' ||
+          workerStatus(e.worker_from, run.worker_target) === 'outdated') &&
         ['pending', 'sending', 'waiting', 'success', 'skipped', 'failed', 'unknown', 'timeout'].includes(
           e.status
         ) &&
@@ -35,7 +49,7 @@ function validRun(run, id) {
 function store(root, now) {
   const file = (name) => path.join(root, name)
   const nodeFile = (id, name) => {
-    if (!uuid(id) || !(runId(name) || name === 'latest' || name === 'doctor')) throw new Error('Invalid key')
+    if (!uuid(id) || !(runId(name) || ['latest', 'doctor', 'worker'].includes(name))) throw new Error('Invalid key')
     return 'nodes/' + id + '/' + name + '.json'
   }
   for (const dir of ['runs', 'nodes', 'audit']) fs.mkdirSync(file(dir), { recursive: true })
@@ -90,6 +104,19 @@ function store(root, now) {
     if (!prev || prev.id <= run.id) write(nodeFile(id, name), snap)
     return snap
   }
+  // Worker observations and an automatic retry hold outlive run retention.
+  // Neither version probes nor deployments should replace a scan or doctor.
+  function worker(id) {
+    return read(nodeFile(id, 'worker'), (data) =>
+      data.uuid === id && (data.version === null || validVersion(data.version)) &&
+      (data.blocked === null || validVersion(data.blocked)) &&
+      (data.checked === null || Number.isFinite(data.checked)))
+  }
+  function saveWorker(id, data) {
+    const name = nodeFile(id, 'worker')
+    fs.mkdirSync(file('nodes/' + id), { recursive: true })
+    write(name, { ...data, uuid: id })
+  }
   function runs() {
     const result = []
     for (const name of fs.readdirSync(file('runs')).sort()) {
@@ -132,6 +159,8 @@ function store(root, now) {
     remove,
     snapshot,
     saveSnapshot,
+    worker,
+    saveWorker,
     audit,
     pruneAudit,
     schedules,

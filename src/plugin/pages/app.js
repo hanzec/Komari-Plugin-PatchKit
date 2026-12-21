@@ -10,7 +10,7 @@ let inventory = [],
   csrf,
   posting = false,
   loaded = false
-let policy, workerDownloadUrl
+let policy, workerDownloadUrl, workerTargetVersion, workerUpgradeAvailable
 let batch,
   timer,
   refreshId = 0,
@@ -42,7 +42,14 @@ const errors = {
   DEPLOY_INVALID_PREFIX: '下载地址无效。请在插件设置中填写有效的 HTTPS 下载目录，或清空「Worker 二进制下载地址前缀」以恢复默认值。',
   DEPLOY_DOWNLOAD: '下载采集器失败，请确认节点已安装 curl，并能访问配置的下载地址和对应版本文件。',
   DEPLOY_CHECKSUM: '采集器未通过 SHA-256 校验，已停止安装。',
-  DEPLOY_FAILED: '采集器安装失败，请检查节点架构、目标目录和磁盘空间。',
+  DEPLOY_FAILED: '采集器部署失败，请检查节点架构、目标目录、磁盘空间及是否有其他部署正在运行。',
+  WORKER_UNKNOWN: '无法确认采集器版本，请先检测版本并核对安装路径和执行权限。',
+  WORKER_CURRENT: '采集器已是目标版本，无需升级。',
+  WORKER_NEWER: '采集器版本高于目标版本，已跳过降级。',
+  WORKER_CHANGED: '节点上的采集器版本与预期不符或无法读取，请重新检测版本后再操作。',
+  UPGRADE_ROLLED_BACK: '升级或自检未完成，已回滚到原版本。请先运行「节点自检」排查原因。',
+  UPGRADE_ROLLBACK_FAILED: '自动回滚失败或有未处理的备份。请在节点上核对采集器和备份文件 .patchkit.previous。',
+  AUTO_UPGRADE_DISABLED: '已停用自动升级，跳过排队任务。',
   START_FAILED: '采集器未能启动。请先勾选节点并点击「安装采集器」，或检查安装路径和执行权限。',
   GI_MISSING: '旧版采集器无法加载 PyGObject，请升级为原生采集器。',
   TYPELIB_MISSING: '旧版采集器缺少 PackageKitGlib 类型库，请升级为原生采集器。',
@@ -67,9 +74,10 @@ const errors = {
 const explain = (code) =>
   errors[code] ? errors[code] + ' (' + code + ')' : '请求失败，请检查连接并刷新列表。'
 const running = (e) => ['pending', 'sending', 'waiting'].includes(e?.status)
-const actionNames = { scan: '检查更新', doctor: '节点自检', deploy: '安装采集器' }
-const activity = { scan: '扫描', doctor: '自检', deploy: '安装' }
+const actionNames = { scan: '检查更新', doctor: '节点自检', deploy: '安装采集器', version: '检测版本', upgrade: '升级采集器' }
+const activity = { scan: '扫描', doctor: '自检', deploy: '安装', version: '版本检测', upgrade: '升级' }
 const afterDeploy = '请勾选安装成功的节点，运行「节点自检」。'
+const autoUpgradeScope = '仅定时扫描成功的节点会自动升级旧版采集器。'
 const filters = {
   all: () => true,
   error: (n) => ['failed', 'unknown', 'timeout'].includes(n.last?.status),
@@ -79,6 +87,33 @@ const filters = {
   running: (n) => running(n.last),
   scheduled: (n) => n.scheduled,
   offline: (n) => n.online === false,
+  outdated: (n) => n.worker?.status === 'outdated',
+  unknownWorker: (n) => !n.worker || n.worker.status === 'unknown',
+}
+const installable = (n) => filters.unknownWorker(n) || n.worker.status === 'current'
+
+function workerVersion(worker) {
+  if (worker?.version) return 'v' + worker.version
+  return worker?.checked_at ? '版本未知' : '未检测'
+}
+function workerBadge(worker) {
+  if (worker?.status === 'current') return el('span', 'miniTag good', '已匹配')
+  if (worker?.status === 'outdated') return el('span', 'miniTag warn', '待升级')
+  if (worker?.status === 'newer') return el('span', 'miniTag blue', '高于目标')
+  return el('span', 'meta', workerVersion(worker))
+}
+function renderWorkerBar() {
+  const count = inventory.filter(filters.outdated).length
+  $('outdated').textContent = '待升级 ' + count
+  $('outdated').disabled = !csrf
+  $('outdated').setAttribute('aria-pressed', $('status').value === 'outdated')
+  $('workerTarget').textContent = '目标版本 ' + (workerTargetVersion ? 'v' + workerTargetVersion : '—')
+  $('autoUpgrade').textContent = policy?.autoUpgradeWorker ? '自动升级已开启' : '自动升级已关闭'
+  const hint = $('workerHint')
+  if (!workerUpgradeAvailable)
+    hint.textContent = workerDownloadUrl ? errors.DEPLOY_UNAVAILABLE : errors.DEPLOY_INVALID_PREFIX
+  else hint.textContent = policy?.autoUpgradeWorker ? autoUpgradeScope : ''
+  hint.hidden = !csrf || !hint.textContent
 }
 
 // Static SVG icon geometry (never interpolate dynamic data into SVG markup).
@@ -234,9 +269,13 @@ function updateSelection() {
   $('toolbar').classList.toggle('has-selection', count > 0 && !posting)
   $('selection').textContent = posting ? '正在提交…' : count ? '已选 ' + count + ' 台' : '请先勾选节点'
   $('clear').hidden = !count || posting
-  for (const id of ['scan', 'doctor', 'schedule', 'deploy']) $(id).disabled = !count || posting || !csrf
+  for (const id of ['scan', 'doctor', 'schedule', 'version']) $(id).disabled = !count || posting || !csrf
+  const chosen = visible.filter((n) => selected.has(n.uuid))
+  const unavailable = posting || !csrf || !workerUpgradeAvailable
+  $('deploy').disabled = unavailable || !chosen.some(installable)
+  $('upgrade').disabled = unavailable || !chosen.some(filters.outdated)
   $('all').disabled = !visible.length || posting || !csrf
-  const checked = visible.filter((n) => selected.has(n.uuid)).length
+  const checked = chosen.length
   $('all').checked = checked > 0 && checked === visible.length
   $('all').indeterminate = checked > 0 && checked < visible.length
   for (const box of $('rows').querySelectorAll('input')) {
@@ -314,6 +353,11 @@ function nodeRow(n) {
         ? el('span', 'miniTag warn', svgIcon('restart'), '是')
         : el('span', 'numMuted', '未知')
   )
+  const worker = el('td', 'workerCell')
+  if (n.worker?.version) worker.append(workerVersion(n.worker))
+  worker.append(workerBadge(n.worker))
+  if (n.worker?.checked_at) worker.title = '最近确认 ' + date(n.worker.checked_at)
+  if (n.worker?.auto_blocked) worker.append(el('span', 'miniTag bad', '自动升级暂停'))
 
   const row = el(
     'tr',
@@ -326,6 +370,7 @@ function nodeRow(n) {
     rebootCell,
     last,
     result,
+    worker,
     cell(open)
   )
   row.onclick = (event) => {
@@ -349,6 +394,7 @@ function renderEmptyState(filtered, failedLoad) {
   empty.replaceChildren(el('span', 'meta', '暂无节点，请先在 Komari 中接入 Agent。'))
 }
 function renderList() {
+  renderWorkerBar()
   const onlineCount = inventory.filter((n) => n.online === true).length
   const secPackages = inventory.reduce((sum, n) => sum + (n.latest?.counts.security_marked || 0), 0)
   for (const btn of document.querySelectorAll('[data-filter]')) {
@@ -428,6 +474,8 @@ async function refresh() {
     inventory = data.nodes
     policy = data.policy
     workerDownloadUrl = data.workerDownloadUrl
+    workerTargetVersion = data.workerTargetVersion
+    workerUpgradeAvailable = data.workerUpgradeAvailable
     csrf = data.csrf
     const group = $('group').value
     const groups = [...new Set(inventory.map((n) => n.group))].sort()
@@ -443,6 +491,9 @@ async function refresh() {
       else if (
         updated.last?.run_id !== openedNode.last?.run_id ||
         updated.last?.status !== openedNode.last?.status ||
+        updated.worker?.checked_at !== openedNode.worker?.checked_at ||
+        updated.worker?.status !== openedNode.worker?.status ||
+        updated.worker?.auto_blocked !== openedNode.worker?.auto_blocked ||
         updated.stale !== openedNode.stale
       ) {
         showNode(updated)
@@ -514,7 +565,8 @@ async function refresh() {
 }
 
 async function submit(action, { nodes = [...selected], enabled, confirmed } = {}) {
-  if (posting || !nodes.length || (action === 'deploy' && confirmed !== true)) return
+  const deployment = action === 'deploy' || action === 'upgrade'
+  if (posting || !nodes.length || (deployment && confirmed !== true)) return
   posting = true
   $('submitError').hidden = true
   updateSelection()
@@ -529,11 +581,10 @@ async function submit(action, { nodes = [...selected], enabled, confirmed } = {}
         '已为 ' + nodes.length + ' 台节点' + (enabled ? '启用' : '停用') + '定时扫描'
       )
     } else {
-      const { run_id } =
-        action === 'deploy'
-          ? await api('/deployments', { nodes, confirmed })
-          : await api('/scans', { nodes, action })
-      if (action === 'deploy') $('drawer').close()
+      const { run_id } = deployment
+        ? await api(action === 'upgrade' ? '/upgrades' : '/deployments', { nodes, confirmed })
+        : await api('/scans', { nodes, action })
+      if (deployment) $('drawer').close()
       batch = { id: run_id, action, name: actionNames[action] }
       setProgressBanner('blue', 'spinner', batch.name + '已提交，等待任务进度…', {
         spin: true,
@@ -586,50 +637,59 @@ function drawer(title, children, { subtitle = '', footer = null } = {}) {
     $('drawer').showModal()
   }
 }
-function showDeployment() {
-  // Freeze the exact targets shown here, even if a background refresh reorders the list.
-  const targets = inventory.filter((n) => selected.has(n.uuid))
-  if (!targets.length || posting || !csrf) return
+function showDeployment(action) {
+  const upgrading = action === 'upgrade'
+  const chosen = inventory.filter((n) => selected.has(n.uuid))
+  const targets = chosen.filter(upgrading ? filters.outdated : installable)
+  if (!targets.length || posting || !csrf || !workerUpgradeAvailable) return
+  // A background refresh can reorder nodes or load a new plugin configuration.
   const url = workerDownloadUrl
-  if (!url) {
-    drawer(
-      actionNames.deploy,
-      [el('div', 'notice warn', el('span', 'noticeIcon', svgIcon('alert')), el('span', '', errors.DEPLOY_INVALID_PREFIX))],
-      { footer: [button('关闭', () => $('drawer').close())] }
-    )
-    return
+  const targetVersion = workerTargetVersion
+  const token = csrf
+  function unchanged(n) {
+    const latest = inventory.find((item) => item.uuid === n.uuid)
+    return latest && latest.name === n.name && latest.online === n.online &&
+      latest.worker?.version === n.worker?.version && latest.worker?.status === n.worker?.status
   }
   const list = el('ul', 'schedule')
   for (const n of targets) {
-    const state = n.online === false ? '离线，将跳过' : n.online ? '在线' : '连接未知'
+    const state = n.online === false ? '当前离线，提交时复核' : n.online ? '在线' : '连接未知'
     const pillCls = n.online === false ? 'miniTag warn' : n.online ? 'miniTag good' : 'miniTag'
+    const versions = workerVersion(n.worker) + ' → v' + targetVersion
     list.append(
       el(
         'li',
         '',
-        el('div', 'scheduleItemMain', el('bdi', 'name', n.name), meta(n.uuid)),
+        el('div', 'scheduleItemMain', el('bdi', 'name', n.name), meta(n.uuid), el('code', '', versions)),
         el('span', pillCls, state)
       )
     )
   }
   const cancel = button('取消', () => $('drawer').close())
   const confirm = button(
-    '确认安装',
+    upgrading ? '确认升级' : '确认安装',
     () => {
-      if (url !== workerDownloadUrl) return showDeployment()
+      if (!workerUpgradeAvailable || url !== workerDownloadUrl || targetVersion !== workerTargetVersion ||
+          csrf !== token || !targets.every(unchanged)) {
+        drawer(actionNames[action], [
+          el('p', 'notice warn', '节点信息或插件配置已变化。请关闭窗口，重新选择节点并核对下载地址和版本。'),
+        ], { footer: [button('关闭', () => $('drawer').close())] })
+        return
+      }
       cancel.disabled = true
       confirm.disabled = true
       confirm.textContent = '正在提交…'
-      submit('deploy', { nodes: targets.map((n) => n.uuid), confirmed: true })
+      submit(action, { nodes: targets.map((n) => n.uuid), confirmed: true })
     },
     'primary'
   )
+  const skipped = chosen.length - targets.length
   drawer(
-    actionNames.deploy,
+    actionNames[action],
     [
-      el('p', 'deployLead', 'Komari Agent 将从以下地址下载 Linux amd64 采集器。'),
+      el('p', 'deployLead', 'Komari Agent 将从以下地址下载 Linux amd64 采集器 v' + targetVersion + '。'),
       el('div', 'urlBox', el('code', '', url)),
-      el('p', 'deployLead', '校验 SHA-256 和版本号后，采集器将安装到以下路径。'),
+      el('p', 'deployLead', '校验 SHA-256 和版本号后，Agent 会以 root 权限将采集器写入以下路径。'),
       el(
         'div',
         'notice warn',
@@ -638,10 +698,16 @@ function showDeployment() {
           'div',
           '',
           el('code', 'deployPath', '/opt/komari/patchkit/patchkit'),
-          el('div', '', 'Agent 需要 root 权限。此路径下已有的采集器会被替换。')
+          el('div', '', upgrading
+            ? '只升级旧版本。升级后立即执行自检，若自检失败，将尝试回滚到原版本。'
+            : '仅首次安装或重装同版本采集器。已有旧版本时，请先检测版本并使用「升级采集器」。')
         )
       ),
-      el('p', 'meta deployLead', '此操作仅安装采集器。查询更新还需要节点提供系统 D-Bus 和 PackageKit 服务。安装后请运行「节点自检」。'),
+      el('p', 'meta deployLead', upgrading
+        ? '自检需要节点的系统 D-Bus 和 PackageKit 服务。升级不会修改 Komari Agent 或系统软件包。'
+        : '查询更新需要节点提供系统 D-Bus 和 PackageKit 服务。安装后请运行「节点自检」。'),
+      ...(skipped ? [el('p', 'notice blue', '已排除 ' + skipped + ' 台' +
+        (upgrading ? '未标记为待升级的节点。' : '已知版本与目标不同的节点。'))] : []),
       el('h3', 'deployTitle', '目标节点 · ' + targets.length + ' 台'),
       list,
     ],
@@ -650,6 +716,8 @@ function showDeployment() {
 }
 function showSchedule() {
   const nodes = inventory.filter((n) => selected.has(n.uuid))
+  const token = csrf
+  const autoUpgrade = policy.autoUpgradeWorker
   const list = el('ul', 'schedule')
   for (const n of nodes) {
     list.append(
@@ -663,6 +731,7 @@ function showSchedule() {
   const disableBtn = button('停用', () => save(false), '', nodes.every((n) => !n.scheduled))
   const enableBtn = button('启用', () => save(true), 'primary', nodes.every((n) => n.scheduled))
   function save(enabled) {
+    if (token !== csrf || autoUpgrade !== policy.autoUpgradeWorker) return showSchedule()
     disableBtn.disabled = true
     enableBtn.disabled = true
     submit('schedule', { enabled, nodes: nodes.map((n) => n.uuid) })
@@ -672,17 +741,31 @@ function showSchedule() {
     '定时扫描',
     [
       el('p', 'deployLead', '仅修改以下 ' + nodes.length + ' 台节点。每 ' + policy.intervalHours + ' 小时检查一次' + delay + '。'),
+      ...(autoUpgrade ? [el('p', 'notice warn', '已开启采集器自动升级。' + autoUpgradeScope)] : []),
       list,
     ],
     { footer: [disableBtn, enableBtn] }
   )
 }
 
+function versionDetails(e) {
+  const details = el('div', 'eventCounts')
+  if (e.worker_from) details.append(el('span', 'miniTag', '原版本 v' + e.worker_from))
+  if (e.worker_target) details.append(el('span', 'miniTag blue', '目标 v' + e.worker_target))
+  if (e.worker_version) details.append(el('span', 'miniTag', '实际 v' + e.worker_version))
+  if (e.action === 'upgrade') {
+    if (e.status === 'success') details.append(el('span', 'miniTag good', '升级后自检通过'))
+    if (e.error === 'UPGRADE_ROLLED_BACK') details.append(el('span', 'miniTag warn', '已回滚'))
+    if (e.error === 'UPGRADE_ROLLBACK_FAILED') details.append(el('span', 'miniTag bad', '回滚失败'))
+  }
+  return details
+}
 function events(entries, history) {
   const list = el('div', 'events')
   for (const e of entries) {
+    const source = e.source === 'manual' ? '手动' : e.action === 'upgrade' ? '自动' : '定时'
     const name = history
-      ? (e.source === 'schedule' ? '定时' : '手动') + (e.action === 'deploy' ? actionNames.deploy : activity[e.action])
+      ? source + actionNames[e.action]
       : inventory.find((n) => n.uuid === e.uuid)?.name || e.uuid
     const top = el('div', 'line', el('bdi', 'name', name), badge(e))
     if (history && e.snapshot_id) top.append(button('查看快照', () => history(e.snapshot_id), 'link push'))
@@ -697,6 +780,7 @@ function events(entries, history) {
         el('small', 'meta', '批次 ', el('code', '', e.run_id), ...(e.task_id ? [' · 任务 ', el('code', '', e.task_id)] : []))
       )
     )
+    if (e.action === 'upgrade' || e.worker_version || e.worker_target) event.append(versionDetails(e))
     if (e.error) event.append(el('div', 'eventError', explain(e.error)))
     if (e.counts) {
       event.append(
@@ -824,8 +908,19 @@ function showNode(n) {
   const status = el(
     'div',
     'nodeSummary',
-    el('div', 'meta nodeMetaLine', n.uuid + (n.scheduled ? ' · 下次扫描 ' + date(n.next_at) : ' · 未启用定时扫描'))
+    el('div', 'meta nodeMetaLine', n.uuid + (n.scheduled ? ' · 下次扫描 ' + date(n.next_at) : ' · 未启用定时扫描')),
+    el(
+      'div',
+      'line',
+      el('strong', '', '采集器' + (n.worker?.version ? ' ' + workerVersion(n.worker) : '')),
+      workerBadge(n.worker),
+      meta('目标 v' + workerTargetVersion),
+      ...(n.worker?.checked_at ? [meta('最近检测 ' + date(n.worker.checked_at))] : [])
+    )
   )
+  if (n.worker?.auto_blocked) {
+    status.append(el('p', 'notice warn', '此节点已暂停自动升级。请查看升级记录并重新检测版本，确认仍为旧版后可手动升级。'))
+  }
   if (n.last) {
     status.append(el('div', 'line', badge(n.last), meta(date(n.last.finished_at || n.last.created_at))))
   }
@@ -939,12 +1034,23 @@ function showNode(n) {
   const currentTabCount = n.latest ? n.latest.counts.updates : null
   const packagesTab = makeTab('软件包', () => packages(), currentTabCount)
   const doctorTab = makeTab('自检能力', () => view(doctorTab, () => capabilities(n.doctor)))
-  const historyTab = makeTab('任务历史', () =>
-    view(historyTab, async () => events((await api(path + '/history')).entries, packages))
-  )
+  const historyTab = makeTab('任务历史', () => view(historyTab, async () => {
+    const { entries } = await api(path + '/history')
+    const upgrades = entries.filter((e) => e.action === 'upgrade')
+    if (!upgrades.length) return events(entries, packages)
+    const toggle = el('input', '')
+    toggle.type = 'checkbox'
+    const timeline = el('div', '', events(entries, packages))
+    toggle.onchange = () => timeline.replaceChildren(events(toggle.checked ? upgrades : entries, packages))
+    return el('div', '',
+      el('div', 'subtotal', '共 ' + entries.length + ' 条记录',
+        el('label', 'line', toggle, '只看采集器升级（' + upgrades.length + '）')),
+      timeline
+    )
+  }))
   tabs.append(packagesTab, doctorTab, historyTab)
   if (n.last?.action === 'doctor') doctorTab.click()
-  else if (n.last?.action === 'deploy') historyTab.click()
+  else if (['deploy', 'upgrade', 'version'].includes(n.last?.action)) historyTab.click()
   else packages()
 }
 
@@ -971,12 +1077,12 @@ $('search').onkeydown = (event) => {
 }
 $('resetFilters').onclick = resetFilters
 for (const id of ['status', 'group', 'sort']) $(id).onchange = filter
-for (const btn of document.querySelectorAll('[data-filter]'))
-  btn.onclick = () => {
-    const key = btn.dataset.filter
-    $('status').value = key !== 'all' && $('status').value === key ? 'all' : key
-    filter()
-  }
+function toggleFilter(key) {
+  $('status').value = $('status').value === key ? 'all' : key
+  filter()
+}
+for (const btn of document.querySelectorAll('[data-filter]')) btn.onclick = () => toggleFilter(btn.dataset.filter)
+$('outdated').onclick = () => toggleFilter('outdated')
 for (const btn of document.querySelectorAll('.sortBtn'))
   btn.onclick = () => {
     const target = btn.dataset.sort
@@ -994,7 +1100,9 @@ $('clear').onclick = () => {
 }
 $('scan').onclick = () => submit('scan')
 $('doctor').onclick = () => submit('doctor')
-$('deploy').onclick = showDeployment
+$('version').onclick = () => submit('version')
+$('deploy').onclick = () => showDeployment('deploy')
+$('upgrade').onclick = () => showDeployment('upgrade')
 $('schedule').onclick = showSchedule
 $('results').onclick = showBatch
 $('dismiss').onclick = () => {

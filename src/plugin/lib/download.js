@@ -1,6 +1,7 @@
 'use strict'
 
 const deployment = require('./deployment')
+const { workerStatus } = require('./worker')
 
 // The Agent runs the command as root and Komari records it in task history.
 // Accept an HTTPS directory, never shell syntax, credentials or query strings.
@@ -28,11 +29,16 @@ function validStoredPrefix(prefix) {
   return prefix === undefined || (typeof prefix === 'string' && workerPrefix(prefix) === prefix)
 }
 
-function workerCommand(prefix) {
+function workerCommand(prefix, from) {
+  let command = deployment.command
+  if (from !== undefined) {
+    if (workerStatus(from) !== 'outdated') throw new Error('WORKER_CHANGED')
+    command = deployment.upgradeCommand.replace('__PATCHKIT_FROM_VERSION__', from)
+  }
   // Pre-upgrade tasks used the exact build-time command.
-  if (prefix === undefined) return deployment.command
+  if (prefix === undefined) return command
   if (!validStoredPrefix(prefix)) throw new Error('DEPLOY_INVALID_PREFIX')
-  return deployment.command.replace(deployment.defaultPrefix, prefix)
+  return command.replace(deployment.defaultPrefix, prefix)
 }
 
 module.exports = { workerPrefix, validStoredPrefix, workerCommand }

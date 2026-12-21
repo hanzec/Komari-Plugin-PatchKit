@@ -1,12 +1,43 @@
-# Fixed Komari Agent task, parameterized only by the release build.
+# Fixed Komari Agent task. An empty source version means first install or reinstall.
 set -eu
 exec 2>/dev/null
 PATH=/usr/local/bin:/usr/bin:/bin
 export PATH
 umask 077
+from='@FROM_VERSION@'
+tmp=
+backup=
+code=DEPLOY_FAILED
 fail() {
-    printf 'PATCHKIT-DEPLOY/1 %s\n' "$1"
+    code=$1
     exit 1
+}
+abort() {
+    trap - EXIT
+    trap '' HUP INT TERM
+    if [ -n "$backup" ]; then
+        if [ ! -f "$backup" ] || [ -L "$backup" ]; then
+            code=UPGRADE_ROLLBACK_FAILED
+        elif [ "$backup" -ef "$target" ]; then
+            # The rename never happened.
+            rm -f -- "$backup" || code=UPGRADE_ROLLBACK_FAILED
+        elif mv -Tf -- "$backup" "$target"; then
+            code=UPGRADE_ROLLED_BACK
+        else
+            # Leave the original file for manual recovery.
+            code=UPGRADE_ROLLBACK_FAILED
+        fi
+    fi
+    if [ -n "$tmp" ]; then rm -f -- "$tmp" || :; fi
+    printf 'PATCHKIT-@MODE@/1 %s\n' "$code"
+    exit 1
+}
+trap abort EXIT
+trap 'exit 1' HUP INT TERM
+trusted() {
+    [ ! -L "$1" ] && [ "$(stat -c %u "$1")" = 0 ] || fail DEPLOY_PERMISSION
+    mode=$(stat -c %a "$1") || fail DEPLOY_PERMISSION
+    [ "$((0$mode & 022))" = 0 ] || fail DEPLOY_PERMISSION
 }
 [ "$(uname -s):$(uname -m)" = Linux:x86_64 ] || fail DEPLOY_UNSUPPORTED
 [ "$(id -u)" = 0 ] || fail DEPLOY_PERMISSION
@@ -14,21 +45,62 @@ dir=/opt/komari/patchkit
 for parent in /opt /opt/komari "$dir"; do
     [ ! -L "$parent" ] || fail DEPLOY_PERMISSION
     if [ ! -e "$parent" ]; then
+        [ -z "$from" ] || fail WORKER_CHANGED
         mkdir -m 0755 "$parent" || fail DEPLOY_PERMISSION
     fi
-    [ -d "$parent" ] && [ "$(stat -c %u "$parent")" = 0 ] || fail DEPLOY_PERMISSION
-    mode=$(stat -c %a "$parent") || fail DEPLOY_PERMISSION
-    [ "$((0$mode & 022))" = 0 ] || fail DEPLOY_PERMISSION
+    [ -d "$parent" ] || fail DEPLOY_PERMISSION
+    trusted "$parent"
 done
+# Serialize even delayed Agent jobs without leaving a lock file on the node.
+exec 9<"$dir"
+flock -n 9 || fail DEPLOY_FAILED
 target="$dir/patchkit"
-[ ! -L "$target" ] && { [ ! -e "$target" ] || [ -f "$target" ]; } || fail DEPLOY_PERMISSION
+previous="$dir/.patchkit.previous"
+[ ! -e "$previous" ] && [ ! -L "$previous" ] || fail UPGRADE_ROLLBACK_FAILED
+if [ -n "$from" ]; then
+    [ "$from" != '@VERSION@' ] && printf '%s\n' "$from" '@VERSION@' | sort -V -C || fail WORKER_CHANGED
+fi
+check_current() {
+    [ ! -L "$target" ] || fail DEPLOY_PERMISSION
+    if [ -e "$target" ]; then
+        [ -f "$target" ] || fail DEPLOY_PERMISSION
+        trusted "$target"
+        current=$(timeout -k 1 5 "$target" --version) || fail WORKER_CHANGED
+        [ "$current" = "${from:-@VERSION@}" ] || fail WORKER_CHANGED
+    else
+        [ -z "$from" ] || fail WORKER_CHANGED
+    fi
+}
+check_current
 tmp=$(mktemp "$dir/.patchkit.XXXXXXXX") || fail DEPLOY_PERMISSION
-trap 'rm -f -- "$tmp"' EXIT
-trap 'exit 1' HUP INT TERM
 url='@DEFAULT_PREFIX@@ASSET_PATH@'
 curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 75 --output "$tmp" "$url" || fail DEPLOY_DOWNLOAD
 printf '%s  %s\n' '@DIGEST@' "$tmp" | sha256sum -c --status - || fail DEPLOY_CHECKSUM
 chmod 0755 "$tmp" || fail DEPLOY_PERMISSION
-[ "$("$tmp" --version)" = '@VERSION@' ] || fail DEPLOY_FAILED
+candidate=$(timeout -k 1 5 "$tmp" --version) || fail DEPLOY_FAILED
+[ "$candidate" = '@VERSION@' ] || fail DEPLOY_FAILED
+check_current
+if [ -n "$from" ]; then
+    backup=$previous
+    ln -T -- "$target" "$backup" || { backup=; fail DEPLOY_FAILED; }
+fi
 mv -Tf -- "$tmp" "$target" || fail DEPLOY_FAILED
-printf 'PATCHKIT-DEPLOY/1 OK @DIGEST@\n'
+if [ -n "$from" ]; then
+    # Only the digest-verified worker may issue this compact doctor frame.
+    report=$(timeout -k 2 95 "$target" doctor) || exit 1
+    case "$report" in
+        *[[:cntrl:]]*) exit 1 ;;
+        'PATCHKIT/2 {'*'}') ;;
+        *) exit 1 ;;
+    esac
+    for field in '"schema":2' '"collector_version":"@VERSION@"' '"action":"doctor"' '"status":"ok"' '"error":null' '"query":true'; do
+        case "$report" in
+            *"$field,"*|*"$field}"*) ;;
+            *) exit 1 ;;
+        esac
+    done
+    trap '' HUP INT TERM
+    rm -- "$backup" || exit 1
+fi
+trap - EXIT HUP INT TERM
+printf 'PATCHKIT-@MODE@/1 OK @DIGEST@\n'
