@@ -72,8 +72,8 @@ def main():
 
         run("useradd", "-M", ACCOUNT)
         run("mkdir", "-p", INSTALL_DIR)
-        docker("cp", BINARY, node + ":" + REMOTE)
-        run("chmod", "0755", REMOTE)
+        docker("cp", BINARY, node + ":/run/test-worker")
+        run("install", "-o", ACCOUNT, "-m", "0755", "/run/test-worker", REMOTE)
         check(status() == {"status": "idle"}, "Fresh worker should report idle without sudo or PackageKit")
         # Supply enough empty upgrades to overflow the Worker's progress window.
         run("sh", "-ec", INITIAL + """
@@ -88,6 +88,11 @@ done
         setup_path = f"{INSTALL_DIR}/apt-policy-v{VERSION}.sh"
         run("sh", "-ec", f"cat > {setup_path} <<'PATCHKIT_POLICY'\n{setup}\nPATCHKIT_POLICY")
         existing = run("ls", "-A", "/etc/sudoers.d")
+        # Explicitly reject a user-owned binary, then reproduce the documented
+        # install regardless of the UID Docker assigned to the copied asset.
+        run("sh", "-ec", install_only, code=1)
+        run("test", "!", "-e", HELPER)
+        run("install", "-o", "root", "-g", "root", "-m", "0755", "/run/test-worker", REMOTE)
         run("sh", "-ec", install_only)
         check(existing == run("ls", "-A", "/etc/sudoers.d"), "Helper installation granted a privilege")
         run("test", "-x", HELPER)
