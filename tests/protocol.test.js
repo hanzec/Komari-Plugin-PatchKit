@@ -167,7 +167,7 @@ test('wire marker, schema and collector version must agree', () => {
   reject(frame(aptV2, '02'), 'UNSUPPORTED_PROTOCOL')
   reject(frame(aptV2, 2) + frame(apt), 'DUPLICATE_RESULT')
   reject(frame(aptV2, 2) + 'PATCHKIT/3 {}', 'DUPLICATE_RESULT')
-  for (const collector_version of ['0.1.0', '0.1.1', '0.1.6', '0.1.2\n', ['0.1.2']]) {
+  for (const collector_version of ['0.1.0', '0.1.1', '0.1.7', '0.1.2\n', ['0.1.2']]) {
     for (const item of [aptV2, doctorV2, errorV2]) {
       reject(frame({ ...item, collector_version }, 2), 'UNSUPPORTED_PROTOCOL',
         item.status === 'error' ? 1 : 0, item.action)
@@ -223,7 +223,7 @@ test('wire budget is bounded, configurable and includes UTF-8 stderr and line en
 
 test('snapshots validate expanded successful payloads without interpreting them as wire records', () => {
   const full = parse(frame(aptV2, 2), 0, 'scan')
-  for (const collector_version of ['0.1.3', '0.1.4', '0.1.5']) {
+  for (const collector_version of ['0.1.3', '0.1.4', '0.1.5', '0.1.6']) {
     const current = parse(frame({ ...aptV2, collector_version }, 2), 0, 'scan')
     assert.deepEqual(current, { ...full, collector_version })
     assert.equal(validateSnapshot(current, 'scan'), current)

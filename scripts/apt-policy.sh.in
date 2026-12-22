@@ -26,7 +26,7 @@ fail() {
 trusted() {
     [ ! -L "$1" ] || fail PATH_SYMLINK "拒绝符号链接 $1，请核对实际路径。"
     owner=$(stat -c %u "$1") || fail PATH_STAT "无法读取 $1，请确认路径存在且可访问。"
-    [ "$owner" = 0 ] || fail PATH_OWNER "$1 必须归 root 所有。"
+    [ "$owner" = "${2:-0}" ] || fail PATH_OWNER "$1 的属主 UID 应为 ${2:-0}。"
     perm=$(stat -c %a "$1") || fail PATH_STAT "无法读取 $1 的权限。"
     [ "$((0$perm & 022))" = 0 ] || fail PATH_WRITABLE "$1 允许组或其他用户写入，请先收紧权限。"
 }
@@ -130,9 +130,26 @@ fi
 if [ "$mode" != revoke ]; then
     step WORKER '正在检查采集器安装路径、所有者与执行权限。'
     for p in /opt /opt/komari "$dir"; do trusted "$p"; done
-    [ -e "$dir/patchkit" ] || fail WORKER_MISSING '采集器尚未安装，请先配置采集器。'
-    trusted "$dir/patchkit"
-    [ -f "$dir/patchkit" ] && [ -x "$dir/patchkit" ] || fail WORKER_MISSING '采集器不存在或不可执行，请先完成采集器配置。'
+    # Check only metadata for the requested account. Never run or copy its
+    # Worker as root. All privileged paths remain under the root-owned parent.
+    worker=$dir/patchkit
+    worker_uid=0
+    if [ "$mode" = grant ] && { [ -L "$dir/agents" ] || [ -e "$dir/agents" ]; }; then
+        trusted "$dir/agents"
+        private=$dir/agents/$uid
+        if [ -L "$private" ] || [ -e "$private" ]; then
+            trusted "$private" "$uid"
+            [ -d "$private" ] && [ "$perm" = 700 ] || fail PATH_MODE "$private 应为权限 0700 的目录。"
+            if [ -L "$private/patchkit" ] || [ -e "$private/patchkit" ]; then
+                worker=$private/patchkit
+                worker_uid=$uid
+            fi
+        fi
+    fi
+    [ -L "$worker" ] || [ -e "$worker" ] || fail WORKER_MISSING '未找到采集器，请先在插件页面完成部署。'
+    trusted "$worker" "$worker_uid"
+    [ -f "$worker" ] && [ -x "$worker" ] && [ "$((0$perm & 0500))" = "$((0500))" ] ||
+        fail WORKER_MISSING "$worker 不存在或不可执行，请先在插件页面完成部署。"
     step TOOLS '正在检查 APT 和维护助手依赖。'
     for tool in apt-get dpkg dpkg-deb dpkg-query setsid env sudo mkfifo date; do
         [ -x "/usr/bin/$tool" ] || fail MISSING_TOOL "找不到可执行的 /usr/bin/$tool。"

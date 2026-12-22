@@ -49,13 +49,13 @@ const errors = {
   PERMISSION_CHECK_FAILED: '未能确认 Agent 执行权限，请检查节点环境后重试。',
   DEPLOY_UNAVAILABLE: '当前插件缺少配套采集器的构建信息，请使用 GitHub Release 中的插件包。',
   DEPLOY_UNSUPPORTED: '仅支持在 Linux amd64 节点上安装采集器。',
-  DEPLOY_PERMISSION: '安装路径权限检查失败。可在 SSH 终端执行配置命令，查看具体路径、所有者和权限提示。',
+  DEPLOY_PERMISSION: '目录权限检查失败。请用 Privilege Helper 核对路径、所有者和写入权限。',
   DEPLOY_INVALID_PREFIX: '下载地址无效。请在插件设置中填写有效的 HTTPS 下载目录，或清空「Worker 二进制下载地址前缀」以恢复默认值。',
-  DEPLOY_DOWNLOAD: '下载采集器失败，请确认节点已安装 curl，并能访问配置的下载地址和对应版本文件。',
-  DEPLOY_CHECKSUM: '采集器未通过 SHA-256 校验，已停止安装。',
+  DEPLOY_DOWNLOAD: '文件下载失败。请确认节点已安装 curl，下载源提供对应版本的采集器和 privilege-helper.sh。',
+  DEPLOY_CHECKSUM: '文件未通过 SHA-256 校验，已停止部署。请核对下载源和版本。',
   DEPLOY_FAILED: '采集器部署失败，请检查节点架构、目标目录、磁盘空间及是否有其他部署正在运行。',
   WORKER_UNKNOWN: '无法确认采集器版本，请先检测版本并核对安装路径和执行权限。',
-  WORKER_SETUP_EXPIRED: '此批次的配置命令已失效。请重新检测版本，再创建安装或升级采集器任务。',
+  WORKER_SETUP_EXPIRED: '此批次的权限命令已失效。请重新检测版本，再创建安装或升级采集器任务。',
   WORKER_CURRENT: '采集器已是目标版本，无需升级。',
   WORKER_NEWER: '采集器版本高于目标版本，已跳过降级。',
   WORKER_CHANGED: '节点上的采集器版本与预期不符或无法读取，请重新检测版本后再操作。',
@@ -85,6 +85,17 @@ const errors = {
 }
 const explain = (code) =>
   errors[code] ? errors[code] + ' (' + code + ')' : '请求失败，请检查连接并刷新列表。'
+const deploymentSteps = {
+  PLATFORM: '检测运行环境', DIRECTORY: '检查安装目录', LOCK: '锁定目录', CURRENT: '核对原版本',
+  HELPER_DOWNLOAD: '下载 privilege-helper.sh', HELPER_CHECKSUM: '校验 privilege-helper.sh',
+  DOWNLOAD: '下载采集器', CHECKSUM: '校验采集器', VERSION: '验证采集器版本',
+  POLICY: '准备 APT 授权脚本', BACKUP: '备份原版本', INSTALL: '写入文件',
+  DOCTOR: '升级后自检', CLEANUP: '清理临时文件',
+}
+function explainEntry(e) {
+  const step = deploymentSteps[e.deployment_step]
+  return (typeof step === 'string' ? '失败步骤「' + step + '」(' + e.deployment_step + ')。' : '') + explain(e.error)
+}
 const running = (e) => ['pending', 'sending', 'waiting'].includes(e?.status)
 const actionNames = { scan: '检查更新', doctor: '节点自检', permissions: '检测权限', deploy: '安装采集器', version: '检测版本', upgrade: '升级采集器', maintenance: 'APT 维护' }
 const activity = { scan: '扫描', doctor: '自检', permissions: '权限检测', deploy: '安装', version: '版本检测', upgrade: '升级', maintenance: 'APT 维护' }
@@ -95,6 +106,8 @@ const autoUpgradeScope = '仅定时扫描成功的节点会自动升级旧版采
 const remoteDisabled = (e) => e?.error === 'REMOTE_DISABLED' || e?.permissions?.remote === 'disabled'
 const needsSetup = (e) => e?.setup_required === true && e.status === 'skipped' &&
   !e.error && (e.action === 'deploy' || e.action === 'upgrade')
+const validAgentUid = uid => Number.isInteger(uid) && uid >= 0 && uid < 4294967295
+const workerDir = uid => uid === 0 ? '/opt/komari/patchkit' : '/opt/komari/patchkit/agents/' + uid
 const hasSetupCommand = (e) => needsSetup(e) || (e?.status === 'failed' &&
   e.error === 'DEPLOY_PERMISSION' && ['deploy', 'upgrade'].includes(e.action) && e.worker_target === workerTargetVersion)
 const filters = {
@@ -103,6 +116,7 @@ const filters = {
   remoteDisabled: (n) => remoteDisabled(n) || remoteDisabled(n.last),
   permissionError: (n) => !filters.remoteDisabled(n) && !!n.permissions?.error,
   permissionWarning: (n) => !filters.remoteDisabled(n) && !!n.permissions?.warning,
+  needsSetup: (n) => needsSetup(n.last),
   uncheckedPermissions: (n) => !filters.remoteDisabled(n) && !n.permissions?.error && n.permissions?.uid == null,
   stale: (n) => n.stale,
   security: (n) => n.latest?.counts.security_marked > 0,
@@ -228,13 +242,13 @@ function badge(e) {
     waiting: action + '中',
     success: action + (e.permissions?.error ? '成功 · 权限错误' : e.permissions?.warning ? '有警告' : '成功'),
     failed: action + '失败',
-    skipped: needsSetup(e) ? '待配置采集器' : e.error === 'OFFLINE' ? '离线跳过' : '已跳过',
+    skipped: needsSetup(e) ? '目录待授权' : e.error === 'OFFLINE' ? '离线跳过' : '已跳过',
     unknown: '状态未知',
     timeout: '等待超时',
   }
   const color = statusTone(e)
   const mark = el('span', 'badge ' + color + (running(e) ? ' is-running' : ''), status[e.status])
-  if (e.error) mark.title = explain(e.error)
+  if (e.error) mark.title = explainEntry(e)
   return mark
 }
 function onlineText(online) {
@@ -322,7 +336,7 @@ function grantTargets(entries) {
   for (const entry of entries) {
     if (!deploymentSucceeded(entry)) continue
     const node = inventory.find((n) => n.uuid === entry.uuid)
-    if (hasAptTarget(node) && matchingWorker(node, entry)) targets.push(node)
+    if (hasAptTarget(node) && matchingWorker(node, entry)) targets.push({ name: node.name, agent_uid: entry.agent_uid })
   }
   return targets
 }
@@ -361,12 +375,13 @@ function commandPreview() {
 }
 
 function workerSetup(e) {
+  if (!validAgentUid(e.agent_uid) || e.worker_target !== workerTargetVersion) return meta(errors.WORKER_SETUP_EXPIRED)
   const view = button('查看命令', () => showWorkerSetup(e, false), 'link')
-  const copy = button('复制配置命令', () => showWorkerSetup(e, true), 'primary')
+  const copy = button(needsSetup(e) ? '复制授权命令' : '复制诊断命令', () => showWorkerSetup(e, true), 'primary')
   return el('div', 'line workerSetup',
     el('span', '', needsSetup(e)
-      ? 'Agent 以普通账号运行。请由管理员通过 SSH ' + actionNames[e.action] + '。'
-      : '由管理员通过 SSH 重试' + actionNames[e.action] + '，终端将逐步显示检查结果。'),
+      ? 'Agent（UID ' + e.agent_uid + '）需要专用目录。请管理员通过 SSH 运行 Privilege Helper 授权，再回到插件重试。'
+      : '请管理员通过 SSH 运行 Privilege Helper，按步骤日志核对目录权限。'),
     el('div', 'line push', view, copy))
 }
 
@@ -379,36 +394,50 @@ async function showWorkerSetup(e, copyNow) {
     if (latest) showNode(latest, 'history')
     else $('drawer').close()
   })
-  const status = el('p', 'meta', '正在读取本批次的配置命令…')
+  const status = el('p', 'meta', '正在读取本批次的权限命令…')
+  const retry = button('重试' + activity[e.action], () => {
+    const latest = inventory.find(n => n.uuid === e.uuid)
+    if (!latest || workerTargetVersion !== e.worker_target || !csrf || posting || !workerUpgradeAvailable ||
+      !(e.action === 'upgrade' ? filters.outdated(latest) : installable(latest))) {
+      status.className = 'notice warn'
+      status.textContent = '当前无法重试。请刷新节点清单，重新核对采集器版本、下载设置和节点状态。'
+      status.hidden = false
+      return
+    }
+    showDeployment(e.action, [latest])
+  }, 'primary', true)
   const { preview, output, instructions, lineCount, copy, feedback } = commandPreview()
   const local = el('input', '')
   local.type = 'checkbox'
-  const source = el('label', 'line', local, '已下载 patchkit-worker-setup.sh，使用当前目录的脚本')
+  const source = el('label', 'line workerSetupInfo', local, '使用当前目录中已下载的 privilege-helper.sh')
   source.hidden = true
   preview.hidden = true
-  drawer('配置采集器', [
+  drawer('Privilege Helper', [
     el('div', 'line', el('bdi', 'name', node?.name || e.uuid), badge(e)),
     meta(e.uuid), versionDetails(e),
-    el('p', 'notice blue workerSetupInfo', svgIcon('info'),
-      '请在目标节点的管理员 SSH 终端粘贴一行命令。命令将校验脚本和采集器的 SHA-256，确认版本号后' +
-      actionNames[e.action] + '，并将文件设为 root:root 0755。普通 Agent 可运行采集器，不会获得目录写入、sudo 或 APT 权限。'),
+    el('div', 'notice blue workerSetupInfo', svgIcon('info'),
+      el('div', '', '请核对 Agent 的运行账号与 UID ' + e.agent_uid + ' 一致，再以 root 通过 SSH 执行命令。',
+        el('code', '', workerDir(e.agent_uid)),
+        needsSetup(e)
+          ? '脚本只检测环境并设置专用目录权限，不部署采集器，不授予 sudo 或 APT 权限。'
+          : '诊断模式只检测环境和目录权限，不修改节点配置或授权。')),
     status, source, preview,
-    el('p', 'meta workerSetupInfo', 'curl 失败时请检查下载源和网络。校验失败时请勿继续。脚本运行后，查看终端中 [ERROR] 后的错误码和原因。'),
-    el('p', 'workerSetupInfo', '执行成功后，回到节点清单勾选此节点，先点「检测版本」，再运行「节点自检」。')
-  ], { subtitle: '批次 ' + e.run_id, footer: [back] })
+    el('p', 'meta workerSetupInfo', '如有 [ERROR]，请按终端日志处理。校验失败时请勿继续。'),
+    el('p', 'workerSetupInfo', '权限就绪后点「' + retry.textContent + '」，确认目标。插件将通过 Agent 自动下载、校验并部署采集器。')
+  ], { subtitle: '批次 ' + e.run_id, footer: [back, retry] })
   $('body').scrollTop = 0
   try {
     const data = await api('/nodes/' + e.uuid + '/worker-setup?run_id=' + e.run_id)
     if (!$('drawer').open || !preview.isConnected) return
-    if (data.run_id !== e.run_id || ![data.command, data.local_command].every(
+    if (data.run_id !== e.run_id || data.agent_uid !== e.agent_uid || ![data.command, data.local_command].every(
       cmd => typeof cmd === 'string' && cmd.trim() && !/[\r\n]/.test(cmd)))
       throw new Error('INVALID_RESULT')
     const render = () => {
       output.value = local.checked ? data.local_command : data.command
       feedback.textContent = ''
       instructions.textContent = local.checked
-        ? '请先进入存放本版本脚本的目录。命令会核对本地文件的校验值。'
-        : '这条命令会用 curl 从本批次的下载源获取脚本，校验通过后执行。'
+        ? '请先进入脚本所在目录。命令将复制并核对脚本的 SHA-256，仅运行校验通过的副本。'
+        : '命令会从本批次的下载源获取 privilege-helper.sh，核对 SHA-256 后执行。'
     }
     local.onchange = render
     render()
@@ -417,6 +446,7 @@ async function showWorkerSetup(e, copyNow) {
     source.hidden = false
     status.hidden = true
     preview.hidden = false
+    retry.disabled = false
     if (copyNow) copy.click()
   } catch (err) {
     status.className = 'notice warn'
@@ -424,7 +454,7 @@ async function showWorkerSetup(e, copyNow) {
   }
 }
 
-function aptGrantPanel(targets) {
+function aptGrantPanel(targets, rootAgent = targets?.every(n => n.agent_uid === 0)) {
   const summary = el('summary', '', 'APT 授权命令', el('span', 'meta', '可选'))
   const content = el('div', 'grantContent')
   if (targets) {
@@ -448,13 +478,16 @@ function aptGrantPanel(targets) {
     new Option('仅安装助手', 'install'))
   mode.setAttribute('aria-label', 'APT 权限操作')
   const single = el('input', '')
+  const release = el('input', '')
   const standalone = el('input', '')
-  single.type = standalone.type = 'radio'
-  single.name = standalone.name = 'aptCommandType'
-  single.checked = true
+  single.type = release.type = standalone.type = 'radio'
+  single.name = release.name = standalone.name = 'aptCommandType'
+  single.checked = rootAgent
+  release.checked = !rootAgent
   const formats = el('div', 'line grantFormats',
-    el('label', 'line', single, '单行命令', el('span', 'meta', '远程安装或升级后使用')),
-    el('label', 'line', standalone, '完整脚本', el('span', 'meta', '手动部署或缺少授权脚本时使用'))
+    el('label', 'line', release, '独立脚本', el('span', 'meta', '使用 Release 附件')),
+    el('label', 'line', single, '节点脚本', el('span', 'meta', '仅 root Agent 部署后')),
+    el('label', 'line', standalone, '完整脚本', el('span', 'meta', '直接复制全部内容'))
   )
   formats.setAttribute('role', 'radiogroup')
   formats.setAttribute('aria-label', '命令类型')
@@ -493,11 +526,14 @@ function aptGrantPanel(targets) {
         revoke: mode.value === 'revoke',
         installOnly: mode.value === 'install',
         standalone: standalone.checked,
+        releaseFile: release.checked,
       })
-      output.rows = standalone.checked ? 12 : 2
+      output.rows = standalone.checked ? 12 : release.checked ? 5 : 2
       instructions.textContent = standalone.checked
         ? '将整段脚本复制到节点管理员终端。请保留末行 PATCHKIT_POLICY，核对后在末行按回车执行。'
-        : '将这条命令复制到节点管理员终端，核对后按回车执行。'
+        : release.checked
+          ? '从 v' + workerTargetVersion + ' Release 获取 patchkit-apt-policy.sh，放入管理员专用目录。在该目录执行命令，校验通过后才会运行。'
+          : '请确认 root Agent 已部署本版授权脚本，再在节点管理员终端执行。'
       lineCount.textContent = '共 ' + output.value.split('\n').length + ' 行'
       preview.hidden = false
       output.scrollTop = 0
@@ -507,7 +543,7 @@ function aptGrantPanel(targets) {
   }
   user.oninput = reset
   for (const control of [mode, update, upgrade]) control.onchange = reset
-  single.onchange = standalone.onchange = () => {
+  single.onchange = release.onchange = standalone.onchange = () => {
     if (!preview.hidden) renderCommand()
   }
   content.append(
@@ -864,9 +900,9 @@ async function refresh() {
         bad +
         '，跳过 ' +
         skip +
-        (setup ? '，待配置采集器 ' + setup : '') +
+        (setup ? '，目录待授权 ' + setup : '') +
         (disabled ? '，远程禁用 ' + disabled : '') +
-        (current.done && setup ? '。请点「查看结果」复制配置命令。' : '') +
+        (current.done && setup ? '。请点「查看结果」复制 Privilege Helper 授权命令。' : '') +
         (current.action === 'deploy' && current.done && ok ? (setup ? '' : '。') + afterDeploy : '') +
         (current.done && grantTargets(entries).length ? ' 「查看结果」中可生成 APT 授权命令。' : '')
       const tone = !current.done ? 'blue' : bad || denied ? 'bad' : skip || warnings ? 'warn' : setup ? 'blue' : disabled ? 'neutral' : 'good'
@@ -992,9 +1028,8 @@ function drawer(title, children, { subtitle = '', footer = null } = {}) {
     $('drawer').showModal()
   }
 }
-function showDeployment(action) {
+function showDeployment(action, chosen = inventory.filter((n) => selected.has(n.uuid))) {
   const upgrading = action === 'upgrade'
-  const chosen = inventory.filter((n) => selected.has(n.uuid))
   const targets = chosen.filter(upgrading ? filters.outdated : installable)
   if (!targets.length || posting || !csrf || !workerUpgradeAvailable) return
   // A background refresh can reorder nodes or load a new plugin configuration.
@@ -1042,27 +1077,25 @@ function showDeployment(action) {
   drawer(
     actionNames[action],
     [
-      el('p', 'deployLead', '本批次使用以下地址下载 Linux amd64 采集器 v' + targetVersion + '。'),
+      el('p', 'deployLead', '确认后，插件将通过 Agent 自动下载 Linux amd64 采集器 v' + targetVersion + ' 和同一发布目录中的 privilege-helper.sh。'),
       el('div', 'urlBox', el('code', '', url)),
-      el('p', 'deployLead', 'root 身份的 Agent 可直接部署。普通账号的 Agent 会返回「待配置采集器」，请在「查看结果」中复制命令，由节点管理员通过 SSH 执行。两种方式都会校验 SHA-256 和版本号，再写入以下路径。'),
+      el('p', 'deployLead', 'Agent 会校验两个文件的 SHA-256 和采集器版本，写入对应的专用目录。权限不足时，请在「查看结果」中使用 Privilege Helper 授权后重试。'),
+      el('dl', 'grantUsage deployLead',
+        el('dt', '', '普通账号'), el('dd', '', el('code', '', workerDir('<UID>'))),
+        el('dt', '', 'root'), el('dd', '', el('code', '', workerDir(0)))),
       el(
         'div',
         'notice warn',
         el('span', 'noticeIcon', svgIcon('alert')),
-        el(
-          'div',
-          '',
-          el('code', 'deployPath', '/opt/komari/patchkit/patchkit'),
-          el('div', '', upgrading
-            ? '只升级旧版本。升级后立即执行自检，若自检失败，将尝试回滚到原版本。'
-            : '仅首次安装或重装同版本采集器。已有旧版本时，请先检测版本并使用「升级采集器」。')
-        )
+        upgrading
+          ? '只升级旧版本。升级后立即执行自检，若自检失败，将尝试回滚到原版本。'
+          : '仅首次安装或重装同版本采集器。已有旧版本时，请先检测版本并使用「升级采集器」。'
       ),
       el('p', 'meta deployLead', upgrading
         ? '自检需要节点的系统 D-Bus 和 PackageKit 服务。升级不会修改 Komari Agent 或系统软件包。'
         : '查询更新需要节点提供系统 D-Bus 和 PackageKit 服务。安装后请运行「节点自检」。'),
-      el('p', 'meta deployLead', '在 APT 节点上，部署时还会将归 root 所有的管理员授权脚本 apt-policy-v' +
-        targetVersion + '.sh 放在 /opt/komari/patchkit/scripts/。安装和升级不会执行这个脚本或自动授权。'),
+      el('p', 'meta deployLead', '仅 root Agent 在 APT 节点另存授权脚本 apt-policy-v' +
+        targetVersion + '.sh 到 /opt/komari/patchkit/scripts/。部署不会执行授权。'),
       ...(skipped ? [el('p', 'notice blue', '已排除 ' + skipped + ' 台' +
         (upgrading ? '未标记为待升级的节点。' : '已知版本与目标不同的节点。'))] : []),
       el('h3', 'deployTitle', '目标节点 · ' + targets.length + ' 台'),
@@ -1070,6 +1103,7 @@ function showDeployment(action) {
     ],
     { footer: [cancel, confirm] }
   )
+  $('body').scrollTop = 0
 }
 function showSchedule() {
   const nodes = inventory.filter((n) => selected.has(n.uuid))
@@ -1289,6 +1323,7 @@ function aptPanel(n) {
 
 function versionDetails(e) {
   const details = el('div', 'eventCounts')
+  if (validAgentUid(e.agent_uid)) details.append(el('span', 'miniTag', 'Agent UID ' + e.agent_uid))
   if (e.worker_from) details.append(el('span', 'miniTag', '原版本 v' + e.worker_from))
   if (e.worker_target) details.append(el('span', 'miniTag blue', '目标 v' + e.worker_target))
   if (e.worker_version) details.append(el('span', 'miniTag', '实际 v' + e.worker_version))
@@ -1355,9 +1390,10 @@ function events(entries, history) {
       )
     )
     if (e.action === 'upgrade' || e.worker_version || e.worker_target) event.append(versionDetails(e))
+    if (deploymentSucceeded(e) && validAgentUid(e.agent_uid)) event.append(meta('采集器路径 ' + workerDir(e.agent_uid) + '/patchkit'))
     if (hasSetupCommand(e) && (!history || openedNode?.last?.run_id !== e.run_id)) event.append(workerSetup(e))
     if (e.error && e.error !== e.permissions?.error)
-      event.append(el('div', remoteDisabled(e) ? 'eventError neutral' : 'eventError bad', explain(e.error)))
+      event.append(el('div', remoteDisabled(e) ? 'eventError neutral' : 'eventError bad', explainEntry(e)))
     if (e.permissions) event.append(permissionDetails(e.permissions))
     if (e.action === 'maintenance') {
       if (!e.maintenance && e.package) event.append(el('code', '', e.package))
@@ -1505,7 +1541,7 @@ function showNode(n, preferred) {
     )
   )
   if (n.worker?.auto_blocked && needsSetup(n.last)) {
-    status.append(meta('自动升级已暂停。管理员配置完成后，请检测版本并运行节点自检。'))
+    status.append(meta('自动升级已暂停。目录授权后，请在插件中重试升级。'))
   } else if (n.worker?.auto_blocked) {
     status.append(el('p', 'notice warn', '此节点已暂停自动升级。请查看升级记录并重新检测版本，确认仍为旧版后可手动升级。'))
   }
@@ -1515,7 +1551,7 @@ function showNode(n, preferred) {
   if (hasSetupCommand(n.last)) status.append(workerSetup(n.last))
   if (n.last?.error && n.last.error !== n.permissions?.error) {
     const tone = remoteDisabled(n.last) ? 'neutral' : 'bad'
-    status.append(el('div', 'notice ' + tone, el('span', 'noticeIcon', svgIcon('alert')), el('span', '', explain(n.last.error))))
+    status.append(el('div', 'notice ' + tone, el('span', 'noticeIcon', svgIcon('alert')), el('span', '', explainEntry(n.last))))
   }
   status.append(restartServices(n.restart_services))
   status.append(permissionDetails(n.permissions))
@@ -1531,7 +1567,7 @@ function showNode(n, preferred) {
     )
   }
   if (hasAptTarget(n)) {
-    if (matchingWorker(n, n.last)) status.append(aptGrantPanel())
+    if (matchingWorker(n, n.last)) status.append(aptGrantPanel(null, (n.last?.agent_uid ?? n.permissions?.uid) === 0))
     else if (n.worker?.status === 'outdated')
       status.append(meta('如需生成 APT 授权命令，请先升级采集器至 v' + workerTargetVersion + '。'))
   }

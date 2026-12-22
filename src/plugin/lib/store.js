@@ -3,7 +3,7 @@ const fs = require('fs')
 const path = require('path')
 const { uuid, runId, taskId } = require('./identity')
 const { validStoredPrefix } = require('./download')
-const { validVersion, workerStatus } = require('./worker')
+const { validVersion, workerStatus, validAgentUid, validDeploymentStep } = require('./worker')
 const { validPermissions } = require('./permissions')
 const { validServices } = require('./services')
 const { validStoredMaintenance } = require('./maintenance')
@@ -36,6 +36,10 @@ function validRun(run, id) {
     run.entries.every(
       (e) =>
         uuid(e.uuid) &&
+        (e.agent_uid === undefined || (validAgentUid(e.agent_uid) && (run.action === 'deploy' || run.action === 'upgrade') &&
+          (e.status === 'success' || e.status === 'failed' || (e.setup_required && e.agent_uid > 0)))) &&
+        (e.deployment_step === undefined || (e.status === 'failed' && e.agent_uid !== undefined &&
+          validDeploymentStep(e.deployment_step))) &&
         (e.setup_required === undefined || (e.setup_required === true && e.status === 'skipped' &&
           e.error === null && taskId(e.task_id) && !!e.command_hash && validVersion(run.worker_target) &&
           run.workerDownloadPrefix !== undefined && (run.action === 'deploy' ||
@@ -47,7 +51,7 @@ function validRun(run, id) {
           validPermissions(e.permissions))) &&
         (e.worker_from == null || validVersion(e.worker_from)) &&
         (e.worker_version == null || validVersion(e.worker_version)) &&
-        (e.command_hash === undefined || ((['deploy', 'upgrade', 'permissions', 'maintenance'].includes(run.action) || run.checkPermissions || run.checkServices) &&
+        (e.command_hash === undefined || ((['deploy', 'upgrade', 'permissions', 'maintenance', 'version'].includes(run.action) || run.checkPermissions || run.checkServices) &&
           typeof e.command_hash === 'string' && /^[a-f0-9]{64}$/.test(e.command_hash))) &&
         (run.action !== 'upgrade' || e.status === 'skipped' ||
           workerStatus(e.worker_from, run.worker_target) === 'outdated') &&

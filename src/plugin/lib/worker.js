@@ -17,6 +17,19 @@ function workerStatus(version, target = deployment.version) {
   return 'current'
 }
 
+function validAgentUid(uid) {
+  return Number.isInteger(uid) && uid >= 0 && uid < 4294967295
+}
+
+const steps = new Set([
+  'PLATFORM', 'DIRECTORY', 'LOCK', 'CURRENT', 'HELPER_DOWNLOAD', 'HELPER_CHECKSUM',
+  'DOWNLOAD', 'CHECKSUM', 'VERSION', 'POLICY', 'BACKUP', 'INSTALL', 'DOCTOR', 'CLEANUP',
+])
+
+function validDeploymentStep(step) {
+  return steps.has(step)
+}
+
 function workerResult(run, e, row) {
   const output = typeof row.result === 'string' && row.result.length <= 256
     ? row.result.replace(/\r?\n$/, '') : ''
@@ -27,17 +40,34 @@ function workerResult(run, e, row) {
   }
   const upgrade = run.action === 'upgrade'
   const marker = upgrade ? 'PATCHKIT-UPGRADE/1 ' : 'PATCHKIT-DEPLOY/1 '
-  if (row.exit_code === 0 && output === marker + 'SETUP_REQUIRED') return { setup_required: true }
-  if (row.exit_code === 0 && output === marker + 'OK ' + run.digest) {
-    return { version: run.worker_target || deployment.version }
+  const invalid = { error: 'DEPLOY_FAILED' }
+  if (!output.startsWith(marker)) return invalid
+  const fields = output.slice(marker.length).split(' ')
+  const status = fields.shift()
+  if (status === 'OK' && (!run.digest || fields.shift() !== run.digest)) return invalid
+  // In-flight v0.1.5 tasks carry no UID. Never infer one for a privilege grant.
+  const meta = {}
+  if (fields.length) {
+    const uid = fields.shift()
+    if (!/^(?:0|[1-9]\d{0,9})$/.test(uid) || !validAgentUid(Number(uid))) return invalid
+    meta.agent_uid = Number(uid)
+    if (row.exit_code === 1) {
+      const step = fields.shift()
+      if (!validDeploymentStep(step)) return invalid
+      meta.deployment_step = step
+    }
+    if (fields.length) return invalid
   }
-  if (row.exit_code === 1 && output.startsWith(marker)) {
-    const error = output.slice(marker.length)
-    if (upgrade && error === 'UPGRADE_ROLLED_BACK') return { error, version: e.worker_from }
-    if (/^(?:DEPLOY_(?:UNSUPPORTED|PERMISSION|DOWNLOAD|CHECKSUM|FAILED)|WORKER_CHANGED|UPGRADE_ROLLBACK_FAILED)$/.test(error))
-      return { error }
+  if (row.exit_code === 0) {
+    if (status === 'SETUP_REQUIRED' && meta.agent_uid !== 0) return { setup_required: true, ...meta }
+    if (status === 'OK') return { version: run.worker_target || deployment.version, ...meta }
   }
-  return { error: 'DEPLOY_FAILED' }
+  if (row.exit_code === 1) {
+    if (upgrade && status === 'UPGRADE_ROLLED_BACK') return { error: status, version: e.worker_from, ...meta }
+    if (/^(?:DEPLOY_(?:UNSUPPORTED|PERMISSION|DOWNLOAD|CHECKSUM|FAILED)|WORKER_CHANGED|UPGRADE_ROLLBACK_FAILED)$/.test(status))
+      return { error: status, ...meta }
+  }
+  return invalid
 }
 
-module.exports = { validVersion, workerStatus, workerResult }
+module.exports = { validVersion, workerStatus, workerResult, validAgentUid, validDeploymentStep }

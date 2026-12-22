@@ -1,0 +1,212 @@
+# Komari Agent task only. Return a single bounded frame even on a failed step.
+set -eu
+exec 2>/dev/null
+export PATH=/usr/local/bin:/usr/bin:/bin LC_ALL=C
+umask 077
+marker='PATCHKIT-@MODE@/1'
+from='@FROM_VERSION@'
+url='@DEFAULT_PREFIX@@ASSET_PATH@'
+base=/opt/komari/patchkit
+dir=$base
+uid=
+tmp=
+helper_tmp=
+policy_tmp=
+policy_added=
+scripts_added=
+backup=
+migrating=
+migrated=
+code=DEPLOY_FAILED
+step=PLATFORM
+fail() { code=$1; exit 1; }
+abort() {
+    trap - EXIT
+    trap '' HUP INT TERM
+    set +e
+    if [ -n "$backup" ]; then
+        if [ ! -f "$backup" ] || [ -L "$backup" ]; then
+            code=UPGRADE_ROLLBACK_FAILED
+        elif [ "$backup" -ef "$target" ]; then
+            rm -f -- "$backup" || code=UPGRADE_ROLLBACK_FAILED
+        elif mv -Tf -- "$backup" "$target"; then
+            code=UPGRADE_ROLLED_BACK
+        else
+            code=UPGRADE_ROLLBACK_FAILED
+        fi
+    elif [ -n "$migrated" ]; then
+        # The previous root-owned Worker never moved. Re-enable the fallback.
+        if rm -f -- "$target"; then code=UPGRADE_ROLLED_BACK; else code=UPGRADE_ROLLBACK_FAILED; fi
+    fi
+    for file in "$tmp" "$helper_tmp" "$policy_tmp" "$policy_added"; do
+        [ -z "$file" ] || rm -f -- "$file"
+    done
+    [ -z "$scripts_added" ] || rmdir -- "$scripts_added"
+    if [ -n "$uid" ]; then
+        printf '%s %s %s %s\n' "$marker" "$code" "$uid" "$step"
+    else
+        printf '%s %s\n' "$marker" "$code"
+    fi
+    exit 1
+}
+trap abort EXIT
+trap 'exit 1' HUP INT TERM
+needs_directory() {
+    trap - EXIT HUP INT TERM
+    printf '%s SETUP_REQUIRED %s\n' "$marker" "$uid"
+    exit 0
+}
+trusted() {
+    [ ! -L "$1" ] || fail DEPLOY_PERMISSION
+    attrs=$(stat -c '%u:%a' "$1") || fail DEPLOY_PERMISSION
+    [ "${attrs%:*}" = "$2" ] && [ "$((0${attrs#*:} & 022))" = 0 ] || fail DEPLOY_PERMISSION
+}
+
+uid=$(/usr/bin/id -u)
+[ "$(uname -s):$(uname -m)" = Linux:x86_64 ] || fail DEPLOY_UNSUPPORTED
+if [ -n "$from" ]; then
+    [ "$from" != '@VERSION@' ] && printf '%s\n' "$from" '@VERSION@' | sort -V -C || fail WORKER_CHANGED
+fi
+step=DIRECTORY
+for parent in /opt /opt/komari "$base"; do
+    [ ! -L "$parent" ] || fail DEPLOY_PERMISSION
+    if [ ! -e "$parent" ]; then
+        [ "$uid" = 0 ] || needs_directory
+        [ -z "$from" ] || fail WORKER_CHANGED
+        mkdir -m 0755 "$parent" || fail DEPLOY_PERMISSION
+    fi
+    [ -d "$parent" ] || fail DEPLOY_PERMISSION
+    trusted "$parent" 0
+done
+if [ "$uid" != 0 ]; then
+    # Only the Agent's dedicated directory is writable by its account.
+    # Do not try sudo, write to a parent, or run a downloaded helper.
+    dir="$base/agents/$uid"
+    for parent in "$base/agents" "$dir"; do
+        [ ! -L "$parent" ] || fail DEPLOY_PERMISSION
+        [ -e "$parent" ] || needs_directory
+        [ -d "$parent" ] || fail DEPLOY_PERMISSION
+        if [ "$parent" = "$dir" ]; then
+            [ "$(stat -c '%u:%a' "$dir")" = "$uid:700" ] || needs_directory
+            [ -r "$dir" ] && [ -w "$dir" ] && [ -x "$dir" ] || needs_directory
+        else
+            trusted "$parent" 0
+        fi
+    done
+fi
+
+step=LOCK
+exec 9<"$dir"
+flock -n 9 || fail DEPLOY_FAILED
+target="$dir/patchkit"
+previous="$dir/.patchkit.previous"
+step=CURRENT
+[ ! -e "$previous" ] && [ ! -L "$previous" ] || fail UPGRADE_ROLLBACK_FAILED
+current_path=$target
+current_owner=$uid
+if [ "$uid" != 0 ] && [ ! -e "$target" ] && [ ! -L "$target" ] && [ -e "$base/patchkit" ]; then
+    current_path=$base/patchkit
+    current_owner=0
+    migrating=yes
+fi
+check_current() {
+    [ -z "$migrating" ] || { [ ! -e "$target" ] && [ ! -L "$target" ]; } || fail WORKER_CHANGED
+    [ ! -L "$current_path" ] || fail DEPLOY_PERMISSION
+    if [ -e "$current_path" ]; then
+        [ -f "$current_path" ] || fail DEPLOY_PERMISSION
+        trusted "$current_path" "$current_owner"
+        if [ -z "$from" ] && [ ! -x "$current_path" ]; then
+            printf '%s  %s\n' '@DIGEST@' "$current_path" | sha256sum -c --status - || fail WORKER_CHANGED
+            return
+        fi
+        current=$(timeout -k 1 5 "$current_path" --version) || fail WORKER_CHANGED
+        [ "$current" = "${from:-@VERSION@}" ] || fail WORKER_CHANGED
+    else
+        [ -z "$from" ] || fail WORKER_CHANGED
+    fi
+}
+check_current
+download() {
+    curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time "$1" --output "$2" "$3" || fail DEPLOY_DOWNLOAD
+}
+step=HELPER_DOWNLOAD
+helper_tmp=$(mktemp "$dir/.privilege.XXXXXXXX") || fail DEPLOY_PERMISSION
+download 15 "$helper_tmp" "${url%/*}/privilege-helper.sh"
+step=HELPER_CHECKSUM
+printf '%s  %s\n' '@PRIVILEGE_DIGEST@' "$helper_tmp" | sha256sum -c --status - || fail DEPLOY_CHECKSUM
+chmod 0644 "$helper_tmp" || fail DEPLOY_PERMISSION
+mv -Tf -- "$helper_tmp" "$dir/privilege-helper.sh" || fail DEPLOY_PERMISSION
+helper_tmp=
+step=DOWNLOAD
+tmp=$(mktemp "$dir/.patchkit.XXXXXXXX") || fail DEPLOY_PERMISSION
+download 75 "$tmp" "$url"
+step=CHECKSUM
+printf '%s  %s\n' '@DIGEST@' "$tmp" | sha256sum -c --status - || fail DEPLOY_CHECKSUM
+step=VERSION
+chmod 0755 "$tmp" || fail DEPLOY_PERMISSION
+candidate=$(timeout -k 1 5 "$tmp" --version) || fail DEPLOY_FAILED
+[ "$candidate" = '@VERSION@' ] || fail DEPLOY_FAILED
+step=CURRENT
+check_current
+# Stage a versioned, non-executable copy for the administrator. This task
+# never runs the policy script or modifies sudoers.
+if [ "$uid" = 0 ] && [ -x /usr/bin/apt-get ]; then
+    step=POLICY
+    scripts="$dir/scripts"
+    policy="$scripts/apt-policy-v@VERSION@.sh"
+    [ ! -L "$scripts" ] || fail DEPLOY_PERMISSION
+    if [ ! -e "$scripts" ]; then
+        mkdir -m 0755 "$scripts" || fail DEPLOY_PERMISSION
+        scripts_added=$scripts
+    fi
+    [ -d "$scripts" ] || fail DEPLOY_PERMISSION
+    trusted "$scripts" 0
+    if [ -e "$policy" ] || [ -L "$policy" ]; then
+        [ -f "$policy" ] || fail DEPLOY_PERMISSION
+        trusted "$policy" 0
+        printf '%s  %s\n' '@POLICY_DIGEST@' "$policy" | sha256sum -c --status - ||
+            fail DEPLOY_CHECKSUM
+    else
+        policy_tmp=$(mktemp "$scripts/.apt-policy.XXXXXXXX") || fail DEPLOY_PERMISSION
+        cat > "$policy_tmp" <<'PATCHKIT_POLICY' || fail DEPLOY_PERMISSION
+@APT_POLICY@
+PATCHKIT_POLICY
+        printf '%s  %s\n' '@POLICY_DIGEST@' "$policy_tmp" | sha256sum -c --status - ||
+            fail DEPLOY_CHECKSUM
+        chmod 0644 "$policy_tmp" || fail DEPLOY_PERMISSION
+        ln -T -- "$policy_tmp" "$policy" || fail DEPLOY_PERMISSION
+        policy_added=$policy
+        rm -f -- "$policy_tmp" || fail DEPLOY_PERMISSION
+        policy_tmp=
+    fi
+fi
+
+if [ -n "$from" ] && [ -z "$migrating" ]; then
+    step=BACKUP
+    ln -T -- "$target" "$previous" || fail DEPLOY_FAILED
+    backup=$previous
+fi
+step=INSTALL
+mv -Tf -- "$tmp" "$target" || fail DEPLOY_FAILED
+tmp=
+if [ -n "$from" ]; then
+    migrated=$migrating
+    step=DOCTOR
+    report=$(timeout -k 2 95 "$target" doctor) || fail DEPLOY_FAILED
+    case "$report" in
+        *[[:cntrl:]]*) fail DEPLOY_FAILED ;;
+        'PATCHKIT/2 {'*'}') ;;
+        *) fail DEPLOY_FAILED ;;
+    esac
+    for field in '"schema":2' '"collector_version":"@VERSION@"' '"action":"doctor"' '"status":"ok"' '"error":null' '"query":true'; do
+        case "$report" in
+            *"$field,"*|*"$field}"*) ;;
+            *) fail DEPLOY_FAILED ;;
+        esac
+    done
+    trap '' HUP INT TERM
+    step=CLEANUP
+    [ -z "$backup" ] || rm -- "$backup" || fail DEPLOY_FAILED
+fi
+trap - EXIT HUP INT TERM
+printf '%s OK @DIGEST@ %s\n' "$marker" "$uid"

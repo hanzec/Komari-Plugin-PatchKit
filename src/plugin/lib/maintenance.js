@@ -3,9 +3,9 @@
 const { uuid, runId, taskId } = require('./identity')
 const { version } = require('./deployment')
 const { decode } = require('./protocol')
+const { resolveWorker } = require('./permissions')
 
-const WORKER = '/opt/komari/patchkit/patchkit'
-const STATUS = WORKER + ' status'
+const STATUS = resolveWorker + '\n"$worker" status'
 const MAX_EVENTS = 1024
 const operations = ['update', 'upgrade', 'upgrade-package']
 const stages = ['starting', 'downloading', 'installing', 'configuring', 'finished']
@@ -34,11 +34,12 @@ function maintenanceCommand(run) {
     'export PATH=/usr/sbin:/usr/bin:/sbin:/bin',
     'now=$(date +%s)',
     '[ "$now" -ge ' + (expires - 360) + ' ] && [ "$now" -le ' + expires + ' ] || { echo APT_REQUEST_EXPIRED; exit 1; }',
-    '[ "$(' + WORKER + ' --version 2>/dev/null)" = "' + version + '" ] || { echo WORKER_MISMATCH; exit 1; }',
+    resolveWorker,
+    '[ "$("$worker" --version 2>/dev/null)" = "' + version + '" ] || { echo WORKER_MISMATCH; exit 1; }',
     '[ -x /opt/komari/patchkit/apt-maintenance ] || { echo APT_HELPER_UNAVAILABLE; exit 1; }',
-    'PATCHKIT_TASK_ID=' + run.id + ' ' + WORKER + ' ' + action + ' >/dev/null 2>&1',
+    'PATCHKIT_TASK_ID=' + run.id + ' "$worker" ' + action + ' >/dev/null 2>&1',
     'rc=$?',
-    STATUS,
+    '"$worker" status',
     'exit "$rc"',
   ].join('\n')
 }

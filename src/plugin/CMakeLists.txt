@@ -50,24 +50,25 @@ add_custom_command(OUTPUT "${grants}" "${permissions}" "${apt_policy}" "${probe}
             "-DSERVICES=${services}"
             -P "${PROJECT_SOURCE_DIR}/cmake/PermissionScripts.cmake"
     DEPENDS pages/apt-grants.js.in lib/permissions.js.in lib/services.js.in "${script_dir}/apt-policy.sh.in"
-            "${script_dir}/restart-services.sh"
+            "${script_dir}/restart-services.sh" "${script_dir}/worker-path.sh"
             "${script_dir}/apt-maintenance.sh" "${script_dir}/permissions.sh" "${PROJECT_SOURCE_DIR}/cmake/PermissionScripts.cmake"
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" VERBATIM)
 
+set(privilege "${stage}/scripts/privilege-helper.sh")
+list(APPEND admin_files scripts/privilege-helper.sh)
+configure_file("${script_dir}/privilege-helper.sh" "${privilege}" COPYONLY)
 if(PATCHKIT_BUILD_COLLECTOR AND PATCHKIT_STATIC_MUSL)
-    set(setup "${stage}/scripts/patchkit-worker-setup.sh")
-    list(APPEND admin_files scripts/patchkit-worker-setup.sh)
-    set(binary "-DCOLLECTOR=$<TARGET_FILE:patchkit>" "-DSETUP=${setup}")
+    set(binary "-DCOLLECTOR=$<TARGET_FILE:patchkit>")
     set(dependency patchkit)
 endif()
 set(deployment "${stage}/lib/deployment.js")
-add_custom_command(OUTPUT "${deployment}" ${setup}
+add_custom_command(OUTPUT "${deployment}"
     COMMAND "${CMAKE_COMMAND}" ${binary} "-DVERSION=${PROJECT_VERSION}"
             "-DMANIFEST=${CMAKE_CURRENT_SOURCE_DIR}/komari-plugin.json"
-            "-DTEMPLATE=${script_dir}/worker-setup.sh.in" "-DWRAPPER=${script_dir}/worker-admin.sh.in"
+            "-DTEMPLATE=${script_dir}/deploy.sh.in" "-DPRIVILEGE=${privilege}"
             "-DOUTPUT=${deployment}" "-DPOLICY=${apt_policy}"
             -P "${PROJECT_SOURCE_DIR}/cmake/Deployment.cmake"
-    DEPENDS ${dependency} "${apt_policy}" "${script_dir}/worker-setup.sh.in" "${script_dir}/worker-admin.sh.in"
+    DEPENDS ${dependency} "${apt_policy}" "${script_dir}/deploy.sh.in" "${privilege}"
             komari-plugin.json "${PROJECT_SOURCE_DIR}/cmake/Deployment.cmake" VERBATIM)
 
 # Komari expects the manifest at the root. Only include runtime files.
@@ -75,7 +76,7 @@ add_custom_command(OUTPUT "${archive}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${PATCHKIT_DIST}"
     COMMAND "${CMAKE_COMMAND}" -E tar cf "${archive}" --format=zip --mtime=2000-01-01 --
             ${files} lib/deployment.js lib/permissions.js lib/services.js pages/apt-grants.js ${admin_files}
-    DEPENDS ${outputs} "${deployment}" "${grants}" "${permissions}" "${services}" "${probe}" ${setup}
+    DEPENDS ${outputs} "${deployment}" "${grants}" "${permissions}" "${services}" "${probe}" "${privilege}"
     WORKING_DIRECTORY "${stage}" VERBATIM)
 add_custom_target(plugin ALL DEPENDS "${archive}")
 add_dependencies(plugin plugin_typescript)

@@ -129,7 +129,7 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6M7 10l2 2 4-4"/></svg>
             检测版本
           </button>
-          <button type="button" id="deploy" class="deployBtn" title="首次安装或重装同版本的采集器" aria-haspopup="dialog" aria-controls="drawer" disabled>
+          <button type="button" id="deploy" class="deployBtn" title="确认后由 Agent 自动下载并安装采集器，支持同版本重装" aria-haspopup="dialog" aria-controls="drawer" disabled>
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12M7 10l5 5 5-5M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4"/></svg>
             安装采集器
           </button>
@@ -152,6 +152,7 @@
           <option value="error">任务异常</option>
           <option value="permissionError">权限错误</option>
           <option value="permissionWarning">权限警告</option>
+          <option value="needsSetup">采集器目录待授权</option>
           <option value="remoteDisabled">远程执行已禁用</option>
           <option value="uncheckedPermissions">权限未检测</option>
           <option value="stale">采集过期</option>

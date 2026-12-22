@@ -1010,6 +1010,8 @@ dialog::backdrop {
 }
 .workerSetup > span { flex: 1 1 260px }
 .workerSetupInfo, .eventCard .workerSetup { margin-top: 12px }
+.workerSetupInfo code { margin: 6px 0; font-weight: 600 }
+label.workerSetupInfo { flex-wrap: nowrap; cursor: pointer; margin-bottom: 12px }
 
 .aptGrant {
   padding: 0 12px;
@@ -1377,17 +1379,6 @@ dialog::backdrop {
   color: var(--text);
 }
 
-.deployPath {
-  display: inline-block;
-  margin-bottom: 4px;
-  font-weight: 620;
-  color: var(--text);
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: var(--card);
-  border: 1px solid var(--amber-edge);
-}
-
 .schedule {
   padding: 0;
   margin: 0;
@@ -1613,6 +1604,7 @@ dialog::backdrop {
   .grantControls, .grantFormats, .grantIdentity { display: grid; grid-template-columns: minmax(0, 1fr) }
   .grantControls select, .grantControls button, .grantUser { width: 100%; margin: 0; max-width: none }
   .grantCommand[rows="2"] { min-height: 116px }
+  .grantCommand[rows="5"] { min-height: 180px }
 }
 
 @media (max-width: 520px) {

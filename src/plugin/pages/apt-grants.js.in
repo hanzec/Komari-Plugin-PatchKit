@@ -2,17 +2,25 @@
 
 // Only an explicitly entered local account and fixed actions go into the
 // command. In particular, never interpolate a node name or any Agent output.
-function aptGrantCommand({ user, update, upgrade, revoke, standalone = false, installOnly = false }) {
-  if (typeof standalone !== 'boolean' || typeof installOnly !== 'boolean') throw new Error('Invalid mode')
-  if (installOnly) return aptPolicyCommand('install-helper', standalone)
+function aptGrantCommand({ user, update, upgrade, revoke, standalone = false, installOnly = false, releaseFile = false }) {
+  if (typeof standalone !== 'boolean' || typeof installOnly !== 'boolean' || typeof releaseFile !== 'boolean' ||
+      (standalone && releaseFile)) throw new Error('Invalid mode')
+  if (installOnly) return aptPolicyCommand('install-helper', standalone, releaseFile)
   if (typeof user !== 'string' || !/^[a-z_][a-z0-9_-]{0,31}$/.test(user) || user === 'root' ||
       typeof update !== 'boolean' || typeof upgrade !== 'boolean' || typeof revoke !== 'boolean' ||
       (!update && !upgrade)) throw new Error('Invalid APT policy request')
   const actions = [update && 'update', upgrade && 'upgrade'].filter(Boolean).join(' ')
-  return aptPolicyCommand(user + (revoke ? ' revoke ' : ' grant ') + actions, standalone)
+  return aptPolicyCommand(user + (revoke ? ' revoke ' : ' grant ') + actions, standalone, releaseFile)
 }
 
-function aptPolicyCommand(args, standalone) {
+function aptPolicyCommand(args, standalone, releaseFile) {
+  if (releaseFile) {
+    const digest = '@POLICY_DIGEST@'
+    if (!/^[a-f0-9]{64}$/.test(digest)) throw new Error('Missing APT policy digest')
+    // Use the exact copy we verified, even if the download is later replaced.
+    return '(f=$(mktemp /tmp/patchkit.XXXXXXXX) && trap \'rm -f "$f"\' EXIT && cat ./patchkit-apt-policy.sh > "$f" && ' +
+      'echo "' + digest + '  $f" | sha256sum -c - && /usr/bin/sudo /bin/sh "$f" ' + args + ')'
+  }
   if (!standalone) return '/usr/bin/sudo /bin/sh /opt/komari/patchkit/scripts/apt-policy-v@VERSION@.sh ' + args
   const policy = "@policy@"
   return "/usr/bin/sudo /bin/sh -s -- " + args + " <<'PATCHKIT_POLICY'\n" + policy.trimEnd() + '\nPATCHKIT_POLICY'

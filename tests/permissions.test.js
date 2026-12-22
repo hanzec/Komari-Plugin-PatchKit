@@ -25,14 +25,44 @@ test('APT setup emits only selected operations on the versioned policy for a loc
   assert.equal(generate({ ...both, upgrade: false }), policy + 'komari-agent grant update')
   assert.equal(generate({ ...both, update: false, revoke: true }), policy + 'komari-agent revoke upgrade')
   assert.equal(generate({ installOnly: true }), policy + 'install-helper')
+  const digest = require('node:crypto').createHash('sha256')
+    .update(fs.readFileSync(path.join(plugin, 'scripts/patchkit-apt-policy.sh'))).digest('hex')
+  const local = generate({ ...both, releaseFile: true })
+  assert.ok(!local.includes('\n') && local.includes('./patchkit-apt-policy.sh'))
+  assert.ok(local.includes(digest + '  $f" | sha256sum -c - && /usr/bin/sudo /bin/sh "$f" komari-agent grant update upgrade)'))
+  assert.ok(generate({ installOnly: true, releaseFile: true }).endsWith('"$f" install-helper)'))
   const standalone = generate({ installOnly: true, standalone: true })
   assert.ok(standalone.startsWith("/usr/bin/sudo /bin/sh -s -- install-helper <<'PATCHKIT_POLICY'\n#!/bin/sh\n"))
   assert.ok(standalone.includes('PatchKit helper installed. No sudoers entry added.'))
   assert.ok(standalone.endsWith('\nPATCHKIT_POLICY'))
   for (const user of ['root', '0', '', '-agent', 'a\nb', 'a b', 'a;id', 'a'.repeat(33)])
     assert.throws(() => generate({ ...both, user }))
-  for (const invalid of [{ update: false, upgrade: false }, { revoke: 'false' }, { installOnly: 1 }, { standalone: 1 }])
+  for (const invalid of [{ update: false, upgrade: false }, { revoke: 'false' }, { installOnly: 1 }, { standalone: 1 },
+    { releaseFile: 1 }, { releaseFile: true, standalone: true }])
     assert.throws(() => generate({ ...both, ...invalid }))
+})
+
+test('APT release command verifies a private copy before passing it to sudo', {
+  skip: process.platform !== 'linux',
+}, t => {
+  const generate = require('node:vm').runInNewContext(
+    fs.readFileSync(path.join(plugin, 'pages/apt-grants.js'), 'utf8') + '\naptGrantCommand')
+  const cwd = fs.mkdtempSync('/tmp/patchkit-grant-')
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }))
+  const file = 'patchkit-apt-policy.sh'
+  fs.copyFileSync(path.join(plugin, 'scripts', file), path.join(cwd, file))
+  const command = generate({ installOnly: true, releaseFile: true }).replace('/usr/bin/sudo', 'mock_sudo')
+  assert.ok(!command.includes('/usr/bin/sudo'))
+  const run = () => spawnSync('/bin/sh', ['-c',
+    'mock_sudo() { test "$1" = /bin/sh && test "$3" = install-helper && cmp "$2" ./patchkit-apt-policy.sh && echo verified; }; ' +
+    command], { cwd, encoding: 'utf8', timeout: 5000 })
+  const ok = run()
+  assert.equal(ok.status, 0)
+  assert.match(ok.stdout, /verified/)
+  fs.appendFileSync(path.join(cwd, file), '# changed')
+  const bad = run()
+  assert.notEqual(bad.status, 0)
+  assert.doesNotMatch(bad.stdout, /verified/)
 })
 
 test('APT setup rejects invalid input before changing files and keeps diagnostics off stdout', {

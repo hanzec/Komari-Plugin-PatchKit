@@ -4,6 +4,9 @@
 // stdin and diagnostics isolated, and never invoke apt or the helper.
 const permissionCommand = "(\nexec </dev/null 2>/dev/null\nset -- --agent\n@probe@\n)"
 
+// Keep local path diagnostics out of the Agent's combined output stream.
+const resolveWorker = "{\n@workerPath@\n} 2>/dev/null"
+
 const unknownPermissions = Object.freeze({
   uid: null, remote: 'unknown', apt_update: 'unknown', apt_upgrade: 'unknown',
 })
@@ -54,4 +57,4 @@ function permissionReport(permissions, checked_at) {
   return { ...permissions, checked_at, error, warning }
 }
 
-module.exports = { permissionCommand, permissionResult, validPermissions, permissionReport, disabledPermissions }
+module.exports = { permissionCommand, permissionResult, validPermissions, permissionReport, disabledPermissions, resolveWorker }

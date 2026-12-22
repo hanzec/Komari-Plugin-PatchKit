@@ -6,30 +6,31 @@ const { store } = require('./store')
 const { parse, MIN_OUTPUT_KIB, MAX_OUTPUT_KIB, DEFAULT_OUTPUT_KIB } = require('./protocol')
 const deployment = require('./deployment')
 const { workerPrefix, workerCommand, setupCommands } = require('./download')
-const { workerStatus, workerResult } = require('./worker')
-const { permissionCommand, permissionResult, permissionReport, disabledPermissions } = require('./permissions')
+const { workerStatus, workerResult, validAgentUid } = require('./worker')
+const { permissionCommand, permissionResult, permissionReport, disabledPermissions, resolveWorker } = require('./permissions')
 const { serviceCommand, splitServices } = require('./services')
 const apt = require('./maintenance')
 
-const COMMANDS = {
+const LEGACY_COMMANDS = {
   scan: '/opt/komari/patchkit/patchkit scan',
   doctor: '/opt/komari/patchkit/patchkit doctor',
+  version: '/opt/komari/patchkit/patchkit --version',
 }
 
 function commandFor(run, e) {
   if (run.action === 'maintenance') return apt.maintenanceCommand(run)
   if (run.action === 'deploy') return workerCommand(run.workerDownloadPrefix)
   if (run.action === 'upgrade') return workerCommand(run.workerDownloadPrefix, e.worker_from)
-  if (run.action === 'version') return '/opt/komari/patchkit/patchkit --version'
+  if (run.action === 'version') return resolveWorker + '\n"$worker" --version'
   if (run.action === 'permissions') return permissionCommand
-  const command = COMMANDS[run.action]
-  // Runs saved by the previous plugin used the unprefixed command. Preserve
-  // their exact identity when polling. Older collectors ignore this variable.
-  if (run.maxOutputKiB === undefined) return command
+  // Jobs predating the probes used a fixed path and no saved command hash.
+  if (run.maxOutputKiB === undefined) return LEGACY_COMMANDS[run.action]
   const size = run.maxOutputKiB
   if (!Number.isInteger(size) || size < MIN_OUTPUT_KIB || size > MAX_OUTPUT_KIB) fail(400, 'INVALID_REQUEST')
-  const prefix = run.checkPermissions ? permissionCommand + '\n' : run.checkServices ? serviceCommand + '\n' : ''
-  return prefix + 'PATCHKIT_MAX_OUTPUT_KIB=' + size + ' ' + command
+  const limit = 'PATCHKIT_MAX_OUTPUT_KIB=' + size + ' '
+  if (!run.checkPermissions && !run.checkServices) return limit + LEGACY_COMMANDS[run.action]
+  const probe = run.checkPermissions ? permissionCommand : serviceCommand
+  return probe + '\n' + resolveWorker + '\n' + limit + (run.action === 'scan' ? '"$worker" scan' : '"$worker" doctor')
 }
 
 const HOUR = 3600000
@@ -43,6 +44,7 @@ function matchesCommand(run, e, command) {
   // Only use stored hashes for comparison, never execute text read from storage.
   if (typeof command !== 'string') return false
   if (e.command_hash) return commandHash(command) === e.command_hash
+  if (run.action === 'version') return command === LEGACY_COMMANDS.version
   if (run.action === 'upgrade' && run.worker_target !== deployment.version) return false
   return command === commandFor(run, e)
 }
@@ -112,6 +114,8 @@ function entry(run, e) {
     worker_from: e.worker_from || null,
     worker_target: run.worker_target || null,
     worker_version: e.worker_version || null,
+    ...(e.agent_uid !== undefined ? { agent_uid: e.agent_uid } : {}),
+    ...(e.deployment_step ? { deployment_step: e.deployment_step } : {}),
     ...(e.setup_required ? { setup_required: true } : {}),
     permissions: permissionsFor(e),
     restart_services: servicesFor(e),
@@ -241,6 +245,8 @@ function engine(server, root, clock) {
       worker_target: run.worker_target,
       worker_version: e.worker_version,
       setup_required: e.setup_required,
+      agent_uid: e.agent_uid,
+      deployment_step: e.deployment_step,
       operation: run.maintenance?.operation,
       package: run.maintenance?.package,
     })
@@ -257,6 +263,8 @@ function engine(server, root, clock) {
     } catch (err) {
       Object.assign(e, previous)
       if (setupRequired) delete e.setup_required
+      delete e.agent_uid
+      delete e.deployment_step
       throw err
     }
     const lock = locks.get(e.uuid)
@@ -429,11 +437,12 @@ function engine(server, root, clock) {
     const command = commandFor(run, e)
     if (e.command_hash && !matchesCommand(run, e, command))
       return finish(run, e, 'failed', run.action === 'maintenance' ? 'TASK_MISMATCH' : 'DEPLOY_UNAVAILABLE')
-    if (run.checkPermissions || run.checkServices || run.action === 'permissions') e.command_hash = commandHash(command)
+    if (run.checkPermissions || run.checkServices || run.action === 'permissions' || run.action === 'version')
+      e.command_hash = commandHash(command)
     e.status = 'sending'
     e.started = now()
-    // Upgrade includes the 75 s download, bounded version probes and a 90 s doctor.
-    e.deadline = e.started + (run.action === 'maintenance' ? HOUR : run.action === 'upgrade' ? 210000 : 120000)
+    // Upgrade includes both downloads (15 + 75 s), bounded version probes and a 90 s doctor.
+    e.deadline = e.started + (run.action === 'maintenance' ? HOUR : run.action === 'upgrade' ? 230000 : 120000)
     try {
       db.save(run)
     } catch (err) {
@@ -539,6 +548,8 @@ function engine(server, root, clock) {
     }
     if (writesWorker(run.action) || run.action === 'version') {
       const result = workerResult(run, e, row)
+      if (result.agent_uid !== undefined) e.agent_uid = result.agent_uid
+      if (result.deployment_step) e.deployment_step = result.deployment_step
       if (result.setup_required) return finish(run, e, 'skipped', null, true)
       if (result.version) e.worker_version = result.version
       return finish(run, e, result.error ? 'failed' : 'success', result.error)
@@ -717,8 +728,8 @@ function engine(server, root, clock) {
       if (!deployment.digest || run.worker_target !== deployment.version || run.digest !== deployment.digest)
         fail(409, 'WORKER_SETUP_EXPIRED')
       const script = commandFor(run, e)
-      if (commandHash(script) !== e.command_hash) fail(409, 'WORKER_SETUP_EXPIRED')
-      return { run_id: id, ...setupCommands(run.workerDownloadPrefix, run.action === 'upgrade' ? e.worker_from : undefined) }
+      if (!validAgentUid(e.agent_uid) || commandHash(script) !== e.command_hash) fail(409, 'WORKER_SETUP_EXPIRED')
+      return { run_id: id, ...setupCommands(run.workerDownloadPrefix, e.agent_uid, e.setup_required === true) }
     },
     logs(uuid, id) {
       const run = runs.get(id)

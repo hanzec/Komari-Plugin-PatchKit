@@ -43,14 +43,16 @@ for (const revoke of [false, true]) for (const mask of [1,2,3]) {
   commands.push(grant({user:'patchkitprobe', update:!!(mask & 1), upgrade:!!(mask & 2), revoke}))
 }
 const fallback = grant({user:'patchkitprobe', update:true, upgrade:false, revoke:false, standalone:true})
+const release = grant({user:'patchkitprobe', update:true, upgrade:false, revoke:false, releaseFile:true})
 const policy = fallback.split('\\n').slice(1,-1).join('\\n')
 require('node:assert').ok(exported(deployment).command.includes('\\n'+policy+'\\nPATCHKIT_POLICY\\n'))
-process.stdout.write(JSON.stringify([commands, fallback, policy, exported(probe).permissionCommand, grant({installOnly:true})]))
+process.stdout.write(JSON.stringify([commands, fallback, policy, exported(probe), grant({installOnly:true}), release]))
 """
     inputs = json.dumps([s.decode() for s in (script, deployment, probe)]).encode()
-    commands, fallback, policy, probe, install_only = json.loads(subprocess.check_output(["node", "-e", js], input=inputs))
+    commands, fallback, policy, probe, install_only, release = json.loads(
+        subprocess.check_output(["node", "-e", js], input=inputs))
     check(POLICY.read_bytes() == (policy + "\n").encode(), "Release policy differs from the plugin's embedded script")
-    return commands, fallback, probe, install_only
+    return commands, fallback, probe["permissionCommand"], install_only, release, probe["resolveWorker"]
 
 
 def main():
@@ -109,7 +111,7 @@ for n in 1 2 3 4 5 6 7 8 9 10; do
     package pkfixture-extra-$n 2
 done
 """)
-        commands, fallback, probe, install_only = generated_commands()
+        commands, fallback, probe, install_only, release, resolve = generated_commands()
         grant_index, grant_upgrades, grant_both, revoke_index, revoke_upgrades, revoke_both = commands
         docker("cp", POLICY, node + ":/run/policy.sh")
         run("install", "-D", "-o", "root", "-g", "root", "-m", "0644", "/run/policy.sh", POLICY_PATH)
@@ -223,6 +225,53 @@ printf 'Package: pkfixture-a\\nPin: version 1\\nPin-Priority: 1100\\n' > /etc/ap
         configure(revoke_both, "RULE_UNCHANGED", "RULE_UNCHANGED")
         policy("update", False)
         run("visudo", "-cq")
+
+        # Migrate a non-root Agent without changing the root-owned Worker.
+        uid = run("id", "-u", ACCOUNT)
+        private = f"{INSTALL_DIR}/agents/{uid}"
+        binary = private + "/patchkit"
+        resolve_path = resolve + '\nprintf %s "$worker"'
+        run("mkdir", INSTALL_DIR + "/agents")
+        run("install", "-d", "-o", ACCOUNT, "-m", "0700", private)
+        check(run("sh", "-ec", resolve_path, user=ACCOUNT) == REMOTE, "Empty grant hid the old Worker")
+        run("ln", "-s", REMOTE, binary, user=ACCOUNT)
+        run("sh", "-ec", resolve_path, user=ACCOUNT, code=126)
+        configure(fallback, "ACCOUNT", "WORKER", error="PATH_SYMLINK")
+        run("unlink", binary, user=ACCOUNT)
+        run("sh", "-ec", f'echo "#!/bin/sh" > {binary}; echo "touch /run/executed" >> {binary}; chmod 700 {binary}',
+            user=ACCOUNT)
+        check(run("sh", "-ec", resolve_path) == REMOTE, "Root selected an Agent-owned Worker")
+        check(run("sh", "-ec", resolve_path, user=ACCOUNT) == binary, "Agent ignored its private Worker")
+        run("chmod", "0755", private, user=ACCOUNT)
+        run("sh", "-ec", resolve_path, user=ACCOUNT, code=126)
+        configure(fallback, "ACCOUNT", "WORKER", error="PATH_MODE")
+        run("chmod", "0700", private, user=ACCOUNT)
+        run("mv", REMOTE, "/run/shared-worker")
+        run("sh", "-ec", resolve + '\n"$worker" --version', code=126)
+        run("ln", "-s", binary, REMOTE)
+        run("sh", "-ec", resolve + '\n"$worker" --version', code=126)
+        run("unlink", REMOTE)
+        # No preinstalled APT policy or helper is needed for private-only nodes.
+        run("rm", HELPER)
+        run("mv", POLICY_PATH, "/patchkit-apt-policy.sh")
+        run("sh", "-ec", release)
+        run("test", "!", "-e", "/run/executed")
+        policy("update", True)
+        policy("upgrade", False)
+        run("sudo", "-n", "-k", "-l", "-u", "root", "--", binary, "update", user=ACCOUNT, code=1)
+        run("cp", "/run/shared-worker", binary, user=ACCOUNT)
+        check(json.loads(run("sh", "-ec", resolve + '\n"$worker" status', user=ACCOUNT)) == done,
+              "Private Worker did not read the root helper's status")
+        run("sh", "-ec", resolve + '\n"$worker" update', user=ACCOUNT)
+        private_status = json.loads(run("sh", "-ec", resolve + '\n"$worker" status', user=ACCOUNT))
+        check(private_status["action"] == "update" and private_status["status"] == "success",
+              "Private Worker could not use its separately granted index refresh")
+        run(binary, "upgrade", user=ACCOUNT, code=1)
+        run("mv", "/patchkit-apt-policy.sh", POLICY_PATH)
+        configure(revoke_index, "REVOKE")
+        policy("update", False)
+        print("Private-only Worker grant, path isolation and account-specific resolution passed", flush=True)
+
         foreign = f"/etc/sudoers.d/komari-patchkit-{ACCOUNT}-upgrade"
         run("sh", "-ec", f"echo '# existing policy' > {foreign}; chmod 0440 {foreign}")
         run("rm", HELPER)

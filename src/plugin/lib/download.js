@@ -1,7 +1,7 @@
 'use strict'
 
 const deployment = require('./deployment')
-const { workerStatus } = require('./worker')
+const { workerStatus, validAgentUid } = require('./worker')
 
 // The Agent runs the command as root and Komari records it in task history.
 // Accept an HTTPS directory, never shell syntax, credentials or query strings.
@@ -41,23 +41,21 @@ function workerCommand(prefix, from) {
   return command.replace(deployment.defaultPrefix, prefix)
 }
 
-// The release script is independently pinned. Never pipe a network response
-// into an administrator shell, including when the operator selects a mirror.
-function setupCommands(prefix, from) {
-  if (!prefix || !validStoredPrefix(prefix) || !/^[a-f0-9]{64}$/.test(deployment.setupDigest))
+// Privilege Helper never downloads or deploys the Worker. Verify a private
+// copy, including when the source file is in an Agent-writable directory.
+function setupCommands(prefix, uid, grant = false) {
+  if (typeof grant !== 'boolean' || (grant && uid === 0) || !validAgentUid(uid) || !prefix || !validStoredPrefix(prefix) || !/^[a-f0-9]{64}$/.test(deployment.privilegeDigest))
     throw new Error('DEPLOY_UNAVAILABLE')
-  if (from !== undefined && workerStatus(from) !== 'outdated') throw new Error('WORKER_CHANGED')
-  const file = 'patchkit-worker-setup.sh'
-  const mirror = prefix !== deployment.defaultPrefix
-  const args = from ? ' --from ' + from : ''
-  const url = (mirror ? '$p' : prefix) + '/v' + deployment.version + '/' + file
-  const check = target => 'echo "' + deployment.setupDigest + '  ' + target + '" | sha256sum -c -'
-  // A subshell limits the lifetime of both the temporary file and the trap.
-  const command = '(' + (mirror ? "p='" + prefix + "'; " : '') +
-    'f=$(mktemp) && trap \'rm -f "$f"\' EXIT && curl -qfSL --proto =https --max-time 90 "' +
-    url + '" -o "$f" && ' + check('$f') + ' && /bin/sh "$f"' + args + (mirror ? ' --prefix "$p"' : '') + ')'
-  const local_command = check(file) + ' && /bin/sh ./' + file + args + (mirror ? " --prefix '" + prefix + "'" : '')
-  return { command, local_command }
+  const file = 'privilege-helper.sh'
+  const url = prefix + '/v' + deployment.version + '/' + file
+  const action = grant ? 'grant' : 'check'
+  const verified = source => '(f=$(mktemp /tmp/patchkit.XXXXXXXX) && trap \'rm -f "$f"\' EXIT && ' +
+    source + ' && echo "' + deployment.privilegeDigest + '  $f" | sha256sum -c - && /bin/sh "$f" ' + action + ' ' + uid + ')'
+  return {
+    agent_uid: uid,
+    command: verified('curl -qfSL --proto =https --max-time 90 "' + url + '" -o "$f"'),
+    local_command: verified('cat ./' + file + ' > "$f"'),
+  }
 }
 
 module.exports = { workerPrefix, validStoredPrefix, workerCommand, setupCommands }
