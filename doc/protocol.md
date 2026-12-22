@@ -1,6 +1,6 @@
 # PatchKit v1 内部接口
 
-本文描述 v0.1.3。已发布的 v0.1.2 没有 `permissions` 动作、权限报告和 APT 维护命令。两版沿用相同的 HTTP 前缀和采集器查询格式，支持的版本号见[采集器协议](#采集器协议)。
+本文描述 v0.1.4。此版本增加普通账号的采集器配置流程，沿用 v0.1.3 的 HTTP 前缀、采集器查询格式和 APT 维护命令，支持的版本号见[采集器协议](#采集器协议)。
 
 同源前缀为 `/api/patchkit/v1`。所有请求都要求 Komari 用户会话、admin 角色、用户 UUID 和实时节点范围。1.7.0 用户管理员拥有全局节点权限。访客返回 401，非管理员、Agent、API Key 或越界访问返回 403。服务端仅从当前清单投影 UUID、名称、分组及在线状态，已被移除的节点不会出现在接口中。
 
@@ -17,6 +17,7 @@
 | GET | `/runs/:id` | 返回 `run_id`、范围内的 `entries`，含动作、来源、任务 ID、时间、状态和错误码 |
 | POST | `/maintenance` | 单节点操作，见[APT 任务进度查询](#apt-任务进度查询)。HTTP 202 返回 `run_id` |
 | GET | `/nodes/:uuid/logs` | 必填 `run_id`，返回 `{run_id,events,truncated}`，仅支持该节点的维护批次 |
+| GET | `/nodes/:uuid/worker-setup` | 必填 `run_id`，返回 `{run_id,command}`，仅支持该节点待配置的安装或升级批次 |
 | POST | `/schedule` | `{"nodes":["<uuid>"],"enabled":true}` 启用，false 停用，返回 `{"ok":true}`，只影响指定节点 |
 
 POST 必须使用 `application/json`，头 `X-PatchKit-CSRF` 使用当前用户从 /nodes 获得的令牌。令牌有效期一小时，重载后失效。校验浏览器 Origin 和 Fetch Metadata，核对可用的 Referer。每次接收 1–100 个不重复的规范小写 UUID（维护接口限 1 个），宿主限制请求体 8192 字节。错误以 `{"error":"CODE"}` 返回，宿主提前拒绝的请求可能使用其他格式。没有 plans、apply 等路由。
@@ -50,7 +51,7 @@ POST 必须使用 `application/json`，头 `X-PatchKit-CSRF` 使用当前用户�
 
 ## 节点本地 APT 维护
 
-v0.1.3 的 [APT 授权界面](deployment.md#配置和撤销-apt-授权)在浏览器本地生成命令，由节点管理员通过 SSH 审核并执行。「单行命令」调用 `/opt/komari/patchkit/apt-policy-v0.1.3.sh`，「完整脚本」通过标准输入提供同一份[管理脚本](../src/plugin/apt-policy.sh.in)。授权和撤销参数为指定账号、`grant` 或 `revoke`，以及 `update`、`upgrade` 两项中的一项或两项。单独传入 `install-helper` 时只安装助手，不修改 sudoers。插件不会提交账号或远程修改 sudoers。管理员通过独立的 `POST /maintenance` 接口确认系统维护。`POST /upgrades` 仅升级 PatchKit 采集器。
+v0.1.4 的 [APT 授权界面](deployment.md#配置和撤销-apt-授权)在浏览器本地生成命令，由节点管理员通过 SSH 审核并执行。「单行命令」调用 `/opt/komari/patchkit/apt-policy-v0.1.4.sh`，「完整脚本」通过标准输入提供同一份[管理脚本](../src/plugin/apt-policy.sh.in)。授权和撤销参数为指定账号、`grant` 或 `revoke`，以及 `update`、`upgrade` 两项中的一项或两项。单独传入 `install-helper` 时只安装助手，不修改 sudoers。插件不会提交账号或远程修改 sudoers。管理员通过独立的 `POST /maintenance` 接口确认系统维护。`POST /upgrades` 仅升级 PatchKit 采集器。
 
 [采集器 CLI](../src/collector/cli.cpp) 接受三种[本地维护命令](deployment.md#apt-维护命令)，以 `/usr/bin/sudo -n -k -u root -- /opt/komari/patchkit/apt-maintenance` 调用[维护助手](../src/plugin/apt-maintenance.sh)。助手只接收一个固定动作参数。
 
@@ -101,9 +102,13 @@ v0.1.3 的 [APT 授权界面](deployment.md#配置和撤销-apt-授权)在浏览
 
 服务端创建安装或升级批次时保存下载前缀、目标版本和二进制 SHA-256，按节点保存固定命令的 SHA-256。重载后可用原摘要核对已下发任务。尚在排队的命令若因构建变化而无法重建，返回 `DEPLOY_UNAVAILABLE`。早期批次没有命令摘要时仍比较完整命令。Linux x86-64 节点上的 root Agent 通过 `admin:exec` 收到部署命令，使用 `flock` 锁定安装目录，使用 `curl` 和 GNU Coreutils 下载并校验固定版本的文件。只有 SHA-256 与完整构建内嵌的值一致且版本匹配时，才原子替换 `/opt/komari/patchkit/patchkit`。
 
+若 Agent 的有效 UID 非零，部署脚本在写文件、下载或提权前退出，退出码为 0，单行回包为 `PATCHKIT-DEPLOY/1 SETUP_REQUIRED` 或 `PATCHKIT-UPGRADE/1 SETUP_REQUIRED`。服务端将该项保存为 `status="skipped"`、`setup_required=true`、`error=null` 和 `worker_version=null`。页面单独显示「待配置采集器」。服务端保留已知版本和快照，对此次升级目标暂停自动重试。旧记录无需新增字段，不能从旧的 `DEPLOY_PERMISSION` 推断 Agent 身份。
+
+管理员通过 `GET /nodes/:uuid/worker-setup?run_id=…` 取得一条多行 SSH 命令。服务端核对管理员会话和当前节点范围，仅按内置脚本和已保存的批次参数重建命令，并校验目标版本、文件摘要与原任务命令摘要。节点在范围内但没有对应待配置记录时返回 404。构建或脚本不匹配时返回 409 和 `WORKER_SETUP_EXPIRED`，需重新提交批次。此接口不会派发任务。管理员在节点执行后，另行检测版本和自检以确认结果。
+
 musl 全静态构建会将配套采集器的 SHA-256 写入插件。单独编译插件或使用系统 GLib 的动态开发构建时，插件缺少校验值，安装请求返回 HTTP 503 和 `DEPLOY_UNAVAILABLE`。下载地址不可达或缺少相应文件时，节点返回 `DEPLOY_DOWNLOAD`。校验值不一致时返回 `DEPLOY_CHECKSUM`，原文件保留。
 
-v0.1.3 远程安装或升级时，若节点的 `/usr/bin/apt-get` 可执行，还会在采集器目录写入归 root 所有的 `apt-policy-v0.1.3.sh`。已存在的同名脚本也须通过所有者、权限和 SHA-256 校验。部署不执行授权，不自动安装 `apt-maintenance` 或修改 sudoers。
+v0.1.4 远程安装或升级时，若节点的 `/usr/bin/apt-get` 可执行，还会在采集器目录写入归 root 所有的 `apt-policy-v0.1.4.sh`。已存在的同名脚本也须通过所有者、权限和 SHA-256 校验。部署不执行授权，不自动安装 `apt-maintenance` 或修改 sudoers。
 
 提交成功仅表示已创建批次。通过 `GET /api/patchkit/v1/runs/:id` 查看各节点结果。安装任务成功时退出码为 0，回包为 `PATCHKIT-DEPLOY/1 OK <sha256>`，校验值须与该批次一致。安装不生成查询快照，完成后需另外发起 `doctor` 验证 PackageKit。`deploy` 是插件任务动作，采集器的 PackageKit 查询命令为 `doctor` 和 `scan`，`status` 另用独立的 JSON 格式。
 
@@ -126,18 +131,18 @@ v0.1.3 远程安装或升级时，若节点的 `/usr/bin/apt-get` 可执行，�
 
 ## 采集器协议
 
-采集器执行 `doctor` 或 `scan` 时，在标准输出写入协议头、一个空格、单行 UTF-8 JSON 和一个 LF，成功退出 0，失败退出非零值。协议头的版本号必须与 JSON 的 `schema` 相同。v0.1.3 插件接受以下组合。
+采集器执行 `doctor` 或 `scan` 时，在标准输出写入协议头、一个空格、单行 UTF-8 JSON 和一个 LF，成功退出 0，失败退出非零值。协议头的版本号必须与 JSON 的 `schema` 相同。v0.1.4 插件接受以下组合。
 
 | 协议头 | `schema` | `collector_version` | 包记录 |
 | --- | ---: | --- | --- |
-| `PATCHKIT/2` | 2 | `0.1.2`、`0.1.3` | 精简字段 |
+| `PATCHKIT/2` | 2 | `0.1.2`、`0.1.3`、`0.1.4` | 精简字段 |
 | `PATCHKIT/1` | 1 | `0.1.0`、`0.1.1`、早期预览版 `0.1.2` | 完整字段 |
 
-v0.1.2 正式版插件接受上表中除 `0.1.3` 外的组合。v0.1.3 采集器只输出 `PATCHKIT/2`，插件会拒绝标为 `PATCHKIT/1` 的 `0.1.3` 数据。请先更新插件，再按[节点部署说明](deployment.md)替换采集器。
+v0.1.2 和 v0.1.3 正式版插件只接受表中不高于各自版本号的组合。v0.1.4 采集器只输出 `PATCHKIT/2`，插件会拒绝标为 `PATCHKIT/1` 的 `0.1.4` 数据。请先更新插件，再按[节点部署说明](deployment.md)替换采集器。
 
 ### JSON 文档与样例
 
-[JSON Schema](result.schema.json) 定义了协议头之后的 JSON 对象。下表保留了 v0.1.2 的历史样例。v0.1.3 继续使用相同的 v2 字段，`collector_version` 为 `0.1.3`。样例为便于阅读保留了缩进。实际传输时使用单行 JSON，前面加对应的协议头和空格，结尾加 LF。
+[JSON Schema](result.schema.json) 定义了协议头之后的 JSON 对象。下表保留了 v0.1.2 的历史样例。v0.1.3 和 v0.1.4 继续使用相同的 v2 字段，`collector_version` 分别为 `0.1.3` 和 `0.1.4`。样例为便于阅读保留了缩进。实际传输时使用单行 JSON，前面加对应的协议头和空格，结尾加 LF。
 
 | 场景 | `PATCHKIT/2` | `PATCHKIT/1` |
 | --- | --- | --- |
@@ -156,7 +161,7 @@ v0.1.2 正式版插件接受上表中除 `0.1.3` 外的组合。v0.1.3 采集器
 
 ### 回包上限
 
-插件在创建批次时保存 `policy.maxOutputKiB`，默认 4096，范围 64–8192。新批次按以下形式调用采集器。v0.1.3 的手动自检在此之前还会执行权限检测。
+插件在创建批次时保存 `policy.maxOutputKiB`，默认 4096，范围 64–8192。新批次按以下形式调用采集器。从 v0.1.3 起，手动自检在此之前还会执行权限检测。
 
 ```sh
 PATCHKIT_MAX_OUTPUT_KIB=4096 /opt/komari/patchkit/patchkit doctor

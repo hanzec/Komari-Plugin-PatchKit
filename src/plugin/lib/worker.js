@@ -27,6 +27,7 @@ function workerResult(run, e, row) {
   }
   const upgrade = run.action === 'upgrade'
   const marker = upgrade ? 'PATCHKIT-UPGRADE/1 ' : 'PATCHKIT-DEPLOY/1 '
+  if (row.exit_code === 0 && output === marker + 'SETUP_REQUIRED') return { setup_required: true }
   if (row.exit_code === 0 && output === marker + 'OK ' + run.digest) {
     return { version: run.worker_target || deployment.version }
   }

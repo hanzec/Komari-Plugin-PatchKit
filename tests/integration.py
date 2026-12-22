@@ -6,7 +6,8 @@ The release download and the older Worker's --version output are simulated.
 The new Worker and its post-upgrade diagnostic run against the container's
 actual system bus. The v0.1.0 Python reference is built temporarily for
 comparison. A transport check replays a large synthetic response. Two bare
-Ubuntu nodes exercise permission errors without installing the Worker.
+Ubuntu nodes exercise permission errors before an administrator installs
+the Worker for an unprivileged Agent using the plugin's setup command.
 """
 
 import argparse
@@ -209,13 +210,14 @@ class Api:
         self.csrf = result["csrf"]
         return result
 
-    def run(self, action, ids, error=None, *, limit_kib=OUTPUT_KIB):
+    def run(self, action, ids, error=None, *, limit_kib=OUTPUT_KIB, setup_required=False):
         if action in ("deploy", "upgrade"):
             path = "deployments" if action == "deploy" else "upgrades"
             submission = self.request(PREFIX + path, {"nodes": ids, "confirmed": True}, status=202)
         else:
             submission = self.request(PREFIX + "scans", {"action": action, "nodes": ids}, status=202)
         run_id = submission["run_id"]
+        expected = "skipped" if setup_required else ("failed" if error else "success")
 
         def finished():
             entries = self.request(PREFIX + "runs/" + run_id)["entries"]
@@ -225,7 +227,8 @@ class Api:
             for row in entries:
                 check(row["action"] == action and row["run_id"] == run_id and row["task_id"],
                       f"Wrong task identity: {row}")
-                check(row["status"] == ("failed" if error else "success") and row["error"] == error,
+                check(row["status"] == expected and row["error"] == error
+                      and (not setup_required or row.get("setup_required") is True),
                       f"Unexpected {action} result: {row}")
             return entries
 
@@ -237,6 +240,11 @@ class Api:
             task = self.request("admin/task/" + row["task_id"])["data"]
             if action == "deploy":
                 check("PATCHKIT_MAX_OUTPUT_KIB" not in task["command"], "Output limit leaked into deployment")
+                if setup_required:
+                    result, = task["results"]
+                    check(result["client"] == row["uuid"] and result["exit_code"] == 0
+                          and result["result"].strip() == "PATCHKIT-DEPLOY/1 SETUP_REQUIRED",
+                          "Unprivileged Agent did not request administrator setup")
                 continue
             result, = task["results"]
             check(result["client"] == row["uuid"], "Wrong Agent result owner")
@@ -302,18 +310,23 @@ def verify_permissions(node, row, result):
     return rest
 
 
+def stage_release(container, fixtures):
+    docker("cp", fixtures / "curl", container + ":/usr/local/bin/curl")
+    docker("cp", BINARY, container + ":/run/patchkit-release")
+    docker("exec", container, "chmod", "755", "/usr/local/bin/curl")
+    docker("exec", container, "chmod", "644", "/run/patchkit-release")
+    docker("exec", container, "test", "!", "-e", REMOTE)
+
+
 def setup_node(container, command, fixtures):
     print(f"Installing dependencies in {container}", flush=True)
     docker("exec", container, "sh", "-ec", command, timeout=900)
     docker("exec", container, "sh", "-ec",
            "dbus-uuidgen --ensure; mkdir -p /run/dbus; dbus-daemon --system --fork")
-    docker("cp", fixtures / "curl", container + ":/usr/local/bin/curl")
+    stage_release(container, fixtures)
     docker("cp", fixtures / "empty-bus.conf", container + ":/run/empty-bus.conf")
-    docker("cp", BINARY, container + ":/run/patchkit-release")
     docker("cp", fixtures / "reference.pyz", container + ":" + REFERENCE)
-    docker("exec", container, "chmod", "755", "/usr/local/bin/curl")
-    docker("exec", container, "chmod", "644", REFERENCE, "/run/patchkit-release")
-    docker("exec", container, "test", "!", "-e", REMOTE)
+    docker("exec", container, "chmod", "644", REFERENCE)
 
 
 def verify_install(container, digest, expected_urls):
@@ -322,7 +335,7 @@ def verify_install(container, digest, expected_urls):
     modes = docker("exec", container, "stat", "-c", "%u:%g:%a", INSTALL_DIR, REMOTE).splitlines()
     check(modes == ["0:0:755", "0:0:755"], f"{container}: incorrect installation permissions: {modes}")
     files = ["patchkit"]
-    if container.endswith("-apt"):
+    if container.endswith(("-apt", "-unprivileged")):
         setup = f"apt-policy-v{VERSION}.sh"
         files.insert(0, setup)
         check(docker("exec", container, "stat", "-c", "%u:%g:%a", INSTALL_DIR + "/" + setup) == "0:0:644",
@@ -493,7 +506,7 @@ def verify_upgrades(api, containers, digest, fixtures):
     check(initial["workerTargetVersion"] == VERSION and initial["workerUpgradeAvailable"] is True,
           "Worker upgrade target does not match the release")
     snapshots = {n["uuid"]: (n["doctor"], n["latest"]) for n in initial["nodes"]}
-    old_version = "0.1.2"
+    old_version = "0.1.3"
     old = fixtures / "older-worker"
     old.write_bytes(f'#!/bin/sh\n[ "$1" = --version ] && echo {old_version}\n'.encode())
     old_digest = hashlib.sha256(old.read_bytes()).hexdigest()
@@ -626,6 +639,40 @@ def verify_large_response(api, uid, container, fixtures):
     print(f"Agent preserved {len(wire)} bytes, oversize rejected after reload, snapshot retained", flush=True)
 
 
+def verify_worker_setup(api, uid, container, digest, fixtures):
+    stage_release(container, fixtures)
+
+    def sudo_policy():
+        return docker("exec", container, "sh", "-ec", "sha256sum /etc/sudoers /etc/sudoers.d/*")
+
+    before = sudo_policy()
+    run_id, _ = api.run("deploy", [uid], setup_required=True)
+    setup = api.request(PREFIX + f"nodes/{uid}/worker-setup?run_id={run_id}")
+    check(setup["run_id"] == run_id and "sudo /bin/sh" in setup["command"], "Missing Worker setup command")
+    docker("exec", container, "test", "!", "-e", REMOTE)
+    docker("exec", container, "test", "!", "-e", "/run/patchkit-downloads")
+
+    # Preserve the returned heredoc verbatim, including on Windows hosts.
+    script = fixtures / "worker-setup.sh"
+    script.write_bytes(setup["command"].encode("utf-8"))
+    docker("cp", script, container + ":/run/worker-setup.sh")
+    docker("exec", "--user", "0", container, "/bin/sh", "/run/worker-setup.sh")
+    verify_install(container, digest, [MIRROR_URL])
+    # The same command repairs access to a verified copy, even offline.
+    docker("exec", container, "chmod", "0700", INSTALL_DIR)
+    docker("exec", container, "chmod", "0644", REMOTE)
+    docker("exec", container, "/bin/sh", "/run/worker-setup.sh")
+    verify_install(container, digest, [MIRROR_URL])
+    check(sudo_policy() == before, "Worker setup changed the existing sudo policy")
+    docker("exec", "--user", "patchkitprobe", container, "sh", "-ec",
+           f"test ! -w {INSTALL_DIR} && test ! -w {REMOTE}")
+    _, versions = api.run("version", [uid])
+    check(versions[uid] == VERSION, "Unprivileged Agent could not detect the installed Worker version")
+    worker = next(n["worker"] for n in api.nodes()["nodes"] if n["uuid"] == uid)
+    check(worker["version"] == VERSION and worker["status"] == "current", "Worker setup was not reflected in API")
+    print("Administrator setup installed a read-only Worker for the Agent and preserved sudo policy", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--server", required=True, type=Path, help="Komari 1.7.0 Linux amd64 executable")
@@ -706,6 +753,7 @@ def main():
         docker("exec", bare, "visudo", "-c")
         api.run("permissions", [limited], error="APT_PERMISSION_DENIED")
         print("Agent distinguished allowed apt update from denied apt upgrade under real sudo policy", flush=True)
+        verify_worker_setup(api, limited, bare, digest, fixtures)
     print("PASS: Ubuntu 24.04 + Rocky Linux 9, temporary containers and network removed")
 
 

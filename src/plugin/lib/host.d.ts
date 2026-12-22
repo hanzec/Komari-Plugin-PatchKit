@@ -38,6 +38,7 @@ export interface Service {
   enqueue(ids: string[], action: Exclude<Action, 'maintenance'>, user: string, source: 'manual', nodes: Inventory): string
   enqueue(ids: string[], action: 'maintenance', user: string, source: 'manual', nodes: Inventory, request: MaintenanceRequest): string
   logs(uuid: string, runId: string): MaintenanceLogs
+  workerSetup(uuid: string, runId: string): { run_id: string; command: string }
   enqueue(ids: string[], action: 'scan' | 'upgrade', user: string, source: 'schedule', nodes: Inventory): string
   setSchedule(ids: string[], enabled: boolean, user: string): void
   run(id: string): RunEntry[]

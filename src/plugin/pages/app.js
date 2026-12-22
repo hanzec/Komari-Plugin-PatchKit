@@ -49,12 +49,13 @@ const errors = {
   PERMISSION_CHECK_FAILED: '未能确认 Agent 执行权限，请检查节点环境后重试。',
   DEPLOY_UNAVAILABLE: '当前插件缺少配套采集器的构建信息，请使用 GitHub Release 中的插件包。',
   DEPLOY_UNSUPPORTED: '仅支持在 Linux amd64 节点上安装采集器。',
-  DEPLOY_PERMISSION: '请检查 Komari Agent 的 root 权限、安装目录的所有者和写入权限。',
+  DEPLOY_PERMISSION: '请核对执行账号、安装路径的所有者和写入权限，检查目录或文件是否为符号链接。',
   DEPLOY_INVALID_PREFIX: '下载地址无效。请在插件设置中填写有效的 HTTPS 下载目录，或清空「Worker 二进制下载地址前缀」以恢复默认值。',
   DEPLOY_DOWNLOAD: '下载采集器失败，请确认节点已安装 curl，并能访问配置的下载地址和对应版本文件。',
   DEPLOY_CHECKSUM: '采集器未通过 SHA-256 校验，已停止安装。',
   DEPLOY_FAILED: '采集器部署失败，请检查节点架构、目标目录、磁盘空间及是否有其他部署正在运行。',
   WORKER_UNKNOWN: '无法确认采集器版本，请先检测版本并核对安装路径和执行权限。',
+  WORKER_SETUP_EXPIRED: '此批次的配置命令已失效。请重新检测版本，再创建安装或升级采集器任务。',
   WORKER_CURRENT: '采集器已是目标版本，无需升级。',
   WORKER_NEWER: '采集器版本高于目标版本，已跳过降级。',
   WORKER_CHANGED: '节点上的采集器版本与预期不符或无法读取，请重新检测版本后再操作。',
@@ -92,6 +93,8 @@ const aptStages = { starting: '准备中', downloading: '下载', installing: '�
 const afterDeploy = '请勾选安装成功的节点，运行「节点自检」。'
 const autoUpgradeScope = '仅定时扫描成功的节点会自动升级旧版采集器。'
 const remoteDisabled = (e) => e?.error === 'REMOTE_DISABLED' || e?.permissions?.remote === 'disabled'
+const needsSetup = (e) => e?.setup_required === true && e.status === 'skipped' &&
+  !e.error && (e.action === 'deploy' || e.action === 'upgrade')
 const filters = {
   all: () => true,
   error: (n) => !remoteDisabled(n.last) && ['failed', 'unknown', 'timeout'].includes(n.last?.status),
@@ -136,6 +139,7 @@ function renderWorkerBar() {
 
 // Static SVG icon geometry (never interpolate dynamic data into SVG markup).
 const ICONS = {
+  info: [['circle', { cx: '12', cy: '12', r: '9.5' }], ['path', { d: 'M12 11v6M12 7v.2' }]],
   alert: [['path', { d: 'M10 4a2.3 2.3 0 0 1 4 0l8 14a2 2 0 0 1-2 3H4a2 2 0 0 1-2-3ZM12 9v5M12 17v.2' }]],
   checkCircle: [['circle', { cx: '12', cy: '12', r: '9.5' }], ['path', { d: 'm8.5 12 2.4 2.4 4.8-4.8' }]],
   chevronRight: [['path', { d: 'm9 6 6 6-6 6' }]],
@@ -206,7 +210,7 @@ function backendTag(name) {
 }
 function statusTone(e) {
   if (!e || remoteDisabled(e)) return 'neutral'
-  if (running(e)) return 'blue'
+  if (running(e) || needsSetup(e)) return 'blue'
   if (e.status === 'success') return e.permissions?.error ? 'bad' : e.permissions?.warning ? 'warn' : 'good'
   if (e.status === 'skipped') return 'warn'
   return 'bad'
@@ -221,7 +225,7 @@ function badge(e) {
     waiting: action + '中',
     success: action + (e.permissions?.error ? '成功 · 权限错误' : e.permissions?.warning ? '有警告' : '成功'),
     failed: action + '失败',
-    skipped: e.error === 'OFFLINE' ? '离线跳过' : '已跳过',
+    skipped: needsSetup(e) ? '待配置采集器' : e.error === 'OFFLINE' ? '离线跳过' : '已跳过',
     unknown: '状态未知',
     timeout: '等待超时',
   }
@@ -320,6 +324,90 @@ function grantTargets(entries) {
   return targets
 }
 
+function commandPreview() {
+  const output = el('textarea', 'grantCommand')
+  output.readOnly = true
+  output.spellcheck = false
+  output.wrap = 'soft'
+  output.setAttribute('aria-label', '完整命令')
+  const instructions = el('p', '')
+  const lineCount = el('span', 'meta')
+  const feedback = el('span', 'meta')
+  feedback.setAttribute('role', 'status')
+  function selectCommand() {
+    output.focus()
+    output.select()
+    feedback.textContent = '已选中完整命令，请手动复制。'
+  }
+  const copy = button('复制命令', async () => {
+    const command = output.value
+    try {
+      await navigator.clipboard.writeText(command)
+      if (output.value === command) feedback.textContent = '已复制完整命令。'
+    } catch {
+      if (output.value === command) selectCommand()
+    }
+  }, 'primary')
+  const preview = el('div', 'grantPreview',
+    instructions,
+    el('div', 'line', lineCount, button('全选命令', selectCommand, 'link push'), copy),
+    feedback,
+    output
+  )
+  return { preview, output, instructions, lineCount, feedback, copy }
+}
+
+function workerSetup(e) {
+  const view = button('查看命令', () => showWorkerSetup(e, false), 'link')
+  const copy = button('复制配置命令', () => showWorkerSetup(e, true), 'primary')
+  return el('div', 'line workerSetup',
+    el('span', '', 'Agent 以普通账号运行。请由管理员通过 SSH ' + actionNames[e.action] + '。'),
+    el('div', 'line push', view, copy))
+}
+
+async function showWorkerSetup(e, copyNow) {
+  const node = inventory.find((item) => item.uuid === e.uuid)
+  const fromBatch = $('body').dataset.run === e.run_id
+  const back = button(fromBatch ? '返回批次' : '返回节点', () => {
+    if (fromBatch && batch?.id === e.run_id) return showBatch()
+    const latest = inventory.find((item) => item.uuid === e.uuid)
+    if (latest) showNode(latest, 'history')
+    else $('drawer').close()
+  })
+  const status = el('p', 'meta', '正在读取本批次的配置命令…')
+  const { preview, output, instructions, lineCount, copy } = commandPreview()
+  preview.hidden = true
+  drawer('配置采集器', [
+    el('div', 'line', el('bdi', 'name', node?.name || e.uuid), badge(e)),
+    meta(e.uuid), versionDetails(e),
+    el('p', 'notice blue workerSetupInfo', svgIcon('info'),
+      '请由管理员通过 SSH 在目标节点执行。命令将使用本批次的下载地址，校验 SHA-256 和版本号后' +
+      actionNames[e.action] + '，并将文件设为 root:root 0755。普通 Agent 可运行采集器，不会获得目录写入、sudo 或 APT 权限。'),
+    status, preview,
+    el('p', 'workerSetupInfo', '执行成功后，回到节点清单勾选此节点，先点「检测版本」，再运行「节点自检」。')
+  ], { subtitle: '批次 ' + e.run_id, footer: [back] })
+  $('body').scrollTop = 0
+  try {
+    const data = await api('/nodes/' + e.uuid + '/worker-setup?run_id=' + e.run_id)
+    if (!$('drawer').open || !preview.isConnected) return
+    if (data.run_id !== e.run_id || typeof data.command !== 'string' || !data.command.trim())
+      throw new Error('INVALID_RESULT')
+    output.value = data.command
+    const lines = data.command.trimEnd().split('\n').length
+    instructions.textContent = lines > 1
+      ? '请核对目标和脚本内容。将整条多行命令粘贴到管理员终端，务必包含首尾两行。'
+      : '请核对目标和命令内容，再复制到管理员终端。'
+    lineCount.textContent = '共 ' + lines + ' 行'
+    output.rows = lines > 1 ? 12 : 2
+    status.hidden = true
+    preview.hidden = false
+    if (copyNow) copy.click()
+  } catch (err) {
+    status.className = 'notice warn'
+    status.textContent = explain(err.message)
+  }
+}
+
 function aptGrantPanel(targets) {
   const summary = el('summary', '', 'APT 授权命令', el('span', 'meta', '可选'))
   const content = el('div', 'grantContent')
@@ -361,35 +449,7 @@ function aptGrantPanel(targets) {
   const failure = el('p', 'notice bad', '无法生成命令，请刷新页面并确认使用配套的插件包。')
   failure.setAttribute('role', 'alert')
   failure.hidden = true
-  const output = el('textarea', 'grantCommand')
-  output.readOnly = true
-  output.spellcheck = false
-  output.wrap = 'soft'
-  output.setAttribute('aria-label', '完整命令')
-  const instructions = el('p', '')
-  const lineCount = el('span', 'meta')
-  const feedback = el('span', 'meta')
-  feedback.setAttribute('role', 'status')
-  function selectCommand() {
-    output.focus()
-    output.select()
-    feedback.textContent = '已选中完整命令，请手动复制。'
-  }
-  const copy = button('复制命令', async () => {
-    const command = output.value
-    try {
-      await navigator.clipboard.writeText(command)
-      if (output.value === command) feedback.textContent = '已复制完整命令。'
-    } catch {
-      if (output.value === command) selectCommand()
-    }
-  }, 'primary')
-  const preview = el('div', 'grantPreview',
-    instructions,
-    el('div', 'line', lineCount, button('全选命令', selectCommand, 'link push'), copy),
-    feedback,
-    output
-  )
+  const { preview, output, instructions, lineCount, feedback } = commandPreview()
   preview.hidden = true
   function reset() {
     failure.hidden = true
@@ -484,13 +544,14 @@ function setProgressBanner(tone, iconName, text, { spin = false, segments = null
   $('progressText').textContent = text
   const track = $('progressBar')
   if (segments && segments.total > 0) {
-    const { total, good = 0, bad = 0, warn = 0, neutral = 0 } = segments
-    const pending = Math.max(0, total - good - bad - warn - neutral)
+    const { total, good = 0, bad = 0, warn = 0, neutral = 0, setup = 0 } = segments
+    const pending = Math.max(0, total - good - bad - warn - neutral - setup)
     const pieces = [
       ['seg-good', good],
       ['seg-bad', bad],
       ['seg-warn', warn],
       ['seg-neutral', neutral],
+      ['seg-setup', setup],
       ['seg-run', pending],
     ].filter(([, count]) => count > 0)
     track.replaceChildren(
@@ -603,7 +664,8 @@ function nodeRow(n) {
   if (n.worker?.version) worker.append(workerVersion(n.worker))
   worker.append(workerBadge(n.worker))
   if (n.worker?.checked_at) worker.title = '最近确认 ' + date(n.worker.checked_at)
-  if (n.worker?.auto_blocked) worker.append(el('span', 'miniTag bad', '自动升级暂停'))
+  if (n.worker?.auto_blocked)
+    worker.append(el('span', needsSetup(n.last) ? 'miniTag blue' : 'miniTag bad', '自动升级暂停'))
 
   const row = el(
     'tr',
@@ -763,8 +825,9 @@ async function refresh() {
       const denied = successful.filter((e) => e.permissions?.error).length
       const warnings = successful.filter((e) => !e.permissions?.error && e.permissions?.warning).length
       const disabled = entries.filter(remoteDisabled).length
-      const skip = entries.filter((e) => e.status === 'skipped' && !remoteDisabled(e)).length
-      const bad = finished - ok - skip - disabled
+      const setup = entries.filter(needsSetup).length
+      const skip = entries.filter((e) => e.status === 'skipped' && !remoteDisabled(e) && !needsSetup(e)).length
+      const bad = finished - ok - skip - disabled - setup
       const findings = [denied && '权限错误 ' + denied, warnings && '警告 ' + warnings].filter(Boolean)
       current.done = finished === entries.length
       const apt = entries[0]?.maintenance
@@ -782,15 +845,17 @@ async function refresh() {
         bad +
         '，跳过 ' +
         skip +
+        (setup ? '，待配置采集器 ' + setup : '') +
         (disabled ? '，远程禁用 ' + disabled : '') +
-        (current.action === 'deploy' && current.done && ok ? '。' + afterDeploy : '') +
+        (current.done && setup ? '。请点「查看结果」复制配置命令。' : '') +
+        (current.action === 'deploy' && current.done && ok ? (setup ? '' : '。') + afterDeploy : '') +
         (current.done && grantTargets(entries).length ? ' 「查看结果」中可生成 APT 授权命令。' : '')
-      const tone = !current.done ? 'blue' : bad || denied ? 'bad' : skip || warnings ? 'warn' : disabled ? 'neutral' : 'good'
-      const iconName = !current.done ? 'spinner' : tone === 'good' ? 'checkCircle' : 'alert'
+      const tone = !current.done ? 'blue' : bad || denied ? 'bad' : skip || warnings ? 'warn' : setup ? 'blue' : disabled ? 'neutral' : 'good'
+      const iconName = !current.done ? 'spinner' : tone === 'good' ? 'checkCircle' : tone === 'blue' ? 'info' : 'alert'
       setProgressBanner(tone, iconName, summaryText, {
         spin: !current.done,
         segments: !current.done && current.action === 'maintenance' ? null :
-          { total: entries.length, good: ok - denied - warnings, bad: bad + denied, warn: skip + warnings, neutral: disabled },
+          { total: entries.length, good: ok - denied - warnings, bad: bad + denied, warn: skip + warnings, neutral: disabled, setup },
       })
       $('results').hidden = false
       $('results').textContent = current.done ? '查看结果' : '查看进度'
@@ -958,9 +1023,9 @@ function showDeployment(action) {
   drawer(
     actionNames[action],
     [
-      el('p', 'deployLead', 'Komari Agent 将从以下地址下载 Linux amd64 采集器 v' + targetVersion + '。'),
+      el('p', 'deployLead', '本批次使用以下地址下载 Linux amd64 采集器 v' + targetVersion + '。'),
       el('div', 'urlBox', el('code', '', url)),
-      el('p', 'deployLead', '校验 SHA-256 和版本号后，Agent 会以 root 权限将采集器写入以下路径。'),
+      el('p', 'deployLead', 'root 身份的 Agent 可直接部署。普通账号的 Agent 会返回「待配置采集器」，请在「查看结果」中复制命令，由节点管理员通过 SSH 执行。两种方式都会校验 SHA-256 和版本号，再写入以下路径。'),
       el(
         'div',
         'notice warn',
@@ -977,7 +1042,7 @@ function showDeployment(action) {
       el('p', 'meta deployLead', upgrading
         ? '自检需要节点的系统 D-Bus 和 PackageKit 服务。升级不会修改 Komari Agent 或系统软件包。'
         : '查询更新需要节点提供系统 D-Bus 和 PackageKit 服务。安装后请运行「节点自检」。'),
-      el('p', 'meta deployLead', '在 APT 节点上，Agent 还会将归 root 所有的管理员授权脚本 apt-policy-v' +
+      el('p', 'meta deployLead', '在 APT 节点上，部署时还会将归 root 所有的管理员授权脚本 apt-policy-v' +
         targetVersion + '.sh 放在采集器目录中。安装和升级不会执行这个脚本或自动授权。'),
       ...(skipped ? [el('p', 'notice blue', '已排除 ' + skipped + ' 台' +
         (upgrading ? '未标记为待升级的节点。' : '已知版本与目标不同的节点。'))] : []),
@@ -1236,6 +1301,7 @@ function events(entries, history) {
       )
     )
     if (e.action === 'upgrade' || e.worker_version || e.worker_target) event.append(versionDetails(e))
+    if (needsSetup(e) && (!history || openedNode?.last?.run_id !== e.run_id)) event.append(workerSetup(e))
     if (e.error && e.error !== e.permissions?.error)
       event.append(el('div', remoteDisabled(e) ? 'eventError neutral' : 'eventError bad', explain(e.error)))
     if (e.permissions) event.append(permissionDetails(e.permissions))
@@ -1383,12 +1449,15 @@ function showNode(n, preferred) {
       ...(n.worker?.checked_at ? [meta('最近检测 ' + date(n.worker.checked_at))] : [])
     )
   )
-  if (n.worker?.auto_blocked) {
+  if (n.worker?.auto_blocked && needsSetup(n.last)) {
+    status.append(meta('自动升级已暂停。管理员配置完成后，请检测版本并运行节点自检。'))
+  } else if (n.worker?.auto_blocked) {
     status.append(el('p', 'notice warn', '此节点已暂停自动升级。请查看升级记录并重新检测版本，确认仍为旧版后可手动升级。'))
   }
   if (n.last) {
     status.append(el('div', 'line', badge(n.last), meta(date(n.last.finished_at || n.last.created_at))))
   }
+  if (needsSetup(n.last)) status.append(workerSetup(n.last))
   if (n.last?.error && n.last.error !== n.permissions?.error) {
     const tone = remoteDisabled(n.last) ? 'neutral' : 'bad'
     status.append(el('div', 'notice ' + tone, el('span', 'noticeIcon', svgIcon('alert')), el('span', '', explain(n.last.error))))

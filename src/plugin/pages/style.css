@@ -485,6 +485,7 @@ select.is-active {
 .seg-bad { background: var(--red-dot) }
 .seg-warn { background: var(--amber-dot) }
 .seg-neutral { background: var(--muted) }
+.seg-setup { background: var(--blue-dot) }
 .seg-run { background: var(--blue-dot); opacity: .7 }
 
 /* ── Main Panel ── */
@@ -968,6 +969,17 @@ dialog::backdrop {
 .permissionDetails .capCard { padding: 8px 10px }
 .permissionDetails .notice { margin: 0; padding: 7px 10px }
 .eventCard .permissionDetails { margin-top: 10px }
+
+.workerSetup {
+  padding: 10px 12px;
+  background: var(--blue-bg);
+  border: 1px solid var(--blue-edge);
+  border-radius: var(--r-md);
+  color: var(--text-2);
+  font-size: 13px;
+}
+.workerSetup > span { flex: 1 1 260px }
+.workerSetupInfo, .eventCard .workerSetup { margin-top: 12px }
 
 .aptGrant {
   padding: 0 12px;

@@ -34,6 +34,10 @@ function validRun(run, id) {
     run.entries.every(
       (e) =>
         uuid(e.uuid) &&
+        (e.setup_required === undefined || (e.setup_required === true && e.status === 'skipped' &&
+          e.error === null && taskId(e.task_id) && !!e.command_hash && validVersion(run.worker_target) &&
+          run.workerDownloadPrefix !== undefined && (run.action === 'deploy' ||
+            (run.action === 'upgrade' && workerStatus(e.worker_from, run.worker_target) === 'outdated')))) &&
         (run.action === 'maintenance' || (e.maintenance === undefined && e.events === undefined)) &&
         (e.remoteExecuted === undefined || e.remoteExecuted === true) &&
         (e.permissions === undefined || (['doctor', 'permissions'].includes(run.action) &&

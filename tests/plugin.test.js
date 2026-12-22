@@ -9,7 +9,7 @@ const { engine } = require(path.join(plugin, 'lib/engine'))
 const { routes } = require(path.join(plugin, 'lib/api'))
 const deployment = require(path.join(plugin, 'lib/deployment'))
 const { workerPrefix, workerCommand } = require(path.join(plugin, 'lib/download'))
-const { validVersion, workerStatus } = require(path.join(plugin, 'lib/worker'))
+const { validVersion, workerStatus, workerResult } = require(path.join(plugin, 'lib/worker'))
 const { permissionCommand } = require(path.join(plugin, 'lib/permissions'))
 const maintenance = require(path.join(plugin, 'lib/maintenance'))
 const defaultPrefix = 'https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download'
@@ -63,7 +63,7 @@ function harness(t) {
         assert.equal(params.wait_seconds, 0)
         assert.equal(params.clients.length, 1)
         if (params.command.includes('PATCHKIT-UPGRADE/1')) {
-          assert.ok([defaultPrefix, mirror].some(prefix => ['0.1.0', '0.1.1', '0.1.2'].some(from =>
+          assert.ok([defaultPrefix, mirror].some(prefix => ['0.1.0', '0.1.1', '0.1.2', '0.1.3'].some(from =>
             params.command === workerCommand(prefix, from))))
         } else if (params.command.startsWith('export PATH=') && params.command.includes('PATCHKIT_TASK_ID=')) {
           assert.match(params.command, /\nPATCHKIT_TASK_ID=\d{16} \/opt\/komari\/patchkit\/patchkit (upgrade|update( [a-z0-9.+-]+)?) >\/dev\/null 2>&1\n/)
@@ -486,7 +486,7 @@ test('Worker version detection is read-only, numeric and independent of PackageK
     assert.throws(() => workerCommand(defaultPrefix, invalid), /WORKER_CHANGED/)
   }
   for (const [answer, status] of [
-    ['0.1.1', 'outdated'], ['0.1.2', 'outdated'], [deployment.version, 'current'], ['0.1.10', 'newer'],
+    ['0.1.1', 'outdated'], ['0.1.2', 'outdated'], ['0.1.3', 'outdated'], [deployment.version, 'current'], ['0.1.10', 'newer'],
   ]) {
     const id = await h.start({ nodes: [A], action: 'version' })
     const task = h.tasks.at(-1)
@@ -874,6 +874,93 @@ test('queued and in-flight downloads pin the approved source across reloads',
     await h.request('/deployments', { nodes: [A], confirmed: true })
     await h.tick()
     assert.equal(h.tasks[2].command, deployment.command)
+  })
+
+test('only an explicit non-root deployment result requests manual setup', () => {
+  const result = (action, result, exit_code) => workerResult({ action }, {}, { result, exit_code })
+  for (const action of ['deploy', 'upgrade']) {
+    const prefix = action === 'deploy' ? 'PATCHKIT-DEPLOY/1 ' : 'PATCHKIT-UPGRADE/1 '
+    assert.deepEqual(result(action, prefix + 'SETUP_REQUIRED\n', 0), { setup_required: true })
+    assert.deepEqual(result(action, prefix + 'DEPLOY_PERMISSION', 1), { error: 'DEPLOY_PERMISSION' })
+    for (const [message, code] of [['SETUP_REQUIRED', 1], ['SETUP_REQUIRED sudo id', 0], ['DEPLOY_PERMISSION', 0]]) {
+      assert.deepEqual(result(action, prefix + message, code), { error: 'DEPLOY_FAILED' })
+    }
+  }
+})
+
+test('manual Worker setup is scoped, pinned across reloads, and never treats skipped work as installed',
+  { skip: !deployment.digest }, async (t) => {
+    const h = harness(t)
+    h.config.workerDownloadPrefix = mirror
+    await h.request('/nodes')
+    const { run_id } = await h.request('/deployments', upgrade)
+    const lookup = (id = A, query = { run_id }, identity = principal) =>
+      h.request('/nodes/' + id + '/worker-setup', undefined, identity, {}, query)
+    await h.tick()
+    assert.equal((await lookup()).status, 404)
+    h.complete(h.tasks[0], 'PATCHKIT-DEPLOY/1 SETUP_REQUIRED\n')
+    await h.tick(2500)
+    h.config.workerDownloadPrefix = defaultPrefix
+    h.reload()
+    const row = h.svc.run(run_id)[0]
+    assert.equal(row.status, 'skipped')
+    assert.equal(row.setup_required, true)
+    assert.equal(row.error, null)
+    assert.equal(row.worker_version, null)
+    assert.equal(h.svc.describe(h.nodes[A]).worker.status, 'unknown')
+    assert.equal(h.svc.describe(h.nodes[A]).last.setup_required, true)
+    assert.equal(h.svc.history(A)[0].setup_required, true)
+    assert.equal((await lookup(A, { run_id }, { ...principal, roles: [] })).status, 403)
+    assert.equal((await lookup(USER)).status, 403)
+    assert.equal((await lookup(B)).status, 404)
+    assert.equal((await lookup(A, { run_id, command: 'id' })).status, 400)
+    assert.equal((await lookup(A, { run_id: '../' })).status, 400)
+    const setup = await lookup()
+    assert.equal(setup.status, 200)
+    assert.equal(setup.run_id, run_id)
+    assert.ok(setup.command.includes(h.tasks[0].command))
+    assert.ok(setup.command.includes(mirror + deployment.assetPath))
+    assert.ok(setup.command.includes(deployment.digest))
+    assert.ok(!setup.command.includes(defaultPrefix))
+    assert.equal(h.tasks.length, 1)
+    const original = deployment.command
+    try {
+      deployment.command += '\n# changed'
+      assert.equal((await lookup()).status, 409)
+    } finally {
+      deployment.command = original
+    }
+    await h.request('/nodes')
+    const second = await h.request('/deployments', upgrade)
+    await h.tick()
+    h.complete(h.tasks[1], 'PATCHKIT-DEPLOY/1 DEPLOY_PERMISSION', 1)
+    await h.tick(2500)
+    assert.equal(h.svc.run(second.run_id)[0].status, 'failed')
+    assert.equal((await lookup(A, { run_id: second.run_id })).status, 404)
+  })
+
+test('manual upgrade setup preserves the installed version and pauses automated retries',
+  { skip: !deployment.digest }, async (t) => {
+    const h = harness(t)
+    await h.start()
+    h.complete(h.tasks[0], { ...previousScan, collector_version: '0.1.3' })
+    await h.tick(2500)
+    const { run_id } = await h.request('/upgrades', upgrade)
+    await h.tick()
+    h.complete(h.tasks[1], 'PATCHKIT-UPGRADE/1 SETUP_REQUIRED')
+    await h.tick(2500)
+    h.reload()
+    await h.request('/nodes')
+    const state = h.svc.describe(h.nodes[A])
+    assert.equal(state.last.setup_required, true)
+    assert.equal(state.worker.version, '0.1.3')
+    assert.equal(state.worker.auto_blocked, true)
+    const { command } = await h.request('/nodes/' + A + '/worker-setup', undefined, principal, {}, { run_id })
+    assert.ok(command.includes(workerCommand(defaultPrefix, '0.1.3')))
+    await h.start({ ...body, action: 'version' })
+    h.complete(h.tasks.at(-1), deployment.version)
+    await h.tick(2500)
+    assert.equal(h.svc.describe(h.nodes[A]).worker.auto_blocked, false)
   })
 
 test('deploy shares the node lock, survives reload and never creates a scan snapshot',

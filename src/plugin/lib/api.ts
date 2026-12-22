@@ -130,11 +130,16 @@ export function routes(server: KomariServer, service: Service): void {
     })
   )
 
-  route('/nodes/:uuid/logs', 'GET',
-    ({ id, query }) => {
-      valid(typeof query.run_id === 'string' && runId(query.run_id) && Object.keys(query).length === 1)
-      return { uuid: id, run_id: query.run_id }
-    },
+  function nodeRun({ id, query }: RawRequest) {
+    valid(typeof query.run_id === 'string' && runId(query.run_id) && Object.keys(query).length === 1)
+    return { uuid: id, run_id: query.run_id }
+  }
+
+  route('/nodes/:uuid/worker-setup', 'GET', nodeRun,
+    (_, input) => service.workerSetup(input.uuid, input.run_id)
+  )
+
+  route('/nodes/:uuid/logs', 'GET', nodeRun,
     (_, input) => service.logs(input.uuid, input.run_id)
   )
 

@@ -107,6 +107,7 @@ function entry(run, e) {
     worker_from: e.worker_from || null,
     worker_target: run.worker_target || null,
     worker_version: e.worker_version || null,
+    ...(e.setup_required ? { setup_required: true } : {}),
     permissions: permissionsFor(e),
     ...(run.action === 'maintenance' ? {
       operation: run.maintenance.operation, package: run.maintenance.package || null, maintenance: e.maintenance || null,
@@ -191,7 +192,7 @@ function engine(server, root, clock) {
     return workers.get(id)
   }
   function recordWorker(run, e) {
-    if (e.status === 'skipped') return
+    if (e.status === 'skipped' && !e.setup_required) return
     const uncertain = e.status === 'timeout' || e.status === 'unknown'
     const lost = e.error === 'WORKER_CHANGED' || e.error === 'UPGRADE_ROLLBACK_FAILED' ||
       e.error === 'START_FAILED' || (run.action === 'version' && e.status === 'failed' && e.error !== 'REMOTE_DISABLED') ||
@@ -233,20 +234,23 @@ function engine(server, root, clock) {
       worker_from: e.worker_from,
       worker_target: run.worker_target,
       worker_version: e.worker_version,
+      setup_required: e.setup_required,
       operation: run.maintenance?.operation,
       package: run.maintenance?.package,
     })
   }
-  function finish(run, e, status, error) {
+  function finish(run, e, status, error, setupRequired = false) {
     // Keep a failed commit retryable. A "sending" record must never
     // become pending again if the dispatch may have reached the host.
     const previous = { status: e.status, error: e.error, finished: e.finished }
     Object.assign(e, { status, error: error || null, finished: now() })
+    if (setupRequired) e.setup_required = true
     try {
       recordWorker(run, e)
       db.save(run)
     } catch (err) {
       Object.assign(e, previous)
+      if (setupRequired) delete e.setup_required
       throw err
     }
     const lock = locks.get(e.uuid)
@@ -528,6 +532,7 @@ function engine(server, root, clock) {
     }
     if (writesWorker(run.action) || run.action === 'version') {
       const result = workerResult(run, e, row)
+      if (result.setup_required) return finish(run, e, 'skipped', null, true)
       if (result.version) e.worker_version = result.version
       return finish(run, e, result.error ? 'failed' : 'success', result.error)
     }
@@ -688,6 +693,27 @@ function engine(server, root, clock) {
     },
     history(id) {
       return (history.get(id) || []).map((p) => entry(p.run, p.e))
+    },
+    workerSetup(uuid, id) {
+      const run = runs.get(id)
+      const e = run?.entries.find((item) => item.uuid === uuid)
+      if (!e?.setup_required || !writesWorker(run.action)) fail(404, 'NOT_FOUND')
+      // Rebuild from this plugin's trusted template only. Never copy command
+      // text from an Agent, an HTTP request or a stored task result.
+      if (!deployment.digest || run.worker_target !== deployment.version || run.digest !== deployment.digest)
+        fail(409, 'WORKER_SETUP_EXPIRED')
+      const script = commandFor(run, e)
+      if (commandHash(script) !== e.command_hash) fail(409, 'WORKER_SETUP_EXPIRED')
+      // Root SSH sessions also work on minimal hosts without sudo.
+      const command = [
+        '(',
+        '  if [ "$(/usr/bin/id -u)" = 0 ]; then exec /bin/sh -s -- setup-worker; fi',
+        '  exec /usr/bin/sudo /bin/sh -s -- setup-worker',
+        ") <<'PATCHKIT_WORKER'",
+        script,
+        'PATCHKIT_WORKER',
+      ].join('\n')
+      return { run_id: id, command }
     },
     logs(uuid, id) {
       const run = runs.get(id)
