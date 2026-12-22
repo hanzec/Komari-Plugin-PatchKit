@@ -41,4 +41,23 @@ function workerCommand(prefix, from) {
   return command.replace(deployment.defaultPrefix, prefix)
 }
 
-module.exports = { workerPrefix, validStoredPrefix, workerCommand }
+// The release script is independently pinned. Never pipe a network response
+// into an administrator shell, including when the operator selects a mirror.
+function setupCommands(prefix, from) {
+  if (!prefix || !validStoredPrefix(prefix) || !/^[a-f0-9]{64}$/.test(deployment.setupDigest))
+    throw new Error('DEPLOY_UNAVAILABLE')
+  if (from !== undefined && workerStatus(from) !== 'outdated') throw new Error('WORKER_CHANGED')
+  const file = 'patchkit-worker-setup.sh'
+  const mirror = prefix !== deployment.defaultPrefix
+  const args = from ? ' --from ' + from : ''
+  const url = (mirror ? '$p' : prefix) + '/v' + deployment.version + '/' + file
+  const check = target => 'echo "' + deployment.setupDigest + '  ' + target + '" | sha256sum -c -'
+  // A subshell limits the lifetime of both the temporary file and the trap.
+  const command = '(' + (mirror ? "p='" + prefix + "'; " : '') +
+    'f=$(mktemp) && trap \'rm -f "$f"\' EXIT && curl -qfSL --proto =https --max-time 90 "' +
+    url + '" -o "$f" && ' + check('$f') + ' && /bin/sh "$f"' + args + (mirror ? ' --prefix "$p"' : '') + ')'
+  const local_command = check(file) + ' && /bin/sh ./' + file + args + (mirror ? " --prefix '" + prefix + "'" : '')
+  return { command, local_command }
+}
+
+module.exports = { workerPrefix, validStoredPrefix, workerCommand, setupCommands }

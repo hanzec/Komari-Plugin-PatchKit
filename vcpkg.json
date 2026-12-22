@@ -1,6 +1,6 @@
 {
   "name": "komari-patchkit",
-  "version-semver": "0.1.4",
+  "version-semver": "0.1.5",
   "builtin-baseline": "dc8d75cfc3281b8e2a4ed8ee4163c891190df932",
   "dependencies": ["cli11", "nlohmann-json", "packagekit-glib2", "spdlog"],
   "features": {

@@ -2,6 +2,8 @@
 
 本版以单个 Komari Server 1.7.0 调度实例为基线。Agent 1.7.0 运行在目标 Linux 系统上。容器内 Agent 默认只能查看容器自身，不要为此自动挂载宿主机 D-Bus。
 
+v0.1.5 提供[权限检测、采集器配置和 APT 授权三个独立脚本](#独立脚本和日志)。在节点终端执行时，可以根据每步日志和错误码定位问题。
+
 v0.1.4 支持[以普通账号运行的 Agent](#普通账号的-agent)。安装或升级时，管理员可从插件页面复制 SSH 配置命令。Agent 无需获得 root 权限或采集器目录的写入权限。
 
 v0.1.3 新增[执行权限检测](#执行权限检测)、[APT 维护命令](#apt-维护命令)和[授权界面](#配置和撤销-apt-授权)。只需盘点更新时，可跳过 APT 授权。安装采集器、自检和定时扫描都不会自动授予权限或升级系统软件包。
@@ -12,6 +14,7 @@ v0.1.3 新增[执行权限检测](#执行权限检测)、[APT 维护命令](#apt
 
 | 版本 | 采集器自身的运行依赖 | 安装方式 |
 | --- | --- | --- |
+| [v0.1.5](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.5) | 全静态采集器。只读权限检测可在安装前运行 | 支持独立脚本、插件远程部署和手动安装 |
 | [v0.1.4](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.4) | 全静态采集器。可选的 APT 维护需要 sudo、维护助手和 APT 工具 | root Agent 可直接部署，普通账号由节点管理员执行配置命令 |
 | [v0.1.3](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.3) | 采集器保持全静态链接。可选的 APT 维护命令还需要节点上的 sudo、维护助手和 APT 工具 | root Agent 可直接部署，普通账号需手动部署 |
 | [v0.1.2 正式版](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.2) | musl 全静态构建，无需动态加载器或节点上的 GLib、GObject、GIO 共享库 | 通过 GitHub Releases 或 HTTPS 镜像远程安装、升级，也可手动部署 |
@@ -39,16 +42,76 @@ dnf install PackageKit dbus
 
 安装目标为 `/opt/komari/patchkit/patchkit`。首次部署建议先选一台测试机。已有旧版采集器时，请先更新服务端插件，再按[升级与回滚](#升级与回滚)操作。
 
-下载 v0.1.4 的 [komari-plugin-patchkit.zip](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.4/komari-plugin-patchkit.zip) 和 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.4/SHA256SUMS)。核对 ZIP 的 SHA-256 后，在 Komari 后台「插件管理」上传并启用该 ZIP。节点能访问 GitHub Releases 时，直接[通过 Komari 远程安装](#通过-komari-远程安装)即可。
+下载 v0.1.5 的 [komari-plugin-patchkit.zip](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.5/komari-plugin-patchkit.zip) 和 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.5/SHA256SUMS)。核对 ZIP 的 SHA-256 后，在 Komari 后台「插件管理」上传并启用该 ZIP。节点能访问 GitHub Releases 时，直接[通过 Komari 远程安装](#通过-komari-远程安装)即可。
+
+### 独立脚本和日志
+
+从 [v0.1.5 Release](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.5) 下载所需脚本及同版 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.5/SHA256SUMS)。也可从已校验的完整插件 ZIP 的 `scripts/` 目录提取同名文件。仓库中的 `.sh.in` 是构建模板，部署时使用发布附件。
+
+| 需要做的事 | 脚本 | 执行身份 |
+| --- | --- | --- |
+| 核对 UID、sudo 策略与 APT 权限 | [patchkit-permissions.sh](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.5/patchkit-permissions.sh) | Agent 实际运行账号 |
+| 安装、升级采集器或修复同版文件权限 | [patchkit-worker-setup.sh](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.5/patchkit-worker-setup.sh) | 节点管理员 |
+| 安装助手、授予或撤销 APT 权限 | [patchkit-apt-policy.sh](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.5/patchkit-apt-policy.sh) | 节点管理员 |
+
+**校验下载。** 在脚本和 `SHA256SUMS` 所在目录执行。下面以采集器配置脚本为例，校验其他脚本时替换文件名。确认显示 `OK` 后才执行。校验失败时重新核对来源和版本。
+
+```sh
+file=patchkit-worker-setup.sh
+awk -v name="$file" '$2 == name' SHA256SUMS | sha256sum -c -
+```
+
+**检查权限。** 在 Agent 实际运行账号的终端执行，避免用管理员身份代测。无需安装采集器。脚本只查询权限，不执行 APT 操作。
+
+```sh
+sh ./patchkit-permissions.sh
+```
+
+标准输出以 `PATCHKIT-PERMISSIONS/1` 开头。非 DNF 节点缺少 APT、普通账号缺少 sudo 或明确拒绝授权时，脚本报错并返回非零退出码。以 root 运行、权限无法确认或仅匹配原生 APT 规则时显示 `[WARN]`。DNF 节点的 APT 检测不适用。各字段见[执行权限检测](#执行权限检测)。
+
+**安装或修复采集器。** 在 Linux x86-64 节点的管理员终端执行。登录 root 时可省略 `sudo`，其他账号直接运行配置脚本会尝试通过 sudo 获取管理员权限。脚本默认从本项目 GitHub Release 下载采集器并校验内置摘要。若节点已有摘要一致的文件，可离线修复执行权限。首次安装或重装同版时不传 `--from`。
+
+```sh
+sudo /bin/sh ./patchkit-worker-setup.sh
+```
+
+**升级已有采集器。** 先在页面检测版本。参数 `--from` 填写节点当前的版本号，省略开头的 `v`。例如从 v0.1.4 升级到本版，脚本会核对原版本并在升级后自检，失败时尝试回滚。
+
+```sh
+sudo /bin/sh ./patchkit-worker-setup.sh --from 0.1.4
+```
+
+**使用镜像。** 在上述任一命令末尾追加 `--prefix https://mirror.example.com/patchkit`，用实际的 [HTTPS 镜像目录](#配置下载镜像)替换示例。使用两个参数时先写 `--from`，再写 `--prefix`。脚本会自行追加版本目录和文件名。
+
+成功后在页面点 **检测版本 → 节点自检**。只读查询无需继续授权。
+
+**按需配置 APT。** 以下命令只授予索引刷新权限，执行前请将 `komari-agent` 换成[实际运行账号](#配置和撤销-apt-授权)。将 `grant` 改为 `revoke` 可单独撤销。
+
+```sh
+sudo /bin/sh ./patchkit-apt-policy.sh komari-agent grant update
+```
+
+**定位失败步骤。** 脚本将各步进度和诊断信息写入标准错误。查看 `[PatchKit][INFO][步骤]` 的执行顺序，再按第一条 `[PatchKit][ERROR][错误码]` 后的说明排查。若触发回滚，同时核对恢复结果。标准输出保留协议结果或完成摘要。要留存终端日志，可在执行时将标准错误重定向到当前账号可写的文件。
+
+```sh
+rc=0
+sh ./patchkit-permissions.sh 2>patchkit-permissions.log || rc=$?
+cat patchkit-permissions.log
+printf 'exit=%s\n' "$rc"
+```
+
+出现 `[PatchKit][ERROR][RULE_CONFLICT]` 时，先核对提示中的现有规则。脚本会保留冲突文件，若前一步新增过其他规则，还需查看后续回滚结果。更多情况见[错误码](#错误码)。
+
+这些日志留在执行脚本的终端或指定文件中，不会自动上传到 Komari。Agent 的远程检测和部署回包仍为单行。通过页面查看 APT 维护任务的进度时，见[跟踪进度与查看日志](#跟踪进度与查看日志)。
 
 ### 配置下载镜像
 
-镜像为可选配置。v0.1.4 插件默认从 GitHub Releases 下载 [patchkit-linux-amd64](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.4/patchkit-linux-amd64)。若节点无法访问 GitHub，可按以下步骤改用 HTTPS 镜像。
+镜像为可选配置。v0.1.5 插件默认从 GitHub Releases 下载 [patchkit-linux-amd64](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.5/patchkit-linux-amd64)。若节点无法访问 GitHub，可按以下步骤改用 HTTPS 镜像。
 
-1. 将上述采集器原样放在镜像的版本目录下。例如让节点能下载 `https://mirror.example.com/patchkit/v0.1.4/patchkit-linux-amd64`。若自行构建，请使用同一次[完整构建](../README.md#构建插件和采集器)的插件 ZIP 和采集器。
+1. 将采集器 `patchkit-linux-amd64` 和[配置脚本 `patchkit-worker-setup.sh`](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.5/patchkit-worker-setup.sh) 原样放到同一版本目录，例如 `https://mirror.example.com/patchkit/v0.1.5/`。若自行构建，请使用同一次[完整构建](../README.md#构建插件和采集器)的插件 ZIP、采集器和脚本。
 2. 进入 **插件设置 → Komari PatchKit → 采集器安装与升级**，在 **Worker 二进制下载地址前缀** 中填入 `https://mirror.example.com/patchkit`，点「保存并重载」。
 
-前缀留空恢复默认值 `https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download`。插件去掉末尾斜杠，自动追加 `/v{版本号}/patchkit-linux-amd64`。修改前缀只影响新建批次，已排队和执行中的任务仍使用提交时的地址。
+前缀留空恢复默认值 `https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download`。插件去掉末尾斜杠，自动追加 `/v{版本号}/` 和文件名。修改前缀只影响新建批次，已排队和执行中的任务仍使用提交时的地址。
 
 前缀最多 2048 个字符，支持 HTTPS 主机、可选端口和目录。目录可用英文字母、数字及 `._~+:/-`，不能含独立的 `.` 或 `..` 路径段。请勿填写凭据、查询参数或片段，完整地址会进入 Komari 任务记录。节点必须信任镜像证书，重定向也必须使用 HTTPS。
 
@@ -60,17 +123,17 @@ dnf install PackageKit dbus
 
 1. 确认插件已经上传并启用，进入「插件设置 → Komari PatchKit → 打开补丁管理」。
 2. 勾选目标节点，点「安装采集器」。核对节点和安装路径。自 v0.1.2 起仅允许首次安装或同版重装，确认下载地址指向对应版本的 GitHub 附件或镜像文件后点「确认安装」。
-3. 插件通过 `admin:exec` 下发[固定安装脚本](../src/plugin/deploy.sh.in)。root Agent 直接部署，普通账号的 Agent 显示[待配置采集器](#普通账号的-agent)。节点比对 `patchkit-linux-amd64` 的 SHA-256 和插件内置摘要，再执行 `--version` 核对版本。两项检查通过后才在目标目录原子替换可执行文件。安装不会修改系统软件包、PackageKit、Agent 或 sudo 策略。
+3. 插件通过 `admin:exec` 下发[固定安装脚本](../scripts/worker-setup.sh.in)。root Agent 直接部署，普通账号的 Agent 显示[待配置采集器](#普通账号的-agent)。节点比对 `patchkit-linux-amd64` 的 SHA-256 和插件内置摘要，再执行 `--version` 核对版本。两项检查通过后才在目标目录原子替换可执行文件。安装不会修改系统软件包、PackageKit、Agent 或 sudo 策略。
 4. 在任务记录中逐台确认结果。勾选安装成功的节点，点「节点自检」，通过后点「检查更新」。安装任务本身不验证后端查询能力。
 
-v0.1.4 在有 `/usr/bin/apt-get` 的节点上远程安装或升级时，还会写入归 root 所有的 `/opt/komari/patchkit/apt-policy-v0.1.4.sh`。这个[授权管理脚本](#配置和撤销-apt-授权)的默认权限为 `0644`，不会自动运行。管理员在节点上执行授权命令时，脚本才会安装维护助手并写入所选规则。「仅安装助手」不会新增规则。
+v0.1.5 在有 `/usr/bin/apt-get` 的节点上通过插件或配置脚本安装或升级采集器时，还会写入归 root 所有的 `/opt/komari/patchkit/scripts/apt-policy-v0.1.5.sh`。这个[授权管理脚本](#配置和撤销-apt-授权)的默认权限为 `0644`，不会自动运行。管理员在节点上执行授权命令时，脚本才会安装维护助手并写入所选规则。「仅安装助手」不会新增规则。
 
 ### 普通账号的 Agent
 
-普通账号可以执行采集器，无需给 Agent 添加 sudo 规则。v0.1.3 插件在普通账号发起安装或升级时会返回 `DEPLOY_PERMISSION`。更新到 v0.1.4 后，请重新提交一次安装或升级，旧批次的记录保持不变。
+普通账号可以执行采集器，无需给 Agent 添加 sudo 规则。v0.1.3 插件在普通账号发起安装或升级时会返回 `DEPLOY_PERMISSION`。更新到 v0.1.5 后，请重新提交一次安装或升级，旧批次的记录保持不变。
 
 1. 在批次的「查看结果」、节点详情或任务历史中找到蓝色 **待配置采集器**。此时 Agent 尚未下载或写入文件，也没有请求提权。
-2. 点 **查看命令**，核对节点、版本和下载地址。点 **复制配置命令**，在对应节点的管理员 SSH 终端一次性粘贴完整的多行命令。管理员可以是 root 或有 sudo 权限的账号。安装时若已有同一 SHA-256 的文件，可以离线修复执行权限。升级仍会检查原版本、进行自检并在自检失败时尝试回滚。
+2. 点 **查看命令**，核对节点、版本和下载地址。点 **复制配置命令**，在对应节点的管理员 SSH 终端执行单行命令。命令用 `curl` 从该批次的 GitHub Release 或镜像下载 `patchkit-worker-setup.sh`，核对插件内置的脚本 SHA-256。下载或校验失败会停止执行。已下载脚本时，可在文件所在目录使用[本地命令](#独立脚本和日志)。离线修复同版采集器需提前保存脚本，且现有采集器与目标摘要一致。
 3. 终端输出 `PATCHKIT-DEPLOY/1 OK` 或 `PATCHKIT-UPGRADE/1 OK` 和摘要后，回到页面勾选节点，点 **检测版本**，再点 **节点自检**。SSH 执行结果不会自动回传到原批次。待配置的升级暂停对同一目标的自动重试。
 
 配置命令将专用目录 `/opt/komari/patchkit` 和采集器文件设为 `0755`，程序归 `root:root` 所有。普通用户可以读取和运行程序，不能替换它。命令不放宽现有 `/opt` 或 `/opt/komari` 的权限。若上级目录限制访问，需由管理员核对 Agent 账号对这些目录的穿越权限。后续更换版本仍由管理员确认和执行。[APT 维护授权](#配置和撤销-apt-授权)单独管理。
@@ -98,6 +161,7 @@ v0.1.4 在有 `/usr/bin/apt-get` 的节点上远程安装或升级时，还会�
 
 将以下任一组文件复制到 Linux x86-64 节点。请勿混用不同版本的采集器和校验清单。
 
+- v0.1.5 使用 [patchkit-linux-amd64](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.5/patchkit-linux-amd64) 和 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.5/SHA256SUMS)。
 - v0.1.4 使用 [patchkit-linux-amd64](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.4/patchkit-linux-amd64) 和 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.4/SHA256SUMS)。
 - v0.1.3 使用 [patchkit-linux-amd64](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.3/patchkit-linux-amd64) 和 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.3/SHA256SUMS)。
 - v0.1.2 正式版使用 [patchkit-linux-amd64](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.2/patchkit-linux-amd64) 和 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.2/SHA256SUMS)。
@@ -139,6 +203,16 @@ mv -Tf /opt/komari/patchkit/patchkit.new /opt/komari/patchkit/patchkit
 ## 3. 管理端权限与排障
 
 只有管理员会话可用。插件使用系统 RPC 执行查询、安装和升级，启用前应审阅源码。下载前缀由插件设置管理，安装和升级请求不能指定下载地址、校验值、命令、路径或 RPC 方法。默认定时任务只扫描，管理员可另行授权[自动升级采集器](#升级与回滚)。
+
+### 查看待重启服务
+
+勾选节点，点击 **检查更新**。定时扫描也会刷新服务清单。节点列表可筛选 **有待重启服务**，点进节点查看具体服务名、检测来源、时间和结果。在任务历史里展开对应扫描可查看当时的清单。APT 维护完成后再运行一次检查更新，以确认当前结果。
+
+- 系统安装了 [needrestart](https://manpages.debian.org/bookworm/needrestart/needrestart.1.en.html) 时，插件使用 `needrestart -b -r l -l` 只列出受影响的服务。
+- 其他节点尝试用 [DNF 5](https://dnf5.readthedocs.io/en/latest/dnf5_plugins/needs_restarting.8.html) 或 [DNF 4](https://dnf-plugins-core.readthedocs.io/en/latest/needs_restarting.html) 的 `needs-restarting --services`，只使用本地缓存。检测失败时，请确认对应插件可用。
+- 普通 Agent 可能无法读取其他账号的进程。页面会提示结果不完整，空列表也不能证明没有受影响的服务。工具缺失、访问受限或超时不会阻止软件包盘点。最多显示 64 个服务名，超限时有截断提示。
+
+服务清单反映当前运行进程的检测结果，与整机重启标志和候选软件包的更新后重启建议分开显示。检测不会自动安装工具、获取 sudo 权限或重启任何服务。
 
 ### 执行权限检测
 
@@ -203,23 +277,23 @@ fi
 默认选择 **单行命令**，调用远程部署时写入的管理脚本。以下示例同时授予两项权限。请把 `komari-agent` 换成上一步确认的实际账号，如只需一项，仅保留对应的 `update` 或 `upgrade`。
 
 ```sh
-/usr/bin/sudo /bin/sh /opt/komari/patchkit/apt-policy-v0.1.4.sh komari-agent grant update upgrade
+/usr/bin/sudo /bin/sh /opt/komari/patchkit/scripts/apt-policy-v0.1.5.sh komari-agent grant update upgrade
 ```
 
 如果 Agent 本身以 root 运行，选择 **仅安装助手 → 生成安装命令**，无需填写账号或勾选权限。以下命令只安装助手，不添加或撤销 sudoers 规则。
 
 ```sh
-/usr/bin/sudo /bin/sh /opt/komari/patchkit/apt-policy-v0.1.4.sh install-helper
+/usr/bin/sudo /bin/sh /opt/komari/patchkit/scripts/apt-policy-v0.1.5.sh install-helper
 ```
 
-若手动部署了采集器或节点缺少配套管理脚本，改选 **完整脚本**。复制多行命令的全部内容，保留末行 `PATCHKIT_POLICY` 并按回车。多行命令内含同一份脚本，可直接完成本次授权、撤销或安装助手。
+若手动部署了采集器或节点缺少配套管理脚本，可以[下载独立授权脚本](#独立脚本和日志)，也可在页面改选 **完整脚本**。复制多行命令的全部内容，保留末行 `PATCHKIT_POLICY` 并按回车。多行命令内含同一份脚本，可直接完成本次授权、撤销或安装助手。
 
-首次授权时，[管理脚本](../src/plugin/apt-policy.sh.in)安装归 root 所有的[维护助手](../src/plugin/apt-maintenance.sh) `/opt/komari/patchkit/apt-maintenance`，按账号和操作写入 `/etc/sudoers.d/komari-patchkit-<账号>-update` 或 `…-upgrade`。规则只允许免密执行助手的指定动作，无需把 `patchkit`、`apt`、`apt-get` 或通用 shell 加入 sudoers。执行成功后，回到页面重新 **检测权限**，普通账号查看对应项是否显示「助手已授权」。root 仍显示高权限警告。
+首次授权时，[管理脚本](../scripts/apt-policy.sh.in)安装归 root 所有的[维护助手](../scripts/apt-maintenance.sh) `/opt/komari/patchkit/apt-maintenance`，按账号和操作写入 `/etc/sudoers.d/komari-patchkit-<账号>-update` 或 `…-upgrade`。规则只允许免密执行助手的指定动作，无需把 `patchkit`、`apt`、`apt-get` 或通用 shell 加入 sudoers。执行成功后，回到页面重新 **检测权限**，普通账号查看对应项是否显示「助手已授权」。root 仍显示高权限警告。
 
 **4. 调整或撤销。** 同一规则可重复授权。重新授权时，未勾选的已有权限保持原样。要收回权限，请在同一界面填写原账号，改选「撤销」，勾选需撤销的动作，点击 **生成撤销命令**，再由管理员审核并在节点执行。短命令会将 `grant` 换为 `revoke`。例如要保留索引刷新权，仅撤销全量和单包升级权，可执行以下命令。
 
 ```sh
-/usr/bin/sudo /bin/sh /opt/komari/patchkit/apt-policy-v0.1.4.sh komari-agent revoke upgrade
+/usr/bin/sudo /bin/sh /opt/komari/patchkit/scripts/apt-policy-v0.1.5.sh komari-agent revoke upgrade
 ```
 
 可重复撤销，未选中的规则和其他账号的授权仍保留。已有助手或规则内容冲突时，请管理员核对，脚本不会覆盖自定义内容。
@@ -252,10 +326,15 @@ fi
 | CSRF | 插件重载后刷新列表。确认管理后台来源与地址栏协议、域名和非默认端口一致，代理未改写请求头 |
 | OFFLINE / REMOTE_DISABLED | 前者表示节点离线，后者表示 Agent 明确禁用远程执行。查看[执行权限检测](#执行权限检测) |
 | APT_PERMISSION_DENIED / SUDO_MISSING / APT_MISSING | 查看节点详情中的有效 UID 及两项命令授权，核对工具和既有 sudo 策略 |
+| ADMIN_REQUIRED / INVALID_ACCOUNT / ACCOUNT_UNKNOWN | 授权脚本由管理员执行，参数填写 Agent 的非 root 账号。用服务主进程的 UID 核对用户名 |
+| WORKER_MISSING | 核对采集器位置和执行权限，必要时先运行采集器配置脚本 |
+| SUDOERS_INVALID / RULE_INACTIVE | 由管理员运行 `visudo -c` 检查 sudo 配置，并核对是否启用 `/etc/sudoers.d` |
+| HELPER_CONFLICT / RULE_CONFLICT | 现有维护助手或 sudo 规则与脚本预期不一致。核对文件来源和内容后再操作 |
+| ROLLBACK_FAILED / CLEANUP_FAILED | 查看终端日志标出的文件、目录和备份。先确认实际权限和规则，再决定是否重新执行 |
 | PERMISSION_CHECK_FAILED | 未获得有效的权限回包。核对 Linux 节点上的 shell、`id` 命令和 Agent 运行环境后重新检测 |
 | DEPLOY_UNAVAILABLE | 单独编译的插件及动态开发构建没有校验值。请手动部署或使用完整发布的插件 ZIP。若任务期间切换了插件版本，核对目标后重新提交 |
 | DEPLOY_UNSUPPORTED | 确认节点是 Linux x86-64 |
-| DEPLOY_PERMISSION | 核对安装路径和文件是否归 root 所有、是否有符号链接、是否允许组或其他用户写入，以及文件系统是否只读 |
+| DEPLOY_PERMISSION | 核对安装路径和文件是否归 root 所有、是否有符号链接、是否允许组或其他用户写入，以及文件系统是否只读。若日志指出 UID 非零，请由节点管理员执行配置脚本 |
 | WORKER_SETUP_EXPIRED | 插件构建已变化，请重新发起安装或升级，复制新批次的配置命令 |
 | DEPLOY_INVALID_PREFIX | 按[镜像配置说明](#配置下载镜像)修正 HTTPS 目录，或清空前缀恢复默认值，保存并重载。此错误不影响扫描和自检 |
 | DEPLOY_DOWNLOAD | 核对确认页的完整地址、版本目录、文件名、节点的 `curl`、`coreutils`、HTTPS 证书及下载连通性 |
@@ -280,9 +359,11 @@ fi
 
 升级前停用定时扫描，核对在途任务，备份上述目录、Komari 配置数据库、原插件 ZIP 和采集器。原生插件重新安装保留数据目录。**在 Komari 1.7.0 中删除插件会同时删除其数据目录**。需要保留数据时请只停用插件。回退时先停用，恢复相互兼容的插件、采集器与数据，再启用。停用后不会继续发新任务，已发到节点的任务可能仍会结束。
 
+**升级到 v0.1.5 时，先更新插件，再升级采集器。** v0.1.4 插件无法解析 v0.1.5 的回包。旧版采集器仍可在新版插件上检测版本、自检和扫描，页面 APT 维护要求采集器与插件版本一致。升级不会自动改写已有 sudoers 规则或删除旧版授权脚本。新命令调用 `scripts/apt-policy-v0.1.5.sh`，维护助手仍位于 `/opt/komari/patchkit/apt-maintenance`。待配置批次若显示 `WORKER_SETUP_EXPIRED`，请重新提交操作并复制新命令。
+
 升级到 v0.1.4 时，先更新服务端插件，再升级采集器。新版插件兼容旧版快照与回包，v0.1.3 插件无法识别 `collector_version` 为 `0.1.4` 的 JSON。更新插件后，旧版采集器仍可检测版本、运行自检和只读扫描。通过插件执行 APT 维护时，采集器须与插件版本一致。旧批次曾因普通账号报 `DEPLOY_PERMISSION` 时，更新插件后重新提交安装或升级即可取得配置命令。
 
-从 v0.1.3 或 v0.1.4 退回 v0.1.2 前，先[撤销不再需要的 APT 授权](#配置和撤销-apt-授权)，等待在途任务结束并恢复升级前备份。旧版会把新增的 APT 维护、权限检测批次和带有新命令摘要的自检批次判为无效并隔离。
+从 v0.1.3 至 v0.1.5 任一版本退回 v0.1.2 前，先[撤销不再需要的 APT 授权](#配置和撤销-apt-授权)，等待在途任务结束并恢复升级前备份。旧版会把新增的 APT 维护、权限检测批次和带有新命令摘要的自检批次判为无效并隔离。
 
 升级到 v0.1.3 时先更新服务端插件，再更新采集器。v0.1.3 插件能读取 v0.1.2 的旧快照和回包。v0.1.2 插件无法识别 `collector_version` 为 `0.1.3` 的 JSON，具体组合见[采集器协议](protocol.md#采集器协议)。
 
@@ -293,4 +374,4 @@ fi
 
 核对远程自检和扫描结果后，再恢复定时任务。
 
-卸载节点端时先停用该节点的定时扫描，确认没有运行中的安装、升级或查询。若配置过 APT 授权，先逐账号撤销，确认无其他规则或进程使用助手，再由管理员移除 `/opt/komari/patchkit/` 下的 `apt-maintenance` 和各版本的授权脚本（如 `apt-policy-v0.1.4.sh`、`apt-policy-v0.1.3.sh`）。最后移除 `patchkit` 可执行文件和空的 `patchkit` 子目录。保留 `/opt/komari/` 下的其他文件。旧版文件可在确认无需回退后另行清理。无需移除其他应用可能共用的 PackageKit 或 D-Bus 服务。
+卸载节点端时先停用该节点的定时扫描，确认没有运行中的安装、升级或查询。若配置过 APT 授权，先逐账号撤销，确认无其他规则或进程使用助手，再由管理员移除 `/opt/komari/patchkit/` 下的 `apt-maintenance` 和各版本的授权脚本（如 `scripts/apt-policy-v0.1.5.sh`、`apt-policy-v0.1.4.sh`、`apt-policy-v0.1.3.sh`）。最后移除空的 `scripts` 子目录、`patchkit` 可执行文件和空的 `patchkit` 子目录。保留 `/opt/komari/` 下的其他文件。旧版文件可在确认无需回退后另行清理。无需移除其他应用可能共用的 PackageKit 或 D-Bus 服务。

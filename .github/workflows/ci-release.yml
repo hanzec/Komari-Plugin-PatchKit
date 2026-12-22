@@ -42,6 +42,10 @@ jobs:
         run: |
           cmake -P cmake/Build.cmake
           (cd dist && sha256sum --strict --check SHA256SUMS)
+          for script in patchkit-worker-setup.sh patchkit-apt-policy.sh patchkit-permissions.sh; do
+            /bin/sh -n "dist/$script"
+            unzip -p dist/komari-plugin-patchkit.zip "scripts/$script" | cmp - "dist/$script"
+          done
 
       - name: Measure collector coverage in a separate debug build
         run: |
@@ -111,4 +115,5 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --verify-tag \
             --title "Komari PatchKit $GITHUB_REF_NAME" --notes-file RELEASE.md \
             komari-plugin-patchkit.zip patchkit-linux-amd64 packagekit-source.tar.gz \
+            patchkit-worker-setup.sh patchkit-apt-policy.sh patchkit-permissions.sh \
             release.json SHA256SUMS THIRD-PARTY-NOTICES.txt

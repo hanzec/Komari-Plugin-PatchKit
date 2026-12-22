@@ -2,11 +2,21 @@
 
 Komari 管理员可用原版 Agent 安装和升级 PatchKit 采集器（Worker），盘点 Linux 节点的软件包更新，查看安全标记、重启提示、历史快照和失败原因。自检和扫描不会主动刷新仓库或安装系统补丁。管理员可单独确认 Debian / Ubuntu 节点的 APT 维护。
 
-## v0.1.4 普通账号部署采集器
+## v0.1.5 待重启服务、独立权限脚本和步骤日志
 
-[下载 v0.1.4](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.4) · [发布说明](doc/RELEASE.md) · [节点部署与排障](doc/deployment.md)
+点 **检查更新** 后，可在节点详情查看[待重启服务](doc/deployment.md#查看待重启服务)的名称和检测时间。定时扫描也会更新列表。普通账号权限受限、缺少工具和超时都有单独提示。插件不会重启服务。
 
-**无需给 Komari Agent 提权。** 普通账号安装或升级时，页面显示蓝色「待配置采集器」。点 **查看结果 → 复制配置命令**，由管理员在目标节点的 SSH 终端执行整条命令。回到页面点 **检测版本**，再点 **节点自检**。已安装的文件与目标版本的 SHA-256 一致时，可通过同版重装[离线修复执行权限](doc/deployment.md#普通账号的-agent)。
+[下载 v0.1.5](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.5) · [发布说明](doc/RELEASE.md) · [节点部署与排障](doc/deployment.md)
+
+现在可以从 GitHub Release 单独下载三个脚本，也可以从完整插件 ZIP 的 `scripts/` 目录提取。按[下载与校验说明](doc/deployment.md#独立脚本和日志)核对 SHA-256 后，按需执行。终端会逐步显示操作和结果，出错时给出错误码及原因。
+
+| 脚本 | 执行账号 | 用途 |
+| --- | --- | --- |
+| [patchkit-permissions.sh](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.5/patchkit-permissions.sh) | Agent 实际账号 | 只读检查执行身份和 APT 授权，无需采集器 |
+| [patchkit-worker-setup.sh](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.5/patchkit-worker-setup.sh) | 节点管理员 | 安装、升级采集器，或修复同一版本的执行权限 |
+| [patchkit-apt-policy.sh](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.5/patchkit-apt-policy.sh) | 节点管理员 | 安装维护助手，分别授予或撤销刷新索引和升级权限 |
+
+**无需给 Komari Agent 提权。** 普通账号安装或升级时，页面显示蓝色「待配置采集器」。点 **查看结果 → 复制配置命令**，由管理员在目标节点的 SSH 终端执行一行命令。默认使用 `curl` 下载固定版本的配置脚本，校验 SHA-256 后才执行。也可以[使用本地脚本](doc/deployment.md#独立脚本和日志)。完成后回到页面点 **检测版本 → 节点自检**。
 
 ### 权限检测与 APT 维护
 
@@ -25,14 +35,14 @@ Debian / Ubuntu 节点安装或升级采集器成功后，在 **查看结果 →
 
 可执行文件位于 `/opt/komari/patchkit/patchkit`。**在页面确认或在终端执行升级命令后，APT 不再提示确认**，可能影响运行中的服务。助手拒绝降级、重装、新增和删除软件包，也会阻止单包升级连带更改其他包。操作前请阅读[维护说明](doc/deployment.md#apt-维护命令)。
 
-## 安装 v0.1.4
+## 安装 v0.1.5
 
 **先更新服务端插件，再更新采集器。** 更新插件后，旧版采集器仍可检测版本、运行自检和只读扫描。通过插件执行 APT 维护时，采集器须与插件版本一致。Linux x86-64 采集器静态链接 musl 和 PackageKit 客户端。查询更新仍需系统 D-Bus、PackageKit 服务和发行版后端，APT 维护还需要系统工具和维护助手。
 
-1. 下载 [komari-plugin-patchkit.zip](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.4/komari-plugin-patchkit.zip) 和 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.4/SHA256SUMS)，核对插件的 SHA-256。GitHub 自动生成的源码压缩包不能作为插件上传。
+1. 下载 [komari-plugin-patchkit.zip](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.5/komari-plugin-patchkit.zip) 和 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.5/SHA256SUMS)，核对插件的 SHA-256。GitHub 自动生成的源码压缩包不能作为插件上传。
 2. 在 Komari 后台「插件管理」上传插件 ZIP，审阅权限后启用。已有部署请先暂停定时扫描并备份插件数据和旧采集器。
-3. 节点默认从本项目的 GitHub Release 下载配套采集器。无法直接访问时，可以[配置 HTTPS 镜像](doc/deployment.md#配置下载镜像)，或下载 [patchkit-linux-amd64](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.4/patchkit-linux-amd64) 并按校验清单[手动部署](doc/deployment.md#手动部署)。
-4. 进入 **插件设置 → Komari PatchKit → 打开补丁管理**。新节点勾选后点 **安装采集器**，已有 v0.1.1 至 v0.1.3 的节点按下文升级。Agent 需允许远程任务，节点需提供 `curl`、GNU `coreutils` 和 `flock`。
+3. 节点默认从本项目的 GitHub Release 下载配套采集器。无法直接访问时，可以[配置 HTTPS 镜像](doc/deployment.md#配置下载镜像)，或下载 [patchkit-linux-amd64](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.5/patchkit-linux-amd64) 并按校验清单[手动部署](doc/deployment.md#手动部署)。
+4. 进入 **插件设置 → Komari PatchKit → 打开补丁管理**。新节点勾选后点 **安装采集器**，已有 v0.1.1 至 v0.1.4 的节点按下文升级。Agent 需允许远程任务，节点需提供 `curl`、GNU `coreutils` 和 `flock`。
 5. 出现「待配置采集器」时，先按[管理员配置步骤](doc/deployment.md#普通账号的-agent)操作。确认部署完成后，勾选节点，点 **节点自检**。通过后点 **检查更新**。点节点行查看软件包、自检能力和任务历史。
 
 ### 采集器版本管理
@@ -41,11 +51,13 @@ Debian / Ubuntu 节点安装或升级采集器成功后，在 **查看结果 →
 
 升级后自动运行 `doctor`，失败时尝试恢复旧文件。点节点行进入 **任务历史 → 只看采集器升级** 查看版本变化和回滚结果。**自动升级默认关闭**，管理员开启后，仅对已启用定时扫描、定时扫描成功且在线的旧版节点生效。详见[升级与回滚](doc/deployment.md#升级与回滚)。
 
+**从 v0.1.4 升级时**，节点上的 APT 授权脚本改放在 `/opt/komari/patchkit/scripts/`。已有的助手和 sudoers 规则继续有效。待配置批次若提示命令已失效，重新发起安装或升级即可。
+
 **从 v0.1.3 升级时**，若普通账号的旧安装或升级批次曾报 `DEPLOY_PERMISSION`，请在更新插件后重新发起对应操作。旧记录会保留。若新批次提示「待配置采集器」，管理员需要在节点上执行本批次的命令。插件会暂停对该目标版本的自动升级重试。
 
 **远程安装会写入节点文件。** 以 root 身份运行的 Agent 可通过 Komari `admin:exec` 直接部署。两种方式都核对插件内置的 SHA-256 和采集器版本，再原子替换 `/opt/komari/patchkit/patchkit`。安装不会自动补齐依赖或修改 PackageKit、Agent 和 sudo 策略。
 
-旧版下载与安装说明见 [v0.1.3](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.3)、[v0.1.2](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.2)、[v0.1.1](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.1) 和 [v0.1.0](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.0)。请使用同一版本的插件、采集器和校验清单。
+旧版下载与安装说明见 [v0.1.4](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.4)、[v0.1.3](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.3)、[v0.1.2](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.2)、[v0.1.1](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.1) 和 [v0.1.0](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.0)。请使用同一版本的插件、采集器和校验清单。
 
 ![v0.1.0 在 Ubuntu 和 Rocky Linux 测试环境中的只读扫描结果](doc/preview.png)
 
@@ -71,7 +83,7 @@ Debian / Ubuntu 节点安装或升级采集器成功后，在 **查看结果 →
 | 任务历史 / 操作审计 | 30 / 90 天 | 分别为 1–365 天，任务历史含升级记录 |
 | 管理后台来源 | 空 | 填写完整来源，例如 `https://monitor.example.com`，不带路径或末尾斜杠 |
 
-在 **插件设置 → Komari PatchKit → 采集器安装与升级** 修改下载前缀或自动升级开关后点「保存并重载」。默认前缀为 `https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download`。例如填入 `https://mirror.example.com/patchkit`，v0.1.4 会自动追加 `/v0.1.4/patchkit-linux-amd64`，安装和升级确认页会显示完整地址。
+在 **插件设置 → Komari PatchKit → 采集器安装与升级** 修改下载前缀或自动升级开关后点「保存并重载」。默认前缀为 `https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download`。使用[自定义镜像](doc/deployment.md#配置下载镜像)时，请在前缀下的 `v0.1.5/` 目录同时提供 `patchkit-linux-amd64` 和 `patchkit-worker-setup.sh`，供采集器下载和管理员单行命令使用。
 
 数值应填整数，越界时记录告警并采用默认值。调整间隔或错峰时间会为已启用的节点重新计时。配置保存由 Komari 负责，重载后旧页面如提示 CSRF 校验失败，请刷新列表。插件使用同源请求，提交必须携带 Origin、有效的用户令牌和 JSON 请求体。Komari 1.7.0 插件请求对象不提供 Host，默认要求浏览器发送 `Sec-Fetch-Site: same-origin`。缺少该头时需配置准确的管理后台来源。反向代理应保留浏览器提交的来源和 Fetch Metadata。
 
@@ -94,7 +106,7 @@ Debian / Ubuntu 节点安装或升级采集器成功后，在 **查看结果 →
 cmake -P cmake/Build.cmake
 ```
 
-构建器使用 Alpine 3.22 x86-64 的 musl 工具链。构建时通过 [readelf 检查](cmake/CheckStatic.cmake)拒绝含有 `PT_INTERP` 或 `DT_NEEDED` 的采集器，并在 `scratch` 镜像内执行 `--version`。`dist/` 中包含插件 ZIP、Linux x86-64 采集器、`packagekit-source.tar.gz`、`release.json`、`THIRD-PARTY-NOTICES.txt` 和 `SHA256SUMS`。全静态产物的 `release.json` 中，`collector.libc` 为 `musl`，`collector.linkage` 为 `static`。
+构建器使用 Alpine 3.22 x86-64 的 musl 工具链。构建时通过 [readelf 检查](cmake/CheckStatic.cmake)拒绝含有 `PT_INTERP` 或 `DT_NEEDED` 的采集器，并在 `scratch` 镜像内执行 `--version`。`dist/` 中包含插件 ZIP、Linux x86-64 采集器、[三个独立脚本](doc/deployment.md#独立脚本和日志)、`packagekit-source.tar.gz`、`release.json`、`THIRD-PARTY-NOTICES.txt` 和 `SHA256SUMS`。全静态产物的 `release.json` 中，`collector.libc` 为 `musl`，`collector.linkage` 为 `static`。
 
 ### 在 Alpine 上构建全静态版
 
@@ -185,7 +197,7 @@ python -B tests/apt_maintenance.py
 - [src/collector/](src/collector/) 包含原生 C++ 采集器的命令行入口、PackageKit 查询和 `PATCHKIT/2` 协议实现。
 - [cmake/](cmake/) 包含构建脚本、Docker 构建环境与 [vcpkg 端口](cmake/ports/)。
 - [doc/](doc/) 包含[协议与 JSON 样例索引](doc/protocol.md#json-文档与样例)、[JSON Schema](doc/result.schema.json)、[回包样例](doc/examples/)、部署和验收记录。
-- [scripts/check.sh](scripts/check.sh) 检查节点安装路径及权限，并以当前用户执行自检。
+- [scripts/](scripts/) 包含权限检测、采集器配置和 APT 授权的源文件及维护助手。CMake 生成可分发的脚本。仓库中的 [check.sh](scripts/check.sh) 另用于检查节点安装路径及权限，并以当前用户执行自检。
 
 ## 自动构建与发布
 

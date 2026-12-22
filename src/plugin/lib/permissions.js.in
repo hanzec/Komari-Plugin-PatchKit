@@ -2,54 +2,7 @@
 
 // This also runs before the worker on the same shell. Keep its environment,
 // stdin and diagnostics isolated, and never invoke apt or the helper.
-// A command-specific sudo -l match is a policy decision, not proof of NOPASSWD.
-// A silent exit 1 indicates denial. Password prompts and other errors are ambiguous.
-// At most five sequential lookups (2 s + 1 s to stop each) precede a 90 s doctor.
-const permissionCommand = `(
-  exec </dev/null 2>/dev/null
-  export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
-  uid=$(id -u) || exit 1
-  case "$uid" in ''|*[!0-9]*) exit 1 ;; esac
-  executable() { [ -f "$1" ] && [ -x "$1" ]; }
-  policy() {
-    if listed=$(timeout -k 1 2 /usr/bin/sudo -n -k -l -u root -- "$1" "$2" 2>&1); then
-      if [ "$listed" = "$1 $2" ]; then
-        printf allowed
-        return
-      fi
-    elif [ "$?" = 1 ] && [ -z "$listed" ]; then
-      printf denied
-      return
-    fi
-    printf unknown
-  }
-  if ! executable /usr/bin/apt; then
-    if executable /usr/bin/dnf || executable /usr/bin/dnf5; then
-      state=not_applicable
-    else
-      state=no_apt
-    fi
-  elif [ "$uid" = 0 ]; then
-    state=root
-  elif ! executable /usr/bin/sudo; then
-    state=no_sudo
-  else
-    helper=/opt/komari/patchkit/apt-maintenance
-    update=
-    upgrade=
-    if executable "$helper"; then
-      if [ "$(policy "$helper" update)" = allowed ]; then update=managed; fi
-      all=$(policy "$helper" upgrade)
-      single=$(policy "$helper" upgrade-package)
-      if [ "$all" = allowed ] && [ "$single" = allowed ]; then upgrade=managed; fi
-    fi
-    [ -n "$update" ] || update=$(policy /usr/bin/apt update)
-    [ -n "$upgrade" ] || upgrade=$(policy /usr/bin/apt upgrade)
-    printf 'PATCHKIT-PERMISSIONS/1 %s %s %s\\n' "$uid" "$update" "$upgrade"
-    exit 0
-  fi
-  printf 'PATCHKIT-PERMISSIONS/1 %s %s %s\\n' "$uid" "$state" "$state"
-)`
+const permissionCommand = "(\nexec </dev/null 2>/dev/null\nset -- --agent\n@probe@\n)"
 
 const unknownPermissions = Object.freeze({
   uid: null, remote: 'unknown', apt_update: 'unknown', apt_upgrade: 'unknown',

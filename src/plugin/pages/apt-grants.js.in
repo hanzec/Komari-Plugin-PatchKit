@@ -13,7 +13,7 @@ function aptGrantCommand({ user, update, upgrade, revoke, standalone = false, in
 }
 
 function aptPolicyCommand(args, standalone) {
-  if (!standalone) return '/usr/bin/sudo /bin/sh /opt/komari/patchkit/apt-policy-v@VERSION@.sh ' + args
+  if (!standalone) return '/usr/bin/sudo /bin/sh /opt/komari/patchkit/scripts/apt-policy-v@VERSION@.sh ' + args
   const policy = "@policy@"
   return "/usr/bin/sudo /bin/sh -s -- " + args + " <<'PATCHKIT_POLICY'\n" + policy.trimEnd() + '\nPATCHKIT_POLICY'
 }

@@ -1,0 +1,198 @@
+#!/bin/sh
+# Run locally as a node administrator. No APT operation runs during setup.
+set -efu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+umask 077
+dir=/opt/komari/patchkit
+helper=$dir/apt-maintenance
+rules=/etc/sudoers.d
+stage=
+pending=
+helper_tmp=
+helper_added=
+reported=
+# Keep tool diagnostics (including sudoers contents) out of the terminal log.
+exec 3>&2 2>/dev/null
+step() {
+    phase=$1
+    printf '[PatchKit][INFO][%s] %s\n' "$1" "$2" >&3 || :
+}
+error() { printf '[PatchKit][ERROR][%s] %s\n' "$1" "$2" >&3 || :; }
+fail() {
+    reported=yes
+    error "$1" "$2"
+    exit 1
+}
+trusted() {
+    [ ! -L "$1" ] || fail PATH_SYMLINK "拒绝符号链接 $1，请核对实际路径。"
+    owner=$(stat -c %u "$1") || fail PATH_STAT "无法读取 $1，请确认路径存在且可访问。"
+    [ "$owner" = 0 ] || fail PATH_OWNER "$1 必须归 root 所有。"
+    perm=$(stat -c %a "$1") || fail PATH_STAT "无法读取 $1 的权限。"
+    [ "$((0$perm & 022))" = 0 ] || fail PATH_WRITABLE "$1 允许组或其他用户写入，请先收紧权限。"
+}
+cleanup() {
+    rc=$?
+    trap - EXIT
+    trap '' HUP INT TERM
+    set +e
+    if [ "$rc" -ne 0 ] && [ -z "$reported" ]; then
+        error "${phase}_FAILED" "步骤 $phase 执行失败，退出码 $rc。请检查文件权限、磁盘空间和依赖工具。"
+    fi
+    if [ -n "$pending$helper_added" ]; then
+        step ROLLBACK '正在回滚本次未完成的改动。'
+        for action in $pending; do
+            dest=$rules/komari-patchkit-$user-$action
+            if [ "$mode" = grant ]; then
+                if [ "$dest" -ef "$stage/$action" ] && rm -f -- "$dest"; then
+                    step ROLLBACK_RULE "已撤回新建的 $action 规则。"
+                else
+                    error ROLLBACK_FAILED "无法安全移除 $dest，请手动检查规则。"
+                fi
+            elif [ ! -e "$dest" ] && [ ! -L "$dest" ] && mv -T "$stage/$action.old" "$dest"; then
+                step ROLLBACK_RULE "已恢复原有的 $action 规则。"
+            else
+                error ROLLBACK_FAILED "无法恢复 $dest，请核对备份 $stage/$action.old。"
+            fi
+        done
+        if [ -n "$helper_added" ]; then
+            if [ "$helper" -ef "$helper_tmp" ] && rm -f -- "$helper"; then
+                step ROLLBACK_HELPER '已撤回本次安装的维护助手。'
+            else
+                error ROLLBACK_FAILED "无法安全移除 $helper，请手动核对。"
+            fi
+        fi
+    fi
+    if [ -n "$stage$helper_tmp" ]; then
+        step CLEANUP '正在清理临时文件。'
+        if [ -n "$helper_tmp" ] && ! rm -f -- "$helper_tmp"; then
+            error CLEANUP_FAILED "请核对遗留文件 $helper_tmp。"
+            rc=1
+        fi
+        # Never remove a backup that could not be restored.
+        if [ -z "$pending" ] && ! rm -f -- "$stage/update.old" "$stage/upgrade.old"; then
+            error CLEANUP_FAILED "无法清理 $stage 下撤销的规则备份。"
+            rc=1
+        fi
+        if ! rm -f -- "$stage/update" "$stage/upgrade" || ! rmdir "$stage"; then
+            error CLEANUP_FAILED "请检查目录 $stage 中的文件和备份。"
+            rc=1
+        fi
+    fi
+    if [ "$rc" -eq 0 ]; then
+        step COMPLETE '授权配置已完成。'
+        if [ "$mode" = install-helper ]; then
+            echo 'PatchKit helper installed. No sudoers entry added.'
+        else
+            printf 'PatchKit %s OK (%s): %s\n' "$mode" "$user" "$selection"
+        fi
+    fi
+    exit "$rc"
+}
+trap cleanup EXIT
+trap 'fail INTERRUPTED "操作已中断。"' HUP INT TERM
+step ADMIN '正在检查管理员权限。'
+cd /
+[ "$(id -u)" = 0 ] || fail ADMIN_REQUIRED '请由节点管理员以 root 或 sudo 执行本脚本。'
+step REQUEST '正在检查账号、操作和权限范围。'
+if [ "$#" = 1 ] && [ "$1" = install-helper ]; then
+    mode=install-helper
+    user=
+    shift
+else
+    [ "$#" -ge 3 ] || fail INVALID_ARGUMENTS '用法为 install-helper 或 <账号> grant|revoke update|upgrade|update upgrade。'
+    user=$1
+    mode=$2
+    shift 2
+    case "$user" in ''|root|[!a-z_]*|*[!a-z0-9_-]*) fail INVALID_ACCOUNT '请输入有效的非 root Agent 账号。' ;; esac
+    [ "${#user}" -le 32 ] || fail INVALID_ACCOUNT '账号长度不能超过 32 个字符。'
+    case "$mode" in grant|revoke) ;; *) fail INVALID_OPERATION '操作必须是 grant 或 revoke。' ;; esac
+    case "$#:$*" in 1:update|1:upgrade|'2:update upgrade') ;; *) fail INVALID_ACTION '请选择 update、upgrade 或 update upgrade。' ;; esac
+fi
+selection=$*
+step SUDOERS '正在检查 sudo 配置目录和授权工具。'
+for tool in stat visudo flock mktemp cmp; do
+    command -v "$tool" >/dev/null || fail MISSING_TOOL "缺少 $tool，请先安装所需工具。"
+done
+trusted /etc
+trusted "$rules"
+[ -d "$rules" ] || fail SUDOERS_DIRECTORY "$rules 必须是目录。"
+step LOCK '正在锁定 sudo 配置目录。'
+exec 9<"$rules"
+flock -x -w 30 9 || fail LOCK_FAILED '无法在 30 秒内锁定 sudo 配置目录，请检查其他授权任务并重试。'
+step VALIDATE_SUDOERS '正在校验现有 sudo 配置。'
+visudo -cq || fail SUDOERS_INVALID '现有 sudo 配置无效，请先执行 visudo -c 排查。'
+stage=$(mktemp -d "$rules/.patchkit.XXXXXXXX") || fail STAGE_FAILED "无法在 $rules 创建临时目录。"
+if [ "$mode" = grant ]; then
+    step ACCOUNT "正在核对 Agent 账号 $user。"
+    uid=$(id -u "$user") || fail ACCOUNT_UNKNOWN '找不到指定的 Agent 账号，请核对服务进程的用户名。'
+    [ "$uid" != 0 ] && [ "$(id -nu "$uid")" = "$user" ] || fail INVALID_ACCOUNT '请使用唯一且非 root 的 Agent 账号。'
+fi
+if [ "$mode" != revoke ]; then
+    step WORKER '正在检查采集器安装路径、所有者与执行权限。'
+    for p in /opt /opt/komari "$dir"; do trusted "$p"; done
+    [ -e "$dir/patchkit" ] || fail WORKER_MISSING '采集器尚未安装，请先配置采集器。'
+    trusted "$dir/patchkit"
+    [ -f "$dir/patchkit" ] && [ -x "$dir/patchkit" ] || fail WORKER_MISSING '采集器不存在或不可执行，请先完成采集器配置。'
+    step TOOLS '正在检查 APT 和维护助手依赖。'
+    for tool in apt-get dpkg dpkg-deb dpkg-query setsid env sudo mkfifo date; do
+        [ -x "/usr/bin/$tool" ] || fail MISSING_TOOL "找不到可执行的 /usr/bin/$tool。"
+    done
+    step HELPER '正在准备并核验维护助手。'
+    helper_tmp=$(mktemp "$dir/.maintenance.XXXXXXXX") || fail HELPER_STAGE_FAILED "无法在 $dir 创建临时文件。"
+    cat > "$helper_tmp" <<'PATCHKIT_HELPER'
+@HELPER@
+PATCHKIT_HELPER
+    chmod 0755 "$helper_tmp" || fail HELPER_MODE_FAILED '无法设置维护助手的执行权限。'
+    if [ -e "$helper" ] || [ -L "$helper" ]; then
+        trusted "$helper"
+        [ -f "$helper" ] && [ -x "$helper" ] && cmp -s "$helper_tmp" "$helper" ||
+            fail HELPER_CONFLICT "已有助手 $helper 与本版不符，请核对后再处理。"
+        step HELPER_EXISTS '已有助手内容和权限匹配，保留原文件。'
+    else
+        ln -T "$helper_tmp" "$helper" || fail HELPER_INSTALL_FAILED "无法安装 $helper。"
+        helper_added=yes
+        step HELPER_INSTALLED '已安装维护助手。'
+    fi
+fi
+for action do
+    step RULE_CHECK "正在生成并校验 $action 规则。"
+    dest=$rules/komari-patchkit-$user-$action
+    entry="$user ALL=(root) NOPASSWD: NOSETENV: $helper"
+    printf '%s %s\n' "$entry" "$action" > "$stage/$action"
+    if [ "$action" = upgrade ]; then
+        printf '%s upgrade-package\n' "$entry" >> "$stage/$action"
+    fi
+    chmod 0440 "$stage/$action" || fail RULE_MODE_FAILED "无法设置 $action 规则的权限。"
+    visudo -cqf "$stage/$action" || fail RULE_INVALID "$action 规则没有通过 visudo 校验。"
+    if [ -e "$dest" ] || [ -L "$dest" ]; then
+        trusted "$dest"
+        [ -f "$dest" ] && cmp -s "$stage/$action" "$dest" || fail RULE_CONFLICT "已有规则 $dest 与预期不一致，已保留原文件。"
+        if [ "$mode" = revoke ]; then
+            mv -T "$dest" "$stage/$action.old" || fail REVOKE_FAILED "无法移除 $action 规则。"
+            pending="$pending $action"
+            step REVOKE "已移除 $action 规则。"
+        else
+            step RULE_UNCHANGED "$action 已授权，无需改动。"
+        fi
+    elif [ "$mode" = grant ]; then
+        ln -T "$stage/$action" "$dest" || fail GRANT_FAILED "无法写入 $action 规则。"
+        pending="$pending $action"
+        step GRANT "已写入 $action 规则。"
+    else
+        step RULE_UNCHANGED "未找到 $action 规则，无需撤销。"
+    fi
+done
+step VERIFY '正在复查 sudo 配置。'
+visudo -cq || fail SUDOERS_INVALID '变更后的 sudo 配置无效，请使用 visudo -c 排查。'
+if [ "$mode" = grant ]; then
+    for action do
+        step VERIFY_RULE "正在确认 $action 规则生效。"
+        sudo -n -l -U "$user" -u root -- "$helper" "$action" >/dev/null || fail RULE_INACTIVE "$action 规则未生效，请检查 sudo 配置是否包含 $rules。"
+        if [ "$action" = upgrade ]; then
+            step VERIFY_RULE '正在确认 upgrade-package 规则生效。'
+            sudo -n -l -U "$user" -u root -- "$helper" upgrade-package >/dev/null || fail RULE_INACTIVE '单包升级规则未生效，请检查 sudo 配置。'
+        fi
+    done
+fi
+pending=
+helper_added=

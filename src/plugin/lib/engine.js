@@ -5,9 +5,10 @@ const { inventory, taskId, fail } = require('./identity')
 const { store } = require('./store')
 const { parse, MIN_OUTPUT_KIB, MAX_OUTPUT_KIB, DEFAULT_OUTPUT_KIB } = require('./protocol')
 const deployment = require('./deployment')
-const { workerPrefix, workerCommand } = require('./download')
+const { workerPrefix, workerCommand, setupCommands } = require('./download')
 const { workerStatus, workerResult } = require('./worker')
 const { permissionCommand, permissionResult, permissionReport, disabledPermissions } = require('./permissions')
+const { serviceCommand, splitServices } = require('./services')
 const apt = require('./maintenance')
 
 const COMMANDS = {
@@ -27,7 +28,7 @@ function commandFor(run, e) {
   if (run.maxOutputKiB === undefined) return command
   const size = run.maxOutputKiB
   if (!Number.isInteger(size) || size < MIN_OUTPUT_KIB || size > MAX_OUTPUT_KIB) fail(400, 'INVALID_REQUEST')
-  const prefix = run.checkPermissions ? permissionCommand + '\n' : ''
+  const prefix = run.checkPermissions ? permissionCommand + '\n' : run.checkServices ? serviceCommand + '\n' : ''
   return prefix + 'PATCHKIT_MAX_OUTPUT_KIB=' + size + ' ' + command
 }
 
@@ -72,6 +73,10 @@ function summary(snap) {
   return data
 }
 
+function servicesFor(e) {
+  return e?.restart_services && e.finished != null ? { ...e.restart_services, checked_at: iso(e.finished) } : null
+}
+
 function permissionsFor(e) {
   // Older runs and actions without a probe can still carry an explicit Agent refusal.
   const data = e.error === 'REMOTE_DISABLED' ? disabledPermissions : e.permissions
@@ -109,6 +114,7 @@ function entry(run, e) {
     worker_version: e.worker_version || null,
     ...(e.setup_required ? { setup_required: true } : {}),
     permissions: permissionsFor(e),
+    restart_services: servicesFor(e),
     ...(run.action === 'maintenance' ? {
       operation: run.maintenance.operation, package: run.maintenance.package || null, maintenance: e.maintenance || null,
     } : {}),
@@ -331,8 +337,9 @@ function engine(server, root, clock) {
       }
     } else if (action === 'scan' || action === 'doctor') {
       run.maxOutputKiB = settings.policy.maxOutputKiB
-      // Never prepend a probe to doctor tasks submitted by an older plugin.
+      // Older pending or in-flight tasks keep their original command shape.
       if (action === 'doctor') run.checkPermissions = true
+      if (action === 'scan') run.checkServices = true
       if (source === 'schedule' && settings.policy.autoUpgradeWorker && settings.workerUpgradeAvailable)
         run.autoUpgradeDigest = deployment.digest
     }
@@ -422,7 +429,7 @@ function engine(server, root, clock) {
     const command = commandFor(run, e)
     if (e.command_hash && !matchesCommand(run, e, command))
       return finish(run, e, 'failed', run.action === 'maintenance' ? 'TASK_MISMATCH' : 'DEPLOY_UNAVAILABLE')
-    if (run.checkPermissions || run.action === 'permissions') e.command_hash = commandHash(command)
+    if (run.checkPermissions || run.checkServices || run.action === 'permissions') e.command_hash = commandHash(command)
     e.status = 'sending'
     e.started = now()
     // Upgrade includes the 75 s download, bounded version probes and a 90 s doctor.
@@ -537,6 +544,11 @@ function engine(server, root, clock) {
       return finish(run, e, result.error ? 'failed' : 'success', result.error)
     }
     let output = row.result
+    if (run.checkServices && e.remoteExecuted) {
+      const result = splitServices(output)
+      output = result.output
+      e.restart_services = result.report
+    }
     if (run.checkPermissions) {
       // The first line belongs to the shell probe. The exit code belongs to
       // the Worker. Keep the two results independent, including on failure.
@@ -660,6 +672,7 @@ function engine(server, root, clock) {
     const last = locks.get(id) || list.find((p) => p.e.error !== 'BUSY') || list[0]
     return Object.assign({}, node, data, {
       permissions: latestPermissions(list),
+      restart_services: servicesFor(list.find(p => p.e.restart_services && p.e.finished != null)?.e),
       worker: {
         version: current.version,
         status: workerStatus(current.version),
@@ -697,23 +710,15 @@ function engine(server, root, clock) {
     workerSetup(uuid, id) {
       const run = runs.get(id)
       const e = run?.entries.find((item) => item.uuid === uuid)
-      if (!e?.setup_required || !writesWorker(run.action)) fail(404, 'NOT_FOUND')
+      if (!e || !writesWorker(run.action) ||
+        !(e.setup_required || (e.status === 'failed' && e.error === 'DEPLOY_PERMISSION'))) fail(404, 'NOT_FOUND')
       // Rebuild from this plugin's trusted template only. Never copy command
       // text from an Agent, an HTTP request or a stored task result.
       if (!deployment.digest || run.worker_target !== deployment.version || run.digest !== deployment.digest)
         fail(409, 'WORKER_SETUP_EXPIRED')
       const script = commandFor(run, e)
       if (commandHash(script) !== e.command_hash) fail(409, 'WORKER_SETUP_EXPIRED')
-      // Root SSH sessions also work on minimal hosts without sudo.
-      const command = [
-        '(',
-        '  if [ "$(/usr/bin/id -u)" = 0 ]; then exec /bin/sh -s -- setup-worker; fi',
-        '  exec /usr/bin/sudo /bin/sh -s -- setup-worker',
-        ") <<'PATCHKIT_WORKER'",
-        script,
-        'PATCHKIT_WORKER',
-      ].join('\n')
-      return { run_id: id, command }
+      return { run_id: id, ...setupCommands(run.workerDownloadPrefix, run.action === 'upgrade' ? e.worker_from : undefined) }
     },
     logs(uuid, id) {
       const run = runs.get(id)

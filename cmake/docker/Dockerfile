@@ -24,6 +24,7 @@ COPY cmake/*.cmake cmake/
 COPY cmake/licenses/ cmake/licenses/
 COPY doc/ doc/
 COPY src/ src/
+COPY scripts/ scripts/
 COPY tests/ tests/
 
 FROM build-tools AS coverage-build

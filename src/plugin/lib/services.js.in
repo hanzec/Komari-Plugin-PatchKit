@@ -1,0 +1,46 @@
+'use strict'
+
+// Isolate the optional shell probe. The final exit code belongs to the Worker.
+const serviceCommand = "(\nexec </dev/null 2>/dev/null\n@services@\n)"
+const prefix = 'PATCHKIT-SERVICES/1 '
+const maxBytes = 8192
+const unit = /^(?:[a-zA-Z0-9_.:@-]|\\x[0-9a-fA-F]{2})+\.service$/
+
+function validServices(value) {
+  if (!value || typeof value !== 'object' || Object.keys(value).length !== 5) return false
+  const { source, status, reason, truncated, services } = value
+  if (![null, 'needrestart', 'dnf', 'dnf5'].includes(source) ||
+    typeof truncated !== 'boolean' || !Array.isArray(services) || services.length > 64 ||
+    !services.every(name => typeof name === 'string' && name.length <= 255 && unit.test(name)) ||
+    new Set(services).size !== services.length || (truncated && !services.length)) return false
+  if (status === 'ok' || status === 'partial') {
+    if (!source || reason !== (status === 'partial' ? 'permission' : null)) return false
+    return (prefix + [source, status, reason || 'none', 0, ...services].join(' ') + '\n').length <= maxBytes
+  }
+  return !truncated && !services.length && (
+    (status === 'unavailable' && ['missing', 'permission'].includes(reason)) ||
+    (status === 'failed' && ['timeout', 'invalid', 'failed'].includes(reason))
+  )
+}
+
+function parseServices(line) {
+  if (typeof line !== 'string' || line.length > maxBytes || !line.startsWith(prefix)) return null
+  const [source, status, reason, flag, ...services] = line.slice(prefix.length).replace(/\r?\n$/, '').split(' ')
+  if (flag !== '0' && flag !== '1') return null
+  const value = {
+    source: source === 'none' ? null : source, status, reason: reason === 'none' ? null : reason,
+    truncated: flag === '1', services,
+  }
+  return validServices(value) ? value : null
+}
+
+function splitServices(output) {
+  const end = output.startsWith(prefix) ? output.slice(0, maxBytes).indexOf('\n') : -1
+  const report = end < 0 ? null : parseServices(output.slice(0, end + 1))
+  return {
+    output: output.slice(end + 1),
+    report: report || { source: null, status: 'failed', reason: 'invalid', truncated: false, services: [] },
+  }
+}
+
+module.exports = { serviceCommand, parseServices, validServices, splitServices }

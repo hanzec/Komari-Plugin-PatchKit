@@ -49,7 +49,7 @@ const errors = {
   PERMISSION_CHECK_FAILED: '未能确认 Agent 执行权限，请检查节点环境后重试。',
   DEPLOY_UNAVAILABLE: '当前插件缺少配套采集器的构建信息，请使用 GitHub Release 中的插件包。',
   DEPLOY_UNSUPPORTED: '仅支持在 Linux amd64 节点上安装采集器。',
-  DEPLOY_PERMISSION: '请核对执行账号、安装路径的所有者和写入权限，检查目录或文件是否为符号链接。',
+  DEPLOY_PERMISSION: '安装路径权限检查失败。可在 SSH 终端执行配置命令，查看具体路径、所有者和权限提示。',
   DEPLOY_INVALID_PREFIX: '下载地址无效。请在插件设置中填写有效的 HTTPS 下载目录，或清空「Worker 二进制下载地址前缀」以恢复默认值。',
   DEPLOY_DOWNLOAD: '下载采集器失败，请确认节点已安装 curl，并能访问配置的下载地址和对应版本文件。',
   DEPLOY_CHECKSUM: '采集器未通过 SHA-256 校验，已停止安装。',
@@ -95,6 +95,8 @@ const autoUpgradeScope = '仅定时扫描成功的节点会自动升级旧版采
 const remoteDisabled = (e) => e?.error === 'REMOTE_DISABLED' || e?.permissions?.remote === 'disabled'
 const needsSetup = (e) => e?.setup_required === true && e.status === 'skipped' &&
   !e.error && (e.action === 'deploy' || e.action === 'upgrade')
+const hasSetupCommand = (e) => needsSetup(e) || (e?.status === 'failed' &&
+  e.error === 'DEPLOY_PERMISSION' && ['deploy', 'upgrade'].includes(e.action) && e.worker_target === workerTargetVersion)
 const filters = {
   all: () => true,
   error: (n) => !remoteDisabled(n.last) && ['failed', 'unknown', 'timeout'].includes(n.last?.status),
@@ -104,6 +106,7 @@ const filters = {
   uncheckedPermissions: (n) => !filters.remoteDisabled(n) && !n.permissions?.error && n.permissions?.uid == null,
   stale: (n) => n.stale,
   security: (n) => n.latest?.counts.security_marked > 0,
+  restartServices: (n) => n.restart_services?.services.length > 0,
   unchecked: (n) => !n.latest,
   running: (n) => running(n.last),
   scheduled: (n) => n.scheduled,
@@ -361,7 +364,9 @@ function workerSetup(e) {
   const view = button('查看命令', () => showWorkerSetup(e, false), 'link')
   const copy = button('复制配置命令', () => showWorkerSetup(e, true), 'primary')
   return el('div', 'line workerSetup',
-    el('span', '', 'Agent 以普通账号运行。请由管理员通过 SSH ' + actionNames[e.action] + '。'),
+    el('span', '', needsSetup(e)
+      ? 'Agent 以普通账号运行。请由管理员通过 SSH ' + actionNames[e.action] + '。'
+      : '由管理员通过 SSH 重试' + actionNames[e.action] + '，终端将逐步显示检查结果。'),
     el('div', 'line push', view, copy))
 }
 
@@ -375,30 +380,41 @@ async function showWorkerSetup(e, copyNow) {
     else $('drawer').close()
   })
   const status = el('p', 'meta', '正在读取本批次的配置命令…')
-  const { preview, output, instructions, lineCount, copy } = commandPreview()
+  const { preview, output, instructions, lineCount, copy, feedback } = commandPreview()
+  const local = el('input', '')
+  local.type = 'checkbox'
+  const source = el('label', 'line', local, '已下载 patchkit-worker-setup.sh，使用当前目录的脚本')
+  source.hidden = true
   preview.hidden = true
   drawer('配置采集器', [
     el('div', 'line', el('bdi', 'name', node?.name || e.uuid), badge(e)),
     meta(e.uuid), versionDetails(e),
     el('p', 'notice blue workerSetupInfo', svgIcon('info'),
-      '请由管理员通过 SSH 在目标节点执行。命令将使用本批次的下载地址，校验 SHA-256 和版本号后' +
+      '请在目标节点的管理员 SSH 终端粘贴一行命令。命令将校验脚本和采集器的 SHA-256，确认版本号后' +
       actionNames[e.action] + '，并将文件设为 root:root 0755。普通 Agent 可运行采集器，不会获得目录写入、sudo 或 APT 权限。'),
-    status, preview,
+    status, source, preview,
+    el('p', 'meta workerSetupInfo', 'curl 失败时请检查下载源和网络。校验失败时请勿继续。脚本运行后，查看终端中 [ERROR] 后的错误码和原因。'),
     el('p', 'workerSetupInfo', '执行成功后，回到节点清单勾选此节点，先点「检测版本」，再运行「节点自检」。')
   ], { subtitle: '批次 ' + e.run_id, footer: [back] })
   $('body').scrollTop = 0
   try {
     const data = await api('/nodes/' + e.uuid + '/worker-setup?run_id=' + e.run_id)
     if (!$('drawer').open || !preview.isConnected) return
-    if (data.run_id !== e.run_id || typeof data.command !== 'string' || !data.command.trim())
+    if (data.run_id !== e.run_id || ![data.command, data.local_command].every(
+      cmd => typeof cmd === 'string' && cmd.trim() && !/[\r\n]/.test(cmd)))
       throw new Error('INVALID_RESULT')
-    output.value = data.command
-    const lines = data.command.trimEnd().split('\n').length
-    instructions.textContent = lines > 1
-      ? '请核对目标和脚本内容。将整条多行命令粘贴到管理员终端，务必包含首尾两行。'
-      : '请核对目标和命令内容，再复制到管理员终端。'
-    lineCount.textContent = '共 ' + lines + ' 行'
-    output.rows = lines > 1 ? 12 : 2
+    const render = () => {
+      output.value = local.checked ? data.local_command : data.command
+      feedback.textContent = ''
+      instructions.textContent = local.checked
+        ? '请先进入存放本版本脚本的目录。命令会核对本地文件的校验值。'
+        : '这条命令会用 curl 从本批次的下载源获取脚本，校验通过后执行。'
+    }
+    local.onchange = render
+    render()
+    lineCount.textContent = '单行命令'
+    output.rows = 5
+    source.hidden = false
     status.hidden = true
     preview.hidden = false
     if (copyNow) copy.click()
@@ -617,6 +633,8 @@ function nodeRow(n) {
 
   const stateLabel = onlineText(n.online)
   const metaTags = [el('span', 'meta', stateLabel), ...permissionTags(n)]
+  if (filters.restartServices(n))
+    metaTags.push(el('span', 'miniTag warn', svgIcon('restart'), '待重启服务 ' + serviceCount(n.restart_services)))
   if (n.group) metaTags.push(el('span', 'miniTag', n.group))
   if (n.scheduled) metaTags.push(el('span', 'miniTag blue', svgIcon('clock'), '定时'))
   const title = cell(
@@ -657,7 +675,7 @@ function nodeRow(n) {
     !latest
       ? el('span', 'numMuted', '—')
       : latest.reboot_required
-        ? el('span', 'miniTag warn', svgIcon('restart'), '是')
+        ? el('span', 'miniTag warn', svgIcon('restart'), '需要')
         : el('span', 'numMuted', '未知')
   )
   const worker = el('td', 'workerCell')
@@ -806,6 +824,7 @@ async function refresh() {
         updated.worker?.status !== openedNode.worker?.status ||
         updated.worker?.auto_blocked !== openedNode.worker?.auto_blocked ||
         updated.permissions?.checked_at !== openedNode.permissions?.checked_at ||
+        updated.restart_services?.checked_at !== openedNode.restart_services?.checked_at ||
         updated.stale !== openedNode.stale
       ) {
         showNode(updated, $('body').querySelector('.tabs [aria-selected=true]')?.dataset.view)
@@ -1043,7 +1062,7 @@ function showDeployment(action) {
         ? '自检需要节点的系统 D-Bus 和 PackageKit 服务。升级不会修改 Komari Agent 或系统软件包。'
         : '查询更新需要节点提供系统 D-Bus 和 PackageKit 服务。安装后请运行「节点自检」。'),
       el('p', 'meta deployLead', '在 APT 节点上，部署时还会将归 root 所有的管理员授权脚本 apt-policy-v' +
-        targetVersion + '.sh 放在采集器目录中。安装和升级不会执行这个脚本或自动授权。'),
+        targetVersion + '.sh 放在 /opt/komari/patchkit/scripts/。安装和升级不会执行这个脚本或自动授权。'),
       ...(skipped ? [el('p', 'notice blue', '已排除 ' + skipped + ' 台' +
         (upgrading ? '未标记为待升级的节点。' : '已知版本与目标不同的节点。'))] : []),
       el('h3', 'deployTitle', '目标节点 · ' + targets.length + ' 台'),
@@ -1280,6 +1299,41 @@ function versionDetails(e) {
   }
   return details
 }
+function serviceCount(report) {
+  return (report.truncated || report.status === 'partial' ? '至少 ' : '') + report.services.length + ' 项'
+}
+
+function restartServices(report, historical = false) {
+  const hint = '在节点清单中勾选节点，点「检查更新」刷新服务清单。'
+  if (!report) return meta('待重启服务尚未检测。' + hint)
+  const { services, status, source, reason, truncated } = report
+  const tool = { needrestart: 'needrestart', dnf: 'dnf needs-restarting', dnf5: 'dnf5 needs-restarting' }[source]
+  const problem = {
+    permission: 'Agent 权限受限，可能无法查看其他账号的进程。',
+    missing: '未找到可用的检测工具。请检查节点是否提供 needrestart 或 DNF 的 needs-restarting 插件。',
+    timeout: '服务检测超时，请稍后重新检查更新。',
+    invalid: '无法识别服务检测结果，请检查节点上的检测工具版本。',
+    failed: '服务检测失败，请在节点上核对检测工具和进程访问权限。',
+  }[reason]
+  const label = services.length ? serviceCount(report)
+    : status === 'ok' && !truncated ? '未发现'
+    : status === 'unavailable' ? '无法检测' : status === 'failed' ? '检测失败' : '结果不完整'
+  const detail = el('details', 'restartServices',
+    el('summary', '', '待重启服务', el('span', 'miniTag ' + (services.length ? 'warn' : ''), label)),
+    meta('检测时间 ' + date(report.checked_at) + (tool ? ' · ' + tool : ''))
+  )
+  detail.open = !historical && (services.length > 0 || status !== 'ok' || truncated)
+  if (problem || status !== 'ok')
+    detail.append(el('p', 'serviceNote', problem || '本次检测范围有限，服务清单可能不完整。'))
+  if (services.length) {
+    const list = el('ul', 'serviceList')
+    for (const name of services) list.append(el('li', '', el('code', '', name)))
+    detail.append(list)
+  }
+  if (truncated) detail.append(el('p', 'serviceNote', '服务清单已截断，请在节点上核对完整结果。'))
+  if (!historical) detail.append(meta(hint))
+  return detail
+}
 function events(entries, history) {
   const list = el('div', 'events')
   for (const e of entries) {
@@ -1301,7 +1355,7 @@ function events(entries, history) {
       )
     )
     if (e.action === 'upgrade' || e.worker_version || e.worker_target) event.append(versionDetails(e))
-    if (needsSetup(e) && (!history || openedNode?.last?.run_id !== e.run_id)) event.append(workerSetup(e))
+    if (hasSetupCommand(e) && (!history || openedNode?.last?.run_id !== e.run_id)) event.append(workerSetup(e))
     if (e.error && e.error !== e.permissions?.error)
       event.append(el('div', remoteDisabled(e) ? 'eventError neutral' : 'eventError bad', explain(e.error)))
     if (e.permissions) event.append(permissionDetails(e.permissions))
@@ -1320,6 +1374,7 @@ function events(entries, history) {
         )
       )
     }
+    if (e.restart_services) event.append(restartServices(e.restart_services, true))
     list.append(event)
   }
   if (!entries.length) {
@@ -1457,11 +1512,12 @@ function showNode(n, preferred) {
   if (n.last) {
     status.append(el('div', 'line', badge(n.last), meta(date(n.last.finished_at || n.last.created_at))))
   }
-  if (needsSetup(n.last)) status.append(workerSetup(n.last))
+  if (hasSetupCommand(n.last)) status.append(workerSetup(n.last))
   if (n.last?.error && n.last.error !== n.permissions?.error) {
     const tone = remoteDisabled(n.last) ? 'neutral' : 'bad'
     status.append(el('div', 'notice ' + tone, el('span', 'noticeIcon', svgIcon('alert')), el('span', '', explain(n.last.error))))
   }
+  status.append(restartServices(n.restart_services))
   status.append(permissionDetails(n.permissions))
   if (n.permissions?.remote === 'enabled') status.append(meta(permissionHelp))
   if (n.last?.action === 'deploy' && n.last.status === 'success') {
@@ -1516,7 +1572,7 @@ function showNode(n, preferred) {
           el(
             'div',
             'statBox' + (s.reboot_required ? ' warn' : ''),
-            el('span', 'statLabel', '当前需重启'),
+            el('span', 'statLabel', '整机需重启'),
             el('strong', '', s.reboot_required ? '是' : '未知')
           )
         ),

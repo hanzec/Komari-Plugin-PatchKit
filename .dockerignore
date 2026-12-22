@@ -10,6 +10,9 @@
 !doc/examples/*.json
 !src/
 !src/**
+!scripts/
+!scripts/*.sh
+!scripts/*.sh.in
 !tests/
 !tests/*.js
 !tests/*.cpp

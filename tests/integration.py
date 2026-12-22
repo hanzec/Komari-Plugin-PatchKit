@@ -33,6 +33,9 @@ ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist"
 PLUGIN = DIST / "komari-plugin-patchkit.zip"
 BINARY = DIST / "patchkit-linux-amd64"
+WORKER_SETUP = DIST / "patchkit-worker-setup.sh"
+APT_POLICY = DIST / "patchkit-apt-policy.sh"
+PERMISSIONS = DIST / "patchkit-permissions.sh"
 SOURCE = Path(__file__).resolve().parent / "reference"
 VERSION = json.loads((ROOT / "src/plugin/komari-plugin.json").read_text(encoding="utf-8"))["version"]
 OUTPUT_KIB = 1024  # Deliberately different from the managed default.
@@ -43,10 +46,17 @@ RELEASE_PREFIX = "https://github.com/hanzec/Komari-Plugin-PatchKit/releases/down
 MIRROR_PREFIX = "https://mirror.example.org/komari/patchkit"
 RELEASE_URL = f"{RELEASE_PREFIX}/v{VERSION}/{BINARY.name}"
 MIRROR_URL = f"{MIRROR_PREFIX}/v{VERSION}/{BINARY.name}"
+SETUP_URL = f"{MIRROR_PREFIX}/v{VERSION}/{WORKER_SETUP.name}"
 # The real release does not exist yet during CI. Serve the staged binary only
 # for the exact production curl invocation, inside each disposable node.
 CURL_SHIM = r"""#!/bin/sh
 set -eu
+if [ "$#" = 8 ]; then
+    [ "$1 $2 $3 $4 $5 $6 $7" = '-qfSL --proto =https --max-time 90 @SETUP@ -o' ] || exit 2
+    [ -f "$8" ] && [ ! -L "$8" ] || exit 2
+    cp /run/patchkit-worker-setup.sh "$8"
+    exit 0
+fi
 [ "$#" -eq 11 ]
 [ "$1" = -q ] && [ "$2" = -fsSL ] || exit 2
 [ "$3" = --proto ] && [ "$4" = '=https' ] || exit 2
@@ -58,7 +68,7 @@ case "${10}" in /opt/komari/patchkit/.patchkit.????????) ;; *) exit 2 ;; esac
 case "${11}" in "@URL@"|"@MIRROR@") ;; *) exit 2 ;; esac
 printf '%s\n' "${11}" >> /run/patchkit-downloads
 cp /run/patchkit-release "${10}"
-""".replace("@URL@", RELEASE_URL).replace("@MIRROR@", MIRROR_URL)
+""".replace("@URL@", RELEASE_URL).replace("@MIRROR@", MIRROR_URL).replace("@SETUP@", SETUP_URL)
 REFERENCE = "/tmp/reference.pyz"
 NATIVE = "/run/patchkit-native"
 EMPTY_SOCKET = "/run/dbus/empty_bus_socket"
@@ -267,7 +277,15 @@ class Api:
                     continue
                 check(task["command"].endswith("\n" + command), "Wrong doctor command or output limit")
             else:
-                check(task["command"] == command, "Wrong Agent command or output limit")
+                check(task["command"].endswith("\n" + command) and "PATCHKIT-SERVICES/1" in task["command"],
+                      "Wrong service probe or output limit")
+                line, frame = frame.split("\n", 1)
+                fields = line.split()
+                check(fields[0] == "PATCHKIT-SERVICES/1" and len(fields) >= 5, "Missing service frame")
+                report = row["restart_services"]
+                check(report["source"] == (None if fields[1] == "none" else fields[1])
+                      and report["status"] == fields[2] and report["services"] == fields[5:]
+                      and report["truncated"] == (fields[4] == "1"), "Incorrect service restart list")
             check(result["exit_code"] == 0, "Wrong Agent result")
             check((len(frame.encode()) > limit_kib * 1024) == (error == "OUTPUT_TOO_LARGE"),
                   "Unexpected Agent response size for configured limit")
@@ -337,9 +355,14 @@ def verify_install(container, digest, expected_urls):
     files = ["patchkit"]
     if container.endswith(("-apt", "-unprivileged")):
         setup = f"apt-policy-v{VERSION}.sh"
-        files.insert(0, setup)
-        check(docker("exec", container, "stat", "-c", "%u:%g:%a", INSTALL_DIR + "/" + setup) == "0:0:644",
+        files.append("scripts")
+        path = INSTALL_DIR + "/scripts"
+        check(docker("exec", container, "ls", "-A", path) == setup, "Unexpected scripts directory contents")
+        check(docker("exec", container, "stat", "-c", "%u:%g:%a", path, path + "/" + setup).splitlines()
+              == ["0:0:755", "0:0:644"],
               "Missing or unsafe administrator setup script")
+        check(docker("exec", container, "sha256sum", path + "/" + setup).split()[0]
+              == hashlib.sha256(APT_POLICY.read_bytes()).hexdigest(), "Installed policy differs from release")
     check(docker("exec", container, "ls", "-A", INSTALL_DIR).splitlines() == files, "Unexpected install leftovers")
     check(docker("exec", container, "sha256sum", REMOTE).split()[0] == digest,
           f"{container}: unexpected installed Worker digest")
@@ -506,7 +529,7 @@ def verify_upgrades(api, containers, digest, fixtures):
     check(initial["workerTargetVersion"] == VERSION and initial["workerUpgradeAvailable"] is True,
           "Worker upgrade target does not match the release")
     snapshots = {n["uuid"]: (n["doctor"], n["latest"]) for n in initial["nodes"]}
-    old_version = "0.1.3"
+    old_version = "0.1.4"
     old = fixtures / "older-worker"
     old.write_bytes(f'#!/bin/sh\n[ "$1" = --version ] && echo {old_version}\n'.encode())
     old_digest = hashlib.sha256(old.read_bytes()).hexdigest()
@@ -564,7 +587,7 @@ def verify_upgrades(api, containers, digest, fixtures):
 def verify_maintenance(api, uid, container):
     # PackageKit comparisons are complete. Restrict further APT operations to
     # the local fixture. No maintainer scripts, external sources or host mounts.
-    docker("exec", container, "sh", f"{INSTALL_DIR}/apt-policy-v{VERSION}.sh", "install-helper")
+    docker("exec", container, "sh", f"{INSTALL_DIR}/scripts/apt-policy-v{VERSION}.sh", "install-helper")
     docker("exec", container, "sh", "-ec", INITIAL + r"""
 printf 'DPkg::Pre-Invoke { "sleep 15"; };\n' > /etc/apt/apt.conf.d/98patchkithold
 """)
@@ -626,12 +649,25 @@ def verify_large_response(api, uid, container, fixtures):
     docker("cp", fixtures / "response", container + ":/run/response")
     docker("cp", fixtures / "replay", container + ":/run/replay")
     docker("exec", container, "install", "-m", "0755", "/run/replay", REMOTE)
+    # Simulate needrestart only on the disposable replay node. The real
+    # Agent must preserve both frames and the plugin must store them separately.
+    (fixtures / "needrestart").write_bytes(
+        b'#!/bin/sh\n[ "$*" = "-b -r l -l" ] || exit 2\n'
+        b'echo "NEEDRESTART-VER: 3.6"\necho "NEEDRESTART-SVC: demo.service"\n'
+        b'echo "NEEDRESTART-SVC: worker@2.service"\necho "NEEDRESTART-SVC: demo.service"\n')
+    docker("cp", fixtures / "needrestart", container + ":/run/needrestart")
+    docker("exec", container, "install", "-m", "0755", "/run/needrestart", "/usr/sbin/needrestart")
     run_id, received = api.run("scan", [uid])
     check(received[uid] == data, "Large response changed during transport")
+    report = next(n["restart_services"] for n in api.nodes()["nodes"] if n["uuid"] == uid)
+    check(report["source"] == "needrestart" and report["status"] == "ok"
+          and sorted(report["services"]) == ["demo.service", "worker@2.service"], "Missing restart service list")
 
     settings = api.request("admin/plugin/configuration?short=patchkit")["data"]["data"]
     api.request("admin/plugin/configuration", {"short": "patchkit", "data": dict(settings, maxOutputKiB=64)})
     check(api.nodes()["policy"]["maxOutputKiB"] == 64, "Output limit not reloaded")
+    check(api.request(PREFIX + "runs/" + run_id)["entries"][0]["restart_services"] == report,
+          "Service restart list did not survive reload")
     api.run("scan", [uid], error="OUTPUT_TOO_LARGE", limit_kib=64)
     node = next(n for n in api.nodes()["nodes"] if n["uuid"] == uid)
     check(node["latest"]["snapshot_id"] == run_id, "Oversize result replaced a successful scan")
@@ -648,20 +684,35 @@ def verify_worker_setup(api, uid, container, digest, fixtures):
     before = sudo_policy()
     run_id, _ = api.run("deploy", [uid], setup_required=True)
     setup = api.request(PREFIX + f"nodes/{uid}/worker-setup?run_id={run_id}")
-    check(setup["run_id"] == run_id and "sudo /bin/sh" in setup["command"], "Missing Worker setup command")
+    command = setup["command"]
+    check(setup["run_id"] == run_id and "curl " in command and "\n" not in command and len(command) < 400,
+          "Expected one short Worker setup command")
     docker("exec", container, "test", "!", "-e", REMOTE)
     docker("exec", container, "test", "!", "-e", "/run/patchkit-downloads")
 
-    # Preserve the returned heredoc verbatim, including on Windows hosts.
-    script = fixtures / "worker-setup.sh"
-    script.write_bytes(setup["command"].encode("utf-8"))
-    docker("cp", script, container + ":/run/worker-setup.sh")
-    docker("exec", "--user", "0", container, "/bin/sh", "/run/worker-setup.sh")
+    # A bad download must never execute, even in a root SSH session.
+    docker("exec", container, "sh", "-ec", "echo 'touch /run/executed' > /run/patchkit-worker-setup.sh")
+    docker("exec", container, "/bin/sh", "-c", command, exit_code=1)
+    docker("exec", container, "test", "!", "-e", "/run/executed")
+    docker("cp", WORKER_SETUP, container + ":/run/" + WORKER_SETUP.name)
+    log = docker("exec", container, "/bin/sh", "-c", command + " 2>&1")
+    for step in ("PRIVILEGES", "DIRECTORY", "DOWNLOAD", "CHECKSUM", "VERSION", "POLICY", "INSTALL", "DONE"):
+        check(f"[PatchKit][INFO][{step}]" in log, f"Missing setup step {step}: {log}")
+    check(log.endswith("PATCHKIT-DEPLOY/1 OK " + digest), "Missing installation confirmation")
     verify_install(container, digest, [MIRROR_URL])
-    # The same command repairs access to a verified copy, even offline.
+    # Check that the operator gets the exact offending path and mode.
+    docker("exec", container, "chmod", "0775", INSTALL_DIR + "/scripts")
+    local = setup["local_command"]
+    check("curl" not in local and "\n" not in local, "Local setup should use the previously downloaded script")
+    log = docker("exec", "-w", "/run", container, "/bin/sh", "-c", local + " 2>&1", exit_code=1)
+    check("[ERROR][DEPLOY_PERMISSION]" in log and INSTALL_DIR + "/scripts" in log and "0775" in log,
+          "Permission denial did not identify the insecure scripts directory")
+    docker("exec", container, "chmod", "0755", INSTALL_DIR + "/scripts")
+    # The local command can repair a verified copy without a network.
     docker("exec", container, "chmod", "0700", INSTALL_DIR)
     docker("exec", container, "chmod", "0644", REMOTE)
-    docker("exec", container, "/bin/sh", "/run/worker-setup.sh")
+    log = docker("exec", "-w", "/run", container, "/bin/sh", "-c", local + " 2>&1")
+    check("[INFO][REPAIR]" in log and "[INFO][DOWNLOAD]" not in log, "Expected an offline repair")
     verify_install(container, digest, [MIRROR_URL])
     check(sudo_policy() == before, "Worker setup changed the existing sudo policy")
     docker("exec", "--user", "patchkitprobe", container, "sh", "-ec",
@@ -678,7 +729,7 @@ def main():
     parser.add_argument("--server", required=True, type=Path, help="Komari 1.7.0 Linux amd64 executable")
     parser.add_argument("--agent", required=True, type=Path, help="Komari Agent 1.7.0 Linux amd64 executable")
     args = parser.parse_args()
-    for path in (args.server, args.agent, PLUGIN, BINARY, SOURCE / "__main__.py"):
+    for path in (args.server, args.agent, PLUGIN, BINARY, WORKER_SETUP, APT_POLICY, PERMISSIONS, SOURCE / "__main__.py"):
         check(path.is_file(), f"Missing {path}")
     digest = static_digest(BINARY)
     network = "patchkit-test-" + secrets.token_hex(6)
@@ -739,6 +790,11 @@ def main():
         })
         api.run("permissions", [disabled], error="REMOTE_DISABLED")
         api.run("permissions", [limited], error="SUDO_MISSING")
+        docker("cp", PERMISSIONS, bare + ":/run/permissions.sh")
+        docker("exec", bare, "chmod", "0644", "/run/permissions.sh")
+        log = docker("exec", "--user", "patchkitprobe", bare, "sh", "-c", "sh /run/permissions.sh 2>&1", exit_code=1)
+        check("[ERROR][SUDO_MISSING]" in log and "PATCHKIT-PERMISSIONS/1 15151 no_sudo no_sudo" in log,
+              "Standalone probe did not explain missing sudo")
         print("Agents without a Worker distinguished disabled remote execution from missing sudo", flush=True)
         # Disposable Ubuntu fixture only. Allow listing policy without a password,
         # but keep authentication mandatory for actually running the command.

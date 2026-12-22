@@ -19,20 +19,36 @@ test('APT setup emits only selected operations on the versioned policy for a loc
   const { version } = require(path.join(plugin, 'komari-plugin.json'))
   const generate = require('node:vm').runInNewContext(
     fs.readFileSync(path.join(plugin, 'pages/apt-grants.js'), 'utf8') + '\naptGrantCommand')
-  const policy = `/usr/bin/sudo /bin/sh /opt/komari/patchkit/apt-policy-v${version}.sh `
+  const policy = `/usr/bin/sudo /bin/sh /opt/komari/patchkit/scripts/apt-policy-v${version}.sh `
   const both = { user: 'komari-agent', update: true, upgrade: true, revoke: false }
   assert.equal(generate(both), policy + 'komari-agent grant update upgrade')
   assert.equal(generate({ ...both, upgrade: false }), policy + 'komari-agent grant update')
   assert.equal(generate({ ...both, update: false, revoke: true }), policy + 'komari-agent revoke upgrade')
   assert.equal(generate({ installOnly: true }), policy + 'install-helper')
   const standalone = generate({ installOnly: true, standalone: true })
-  assert.ok(standalone.startsWith("/usr/bin/sudo /bin/sh -s -- install-helper <<'PATCHKIT_POLICY'\n"))
+  assert.ok(standalone.startsWith("/usr/bin/sudo /bin/sh -s -- install-helper <<'PATCHKIT_POLICY'\n#!/bin/sh\n"))
   assert.ok(standalone.includes('PatchKit helper installed. No sudoers entry added.'))
   assert.ok(standalone.endsWith('\nPATCHKIT_POLICY'))
   for (const user of ['root', '0', '', '-agent', 'a\nb', 'a b', 'a;id', 'a'.repeat(33)])
     assert.throws(() => generate({ ...both, user }))
   for (const invalid of [{ update: false, upgrade: false }, { revoke: 'false' }, { installOnly: 1 }, { standalone: 1 }])
     assert.throws(() => generate({ ...both, ...invalid }))
+})
+
+test('APT setup rejects invalid input before changing files and keeps diagnostics off stdout', {
+  skip: process.platform !== 'linux',
+}, () => {
+  const generate = require('node:vm').runInNewContext(
+    fs.readFileSync(path.join(plugin, 'pages/apt-grants.js'), 'utf8') + '\naptGrantCommand')
+  const script = generate({ installOnly: true, standalone: true }).split('\n').slice(1, -1).join('\n')
+  const result = spawnSync('/bin/sh', ['-s', '--', 'invalid;secret', 'grant', 'update'], {
+    input: script + '\n', encoding: 'utf8', timeout: 5000,
+  })
+  assert.equal(result.status, 1)
+  assert.equal(result.stdout, '')
+  assert.match(result.stderr, /\[PatchKit\]\[INFO\]\[ADMIN\]/)
+  assert.match(result.stderr, process.getuid() === 0 ? /\[ERROR\]\[INVALID_ACCOUNT\]/ : /\[ERROR\]\[ADMIN_REQUIRED\]/)
+  assert.doesNotMatch(result.stderr, /secret/)
 })
 
 test('permission results retain separate policy decisions and effective UID', () => {
@@ -104,21 +120,46 @@ test('POSIX probe distinguishes helper and direct apt policies without executing
   const bin = fs.mkdtempSync('/tmp/patchkit-permissions-')
   t.after(() => fs.rmSync(bin, { recursive: true, force: true }))
   const install = (name, body) => fs.writeFileSync(path.join(bin, name), '#!/bin/sh\n' + body + '\n', { mode: 0o700 })
-  const script = permissionCommand.replace('PATH=/usr/bin:/bin:/usr/sbin:/sbin', 'PATH=' + bin)
+  const relocate = source => source.replace('PATH=/usr/bin:/bin:/usr/sbin:/sbin', 'PATH=' + bin)
     .replaceAll('/usr/bin/', bin + '/')
     .replace('/opt/komari/patchkit/apt-maintenance', bin + '/apt-maintenance')
+  const script = relocate(permissionCommand)
+  const standalone = relocate(fs.readFileSync(path.join(plugin, 'scripts/patchkit-permissions.sh'), 'utf8'))
   assert.ok(script.includes('PATH=' + bin))
   const log = path.join(bin, 'log')
+  const policyTags = {
+    managed: '[INFO][MANAGED]', allowed: '[WARN][DIRECT_APT]',
+    denied: '[ERROR][APT_PERMISSION_DENIED]', unknown: '[WARN][APT_PERMISSION_UNKNOWN]',
+  }
   const probe = (expected, calls = '', env = {}) => {
     fs.writeFileSync(log, '')
-    const child = spawnSync('/bin/sh', ['-s'], {
+    const options = {
       env: { PATH: '/original', LC_ALL: 'C', BIN: bin, LOG: log, ID: String(expected.uid), ...env },
       encoding: 'utf8', timeout: 5000,
+    }
+    const child = spawnSync('/bin/sh', ['-s'], {
+      ...options,
       input: script + '\nprintf "worker %s\\n" "$PATH" >&2\n',
     })
     assert.equal(child.status, 0)
     assert.equal(child.stderr, 'worker /original\n')
     assert.deepEqual(parse(child.stdout), { permissions: expected, error: null })
+    assert.equal(fs.readFileSync(log, 'utf8').replaceAll(bin + '/', ''), calls)
+
+    fs.writeFileSync(log, '')
+    const local = spawnSync('/bin/sh', ['-s'], { ...options, input: standalone })
+    const report = permissionReport(expected, null)
+    assert.equal(local.status, report.error ? 1 : 0)
+    assert.equal(local.stdout, child.stdout)
+    assert.match(local.stderr, /^\[PatchKit\]\[INFO\]\[IDENTITY\]/)
+    assert.match(local.stderr, /\[INFO\]\[BACKEND\]/)
+    if (report.error) assert.ok(local.stderr.includes('[ERROR][' + report.error + ']'))
+    if (report.warning) assert.ok(local.stderr.includes('[WARN][' + report.warning + ']'))
+    for (const action of ['update', 'upgrade']) {
+      const tag = policyTags[expected['apt_' + action]]
+      if (tag) assert.ok(local.stderr.includes(tag + ' ' + action + ' '), local.stderr)
+    }
+    assert.doesNotMatch(local.stderr, /private sudoers details|sudo: a password is required/)
     assert.equal(fs.readFileSync(log, 'utf8').replaceAll(bin + '/', ''), calls)
   }
   const neverRun = 'echo unexpected-execution >> "$LOG"; exit 99'

@@ -8,9 +8,10 @@ const plugin = process.env.PATCHKIT_PLUGIN_DIR || path.resolve(__dirname, '../bu
 const { engine } = require(path.join(plugin, 'lib/engine'))
 const { routes } = require(path.join(plugin, 'lib/api'))
 const deployment = require(path.join(plugin, 'lib/deployment'))
-const { workerPrefix, workerCommand } = require(path.join(plugin, 'lib/download'))
+const { workerPrefix, workerCommand, setupCommands } = require(path.join(plugin, 'lib/download'))
 const { validVersion, workerStatus, workerResult } = require(path.join(plugin, 'lib/worker'))
 const { permissionCommand } = require(path.join(plugin, 'lib/permissions'))
+const { serviceCommand, parseServices } = require(path.join(plugin, 'lib/services'))
 const maintenance = require(path.join(plugin, 'lib/maintenance'))
 const defaultPrefix = 'https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download'
 const mirror = 'https://worker.example.org:8443/komari/patchkit'
@@ -31,7 +32,7 @@ const currentScan = { ...previousScan, collector_version: deployment.version }
 const currentDoctor = { ...require('../doc/examples/doctor-v2.json'), collector_version: deployment.version }
 const upgrade = { nodes: [A], confirmed: true }
 const upgradeOK = 'PATCHKIT-UPGRADE/1 OK ' + deployment.digest
-const expectedCommand = (action, kib = 4096) => (action === 'doctor' ? permissionCommand + '\n' : '') +
+const expectedCommand = (action, kib = 4096) => (action === 'doctor' ? permissionCommand : serviceCommand) + '\n' +
   `PATCHKIT_MAX_OUTPUT_KIB=${kib} /opt/komari/patchkit/patchkit ${action}`
 const checkPermissions = { nodes: [A], action: 'permissions' }
 const rootHeader = 'PATCHKIT-PERMISSIONS/1 0 root root\n'
@@ -63,7 +64,7 @@ function harness(t) {
         assert.equal(params.wait_seconds, 0)
         assert.equal(params.clients.length, 1)
         if (params.command.includes('PATCHKIT-UPGRADE/1')) {
-          assert.ok([defaultPrefix, mirror].some(prefix => ['0.1.0', '0.1.1', '0.1.2', '0.1.3'].some(from =>
+          assert.ok([defaultPrefix, mirror].some(prefix => ['0.1.0', '0.1.1', '0.1.2', '0.1.3', '0.1.4'].some(from =>
             params.command === workerCommand(prefix, from))))
         } else if (params.command.startsWith('export PATH=') && params.command.includes('PATCHKIT_TASK_ID=')) {
           assert.match(params.command, /\nPATCHKIT_TASK_ID=\d{16} \/opt\/komari\/patchkit\/patchkit (upgrade|update( [a-z0-9.+-]+)?) >\/dev\/null 2>&1\n/)
@@ -71,7 +72,7 @@ function harness(t) {
                    params.command === '/opt/komari/patchkit/patchkit status') {
           assert.equal(Object.keys(params).length, 3)
         } else if (!deployment.command || !params.command.includes('PATCHKIT-DEPLOY/1')) {
-          const cmd = params.command.replace(permissionCommand + '\n', '')
+          const cmd = params.command.replace(permissionCommand + '\n', '').replace(serviceCommand + '\n', '')
           const match = /^PATCHKIT_MAX_OUTPUT_KIB=([1-9]\d{1,3}) .* (scan|doctor)$/.exec(cmd)
           assert.ok(match)
           assert.equal(params.command, expectedCommand(match[2], match[1]))
@@ -127,11 +128,12 @@ function harness(t) {
     if (res.value.csrf) token = res.value.csrf
     return { status: res.statusCode, ...res.value }
   }
-  function complete(task, payload = apt, exit = 0) {
+  function complete(task, payload = apt, exit = 0, serviceLine = 'PATCHKIT-SERVICES/1 none unavailable missing 0\n') {
     Object.assign(task.results[0], {
       exit_code: exit,
       finished_at: new Date(ms).toISOString(),
-      result: typeof payload === 'string' ? payload : (task.command.startsWith(permissionCommand + '\n') ? rootHeader : '') +
+      result: typeof payload === 'string' ? payload : (task.command.startsWith(permissionCommand + '\n') ? rootHeader :
+        task.command.startsWith(serviceCommand + '\n') ? serviceLine : '') +
         'PATCHKIT/' + payload.schema + ' ' + JSON.stringify(payload) + '\n',
     })
   }
@@ -486,7 +488,7 @@ test('Worker version detection is read-only, numeric and independent of PackageK
     assert.throws(() => workerCommand(defaultPrefix, invalid), /WORKER_CHANGED/)
   }
   for (const [answer, status] of [
-    ['0.1.1', 'outdated'], ['0.1.2', 'outdated'], ['0.1.3', 'outdated'], [deployment.version, 'current'], ['0.1.10', 'newer'],
+    ['0.1.1', 'outdated'], ['0.1.2', 'outdated'], ['0.1.3', 'outdated'], ['0.1.4', 'outdated'], [deployment.version, 'current'], ['0.1.10', 'newer'],
   ]) {
     const id = await h.start({ nodes: [A], action: 'version' })
     const task = h.tasks.at(-1)
@@ -888,6 +890,27 @@ test('only an explicit non-root deployment result requests manual setup', () => 
   }
 })
 
+test('the administrator downloads one fixed script and verifies it before executing it',
+  { skip: !deployment.digest }, () => {
+    const file = fs.readFileSync(path.join(plugin, 'scripts/patchkit-worker-setup.sh'))
+    const sha = require('node:crypto').createHash('sha256').update(file).digest('hex')
+    assert.equal(sha, deployment.setupDigest)
+    assert.ok(file.toString().includes(deployment.command))
+    const { command, local_command } = setupCommands(defaultPrefix)
+    for (const cmd of [command, local_command]) {
+      assert.doesNotMatch(cmd, /[\r\n]|<<|--from|--prefix/)
+      assert.ok(cmd.length < 400)
+      assert.ok(cmd.includes(sha))
+      assert.ok(cmd.includes('| sha256sum -c - && /bin/sh '))
+    }
+    assert.ok(command.includes(defaultPrefix + '/v' + deployment.version + '/patchkit-worker-setup.sh'))
+    assert.ok(!local_command.includes('curl'))
+    for (const prefix of ['', undefined, 'file:///tmp', "https://example.org/x' & id", 'https://host/../bad'])
+      assert.throws(() => setupCommands(prefix), /DEPLOY_UNAVAILABLE/)
+    for (const version of [deployment.version, '0.1.0;id', '0.1.0\n', '1.1.1'])
+      assert.throws(() => setupCommands(defaultPrefix, version), /WORKER_CHANGED/)
+  })
+
 test('manual Worker setup is scoped, pinned across reloads, and never treats skipped work as installed',
   { skip: !deployment.digest }, async (t) => {
     const h = harness(t)
@@ -918,9 +941,10 @@ test('manual Worker setup is scoped, pinned across reloads, and never treats ski
     const setup = await lookup()
     assert.equal(setup.status, 200)
     assert.equal(setup.run_id, run_id)
-    assert.ok(setup.command.includes(h.tasks[0].command))
-    assert.ok(setup.command.includes(mirror + deployment.assetPath))
-    assert.ok(setup.command.includes(deployment.digest))
+    assert.equal(setup.command, setupCommands(mirror).command)
+    assert.equal(setup.local_command, setupCommands(mirror).local_command)
+    assert.ok(setup.command.includes(mirror))
+    assert.ok(setup.command.includes(deployment.setupDigest))
     assert.ok(!setup.command.includes(defaultPrefix))
     assert.equal(h.tasks.length, 1)
     const original = deployment.command
@@ -936,14 +960,14 @@ test('manual Worker setup is scoped, pinned across reloads, and never treats ski
     h.complete(h.tasks[1], 'PATCHKIT-DEPLOY/1 DEPLOY_PERMISSION', 1)
     await h.tick(2500)
     assert.equal(h.svc.run(second.run_id)[0].status, 'failed')
-    assert.equal((await lookup(A, { run_id: second.run_id })).status, 404)
+    assert.equal((await lookup(A, { run_id: second.run_id })).command, setupCommands(defaultPrefix).command)
   })
 
 test('manual upgrade setup preserves the installed version and pauses automated retries',
   { skip: !deployment.digest }, async (t) => {
     const h = harness(t)
     await h.start()
-    h.complete(h.tasks[0], { ...previousScan, collector_version: '0.1.3' })
+    h.complete(h.tasks[0], { ...previousScan, collector_version: '0.1.4' })
     await h.tick(2500)
     const { run_id } = await h.request('/upgrades', upgrade)
     await h.tick()
@@ -953,10 +977,11 @@ test('manual upgrade setup preserves the installed version and pauses automated 
     await h.request('/nodes')
     const state = h.svc.describe(h.nodes[A])
     assert.equal(state.last.setup_required, true)
-    assert.equal(state.worker.version, '0.1.3')
+    assert.equal(state.worker.version, '0.1.4')
     assert.equal(state.worker.auto_blocked, true)
     const { command } = await h.request('/nodes/' + A + '/worker-setup', undefined, principal, {}, { run_id })
-    assert.ok(command.includes(workerCommand(defaultPrefix, '0.1.3')))
+    assert.ok(command.includes('--from 0.1.4'))
+    assert.equal(command, setupCommands(defaultPrefix, '0.1.4').command)
     await h.start({ ...body, action: 'version' })
     h.complete(h.tasks.at(-1), deployment.version)
     await h.tick(2500)
@@ -1220,6 +1245,47 @@ test('managed configuration drives timing, concurrency and opt-out after reload'
   assert.equal(h.tasks.length, 1)
 })
 
+test('service restarts remain separate from package hints, reboot state and the Worker exit code', async t => {
+  const h = harness(t)
+  assert.equal(h.svc.describe(h.nodes[A]).restart_services, null)
+  const first = await h.start()
+  h.complete(h.tasks[0], currentScan, 0, 'PATCHKIT-SERVICES/1 needrestart ok none 0 ssh.service app@2.service\n')
+  await h.tick(2500)
+  h.reload()
+  await h.request('/nodes')
+  const row = h.svc.run(first)[0]
+  assert.equal(row.status, 'success')
+  const report = { status: 'ok', source: 'needrestart', reason: null, truncated: false,
+    services: ['ssh.service', 'app@2.service'], checked_at: row.finished_at }
+  assert.deepEqual(row.restart_services, report)
+  assert.deepEqual(h.svc.describe(h.nodes[A]).restart_services, report)
+  assert.equal(h.svc.describe(h.nodes[A]).latest.reboot_required, currentScan.reboot_required)
+  assert.equal(h.svc.packages(A).payload.restart_services, undefined)
+  const next = await h.start()
+  h.complete(h.tasks[1], currentScan, 0, 'PATCHKIT-SERVICES/1 dnf ok none 0 <script>.service\n')
+  await h.tick(2500)
+  assert.equal(h.svc.run(next)[0].status, 'success')
+  assert.equal(h.svc.describe(h.nodes[A]).restart_services.reason, 'invalid')
+  assert.deepEqual(h.svc.history(A)[1].restart_services, report)
+  const third = await h.start()
+  h.complete(h.tasks[2], error, 1, 'PATCHKIT-SERVICES/1 dnf5 partial permission 1 dbus.service\n')
+  await h.tick(2500)
+  h.reload()
+  await h.request('/nodes')
+  assert.equal(h.svc.run(third)[0].error, error.error.code)
+  assert.equal(h.svc.describe(h.nodes[A]).latest.snapshot_id, next)
+  assert.deepEqual(h.svc.describe(h.nodes[A]).restart_services.services, ['dbus.service'])
+  assert.equal(h.svc.describe(h.nodes[A]).restart_services.status, 'partial')
+})
+
+test('service frames reject duplicate, malformed and overlong names or inconsistent states', () => {
+  for (const tail of ['dnf ok none 0 a.service a.service', 'dnf ok none 0 /bad.service',
+    'unknown ok none 0', 'dnf ok permission 0', 'none failed failed 0 ssh.service',
+    'needrestart ok none 0 ' + 'a'.repeat(249) + '.service',
+    'dnf ok none 0 ' + Array.from({ length: 65 }, (_, i) => 's' + i + '.service').join(' ')])
+    assert.equal(parseServices('PATCHKIT-SERVICES/1 ' + tail), null, tail)
+})
+
 test('limits are pinned per run and expanded snapshots remain readable after lowering the limit', async (t) => {
   const h = harness(t)
   const compact = require('../doc/examples/apt-v2.json')
@@ -1277,6 +1343,8 @@ test('a pre-upgrade task without an output setting resumes with its original com
   const file = path.join(h.root, 'runs', run + '.json')
   const stored = JSON.parse(fs.readFileSync(file))
   delete stored.data.maxOutputKiB
+  delete stored.data.checkServices
+  delete stored.data.entries[0].command_hash
   fs.writeFileSync(file, JSON.stringify(stored))
   h.tasks[0].command = '/opt/komari/patchkit/patchkit scan'
   h.reload()

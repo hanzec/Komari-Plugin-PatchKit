@@ -11,7 +11,10 @@
 
 ## 远程安装
 
-- 从 `workerDownloadPrefix` 沿 `lib/download.js`、`cmake/Deployment.cmake`、`src/plugin/deploy.sh.in` 追到 Agent 的 curl 参数。默认前缀取自清单，版本路径由构建生成。管理页显示 `GET /nodes` 的 `workerDownloadUrl`。`POST /deployments` 仅提交目标和确认标志。
+- 从 `workerDownloadPrefix` 沿 `lib/download.js`、`cmake/Deployment.cmake`、`scripts/worker-setup.sh.in` 追到 Agent 的 curl 参数。默认前缀取自清单，版本路径由构建生成。管理页显示 `GET /nodes` 的 `workerDownloadUrl`。`POST /deployments` 仅提交目标和确认标志。
+- 非 root Agent 返回 `SETUP_REQUIRED` 后，核对 `workerSetup()` 按原批次生成的单行下载命令和本地命令。下载脚本时应锁定批次版本、下载源及 SHA-256，校验失败不得执行。核对 `--from` 的原版本及 `--prefix` 的镜像目录。部署采集器时，只有管理员入口 `scripts/worker-admin.sh.in` 可尝试通过 sudo 提权。Agent 以原账号运行。管理员在终端查看逐步日志，Agent 回包仍应只有一行。
+- 对照 `scripts/permissions.sh` 与 `lib/permissions.js.in` 核对手动检测和 Agent 上报。手动模式应在 Agent 实际运行账号下测试。检测仅查询 sudo 策略，不触发维护。
+- 从 `scripts/apt-policy.sh.in` 和 `scripts/apt-maintenance.sh` 沿 `cmake/PermissionScripts.cmake` 核对授权脚本、插件页面命令和维护助手。授权脚本放在节点的 `/opt/komari/patchkit/scripts/` 下，已安装助手的路径需要与 sudo 规则、权限检测和采集器保持一致。
 - 配置写入、批次读盘和命令构造都需考虑数据来源。无效前缀只阻止安装和升级。命令保存在宿主任务历史中，不能带入凭据。切换镜像时保留 HTTPS、固定版本、内嵌摘要和原子替换。
 - 区分两种排队状态。插件内的 `pending` 尚未派发，宿主返回 `queued_clients` 时已有任务 ID，插件按 `waiting` 轮询。两者都沿用提交时的前缀。回归时在 [双节点用例](../../../../tests/plugin.test.js) 中查找 `queued and in-flight downloads`，核对重载前后两个节点和新批次的实际命令。
 - 用 `tests/plugin.test.js` 覆盖旧批次、已下发与排队节点、错误配置、未授权请求和页面刷新后的预览。排查下载错误时按[部署说明](../../../../doc/deployment.md)区分缺少构建摘要、网络或证书不可达、文件校验失败和采集器自检失败。
@@ -19,9 +22,11 @@
 ## Worker 版本与升级
 
 - 先定位 `lib/worker.js` 的版本比较和回包解析，再检查 `lib/engine.js` 的 `worker()`、`recordWorker()` 和 `scheduleUpgrades()`。实际版本与目标版本分开，旧版查询快照只在缺少版本记录时提供初始值。
-- 对照[升级契约](../../../../doc/protocol.md#版本检测与升级)和 `src/plugin/deploy.sh.in`。安装与升级的回包标记不同。确认只在升级后运行自检，失败时能恢复旧文件，原生任务状态不明时不自动重发。安装路径、目标、源版本、下载地址和校验值均由服务端控制。
+- 对照[升级契约](../../../../doc/protocol.md#版本检测与升级)和 `scripts/worker-setup.sh.in`。安装与升级的回包标记不同。确认只在升级后运行自检，失败时能恢复旧文件，原生任务状态不明时不自动重发。安装路径、目标、源版本、下载地址和校验值均由服务端控制。
 - 用 `tests/plugin.test.js` 验证管理员开关、节点定时策略、在途任务和暂停重试，使用 `tests/integration.py` 检查系统总线中断时恢复的文件及历史。不要在真实节点上制造故障。
 
 ## 快照与页面
+
+新建的扫描会先用 `scripts/restart-services.sh` 检测待重启的服务。同步检查 `lib/services.js.in` 的解析、`engine.js` 中的批次和节点报告、`store.js` 的持久化校验及 `tests/services.test.js`。保留当前运行服务、候选包重启建议和整机重启标志各自的含义。权限受限、工具缺失或服务检测异常时不能宣称没有待重启的服务。
 
 用节点 UUID 和快照 ID 跟踪原生结果、`saveSnapshot()`、历史分页与筛选。旧成功结果仍可查看时，页面也应显示最新失败原因。清单截断时区分完整计数与可见行数。管理页面确认对话框要列出实际目标，异步刷新不能在用户不知情时切换目标或下载源。

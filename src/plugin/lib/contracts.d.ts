@@ -116,6 +116,15 @@ export interface PermissionReport {
   warning: 'ROOT_EXECUTION' | 'APT_PERMISSION_UNKNOWN' | null
 }
 
+export interface ServiceRestartReport {
+  status: 'ok' | 'partial' | 'unavailable' | 'failed'
+  source: 'needrestart' | 'dnf' | 'dnf5' | null
+  reason: 'permission' | 'missing' | 'timeout' | 'invalid' | 'failed' | null
+  checked_at: string
+  services: string[]
+  truncated: boolean
+}
+
 export interface RunEntry {
   uuid: string
   run_id: string
@@ -133,6 +142,7 @@ export interface RunEntry {
   worker_target: string | null
   worker_version: string | null
   setup_required?: true
+  restart_services: ServiceRestartReport | null
   permissions: PermissionReport | null
   operation?: MaintenanceRequest['operation']
   package?: string | null
@@ -147,6 +157,7 @@ export interface InventoryNode {
 }
 
 export interface NodeSummary extends InventoryNode {
+  restart_services: ServiceRestartReport | null
   permissions: PermissionReport | null
   worker: {
     version: string | null
@@ -182,7 +193,7 @@ export interface Endpoints {
   '/upgrades': Endpoint<'POST', { nodes: string[]; confirmed: true }, { run_id: string }>
   '/maintenance': Endpoint<'POST', { nodes: string[]; maintenance: MaintenanceRequest }, { run_id: string }>
   '/nodes/:uuid/logs': Endpoint<'GET', { uuid: string; run_id: string }, MaintenanceLogs>
-  '/nodes/:uuid/worker-setup': Endpoint<'GET', { uuid: string; run_id: string }, { run_id: string; command: string }>
+  '/nodes/:uuid/worker-setup': Endpoint<'GET', { uuid: string; run_id: string }, { run_id: string; command: string; local_command: string }>
   '/schedule': Endpoint<'POST', { nodes: string[]; enabled: boolean }, { ok: true }>
   '/runs/:id': Endpoint<'GET', { id: string }, { run_id: string; entries: RunEntry[] }>
   '/nodes/:uuid/history': Endpoint<'GET', { uuid: string }, { entries: RunEntry[] }>

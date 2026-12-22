@@ -3,7 +3,9 @@
 | 目标 | 入口 |
 | --- | --- |
 | 安装插件、配置下载镜像、部署节点或排查错误 | [部署与运维](deployment.md) |
+| 下载并校验权限检测、采集器配置和 APT 授权脚本，查看步骤日志与错误 | [独立脚本和日志](deployment.md#独立脚本和日志) |
 | Agent 没有 root 权限，如何配置采集器 | [复制并执行管理员配置命令](deployment.md#普通账号的-agent) |
+| 查看受影响的服务名、来源和检测限制 | [待重启服务](deployment.md#查看待重启服务) |
 | 检查 Agent 远程执行、root 身份和 APT 授权 | [执行权限检测](deployment.md#执行权限检测) |
 | 刷新索引、升级已安装包、单独授权或撤销 | [APT 维护命令](deployment.md#apt-维护命令)、[配置和撤销 APT 授权](deployment.md#配置和撤销-apt-授权) |
 | 跟踪维护进度、查看执行日志 | [页面与 SSH 操作](deployment.md#跟踪进度与查看日志)、[状态 JSON](protocol.md#apt-任务进度查询) |

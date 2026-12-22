@@ -1,0 +1,277 @@
+# Fixed deployment task. Only the administrator wrapper requests diagnostics.
+set -eu
+admin=${1-}
+# Komari combines stdout and stderr. Only emit our own diagnostics on the
+# administrator's original stderr. Never echo tool output or download URLs.
+if [ "$admin" = setup-worker ]; then exec 3>&2; else exec 3>/dev/null; fi
+exec 2>/dev/null
+PATH=/usr/local/bin:/usr/bin:/bin
+export PATH
+umask 077
+marker='PATCHKIT-@MODE@/1'
+from='@FROM_VERSION@'
+url='@DEFAULT_PREFIX@@ASSET_PATH@'
+tmp=
+policy_tmp=
+policy_added=
+scripts_added=
+backup=
+code=DEPLOY_FAILED
+reason=
+step=START
+log() {
+    printf '[PatchKit][%s][%s] %s\n' "$1" "$2" "$3" >&3 || :
+}
+info() {
+    step=$1
+    log INFO "$step" "$2"
+}
+fail() {
+    code=$1
+    reason=$2
+    exit 1
+}
+abort() {
+    trap - EXIT
+    trap '' HUP INT TERM
+    log ERROR "$code" "部署失败 [$step] ${reason:-操作意外中断，请检查系统工具和文件权限。}"
+    if [ -n "$backup" ]; then
+        info ROLLBACK '正在恢复原采集器。'
+        if [ ! -f "$backup" ] || [ -L "$backup" ]; then
+            code=UPGRADE_ROLLBACK_FAILED
+        elif [ "$backup" -ef "$target" ]; then
+            # The rename never happened.
+            rm -f -- "$backup" || code=UPGRADE_ROLLBACK_FAILED
+            info ROLLBACK '原采集器未被替换。'
+        elif mv -Tf -- "$backup" "$target"; then
+            code=UPGRADE_ROLLED_BACK
+            info ROLLBACK "已恢复原采集器 v$from。"
+        else
+            # Leave the original file for manual recovery.
+            code=UPGRADE_ROLLBACK_FAILED
+        fi
+        if [ "$code" = UPGRADE_ROLLBACK_FAILED ]; then
+            log ERROR "$code" "恢复失败，请人工核对 $target 和 $backup。"
+        fi
+    fi
+    if [ -n "$tmp$policy_tmp$policy_added$scripts_added" ]; then
+        info CLEANUP '正在清理临时文件和本次新增的授权脚本。'
+        for file in "$tmp" "$policy_tmp" "$policy_added"; do
+            [ -z "$file" ] || rm -f -- "$file" || log ERROR CLEANUP_FAILED "请人工检查残留文件 $file。"
+        done
+        [ -z "$scripts_added" ] || rmdir -- "$scripts_added" || log ERROR CLEANUP_FAILED "请人工检查 $scripts_added 目录。"
+    fi
+    printf '%s %s\n' "$marker" "$code"
+    exit 1
+}
+trap abort EXIT
+trap 'fail DEPLOY_FAILED "收到中断信号，已停止部署。"' HUP INT TERM
+trusted() {
+    [ ! -L "$1" ] || fail DEPLOY_PERMISSION "$1 是符号链接，请检查实际安装路径。"
+    attrs=$(stat -c '%u:%a' "$1") || fail DEPLOY_PERMISSION "无法读取 $1 的属主和权限，请确认路径可访问。"
+    owner=${attrs%:*}
+    mode=${attrs#*:}
+    log INFO PATH "$1（UID=$owner，mode=0$mode）"
+    [ "$owner" = 0 ] || fail DEPLOY_PERMISSION "$1 的属主 UID=$owner，要求 root（UID=0）。请管理员确认路径及内容可信后调整属主。"
+    [ "$((0$mode & 022))" = 0 ] || fail DEPLOY_PERMISSION "$1 的权限 mode=0$mode 允许组或其他用户写入，请管理员核实用途并收紧写入权限。"
+}
+info PLATFORM '正在核对系统和架构。'
+[ "$(uname -s):$(uname -m)" = Linux:x86_64 ] || fail DEPLOY_UNSUPPORTED '此构建仅支持 Linux x86-64。'
+info PRIVILEGES '正在检查执行身份。'
+uid=$(id -u) || fail DEPLOY_FAILED '无法读取当前用户 ID，请检查 id 命令。'
+case "$uid" in
+    0) ;;
+    ''|*[!0-9]*) fail DEPLOY_FAILED '当前用户 ID 无效。' ;;
+    *)
+        [ "$admin" != setup-worker ] || fail DEPLOY_PERMISSION "当前 UID=$uid，请由节点管理员使用 root 或 sudo 执行配置脚本。"
+        # Ordinary Agents can run a root-owned Worker. Stop before any writes,
+        # download or elevation and let the administrator complete this task.
+        trap - EXIT HUP INT TERM
+        printf '%s SETUP_REQUIRED\n' "$marker"
+        exit 0 ;;
+esac
+valid_prefix() {
+    [ "${#1}" -le 2048 ] || return 1
+    case "$1" in *[[:cntrl:]]*|*/../*|*/..|*/./*|*/.) return 1 ;; esac
+    label='[[:alnum:]]([[:alnum:]-]{0,61}[[:alnum:]])?'
+    printf '%s\n' "$1" | LC_ALL=C grep -Eq "^https://($label([.]$label)*|\\[[[:xdigit:]:]+\\])(:[0-9]{1,5})?(/[[:alnum:]_.~+:/-]*)?$" || return 1
+    host=${1#https://}
+    host=${host%%/*}
+    case "$host" in
+        *']') return 0 ;;
+        *:*) port=${host##*:}; [ "$port" -ge 1 ] && [ "$port" -le 65535 ] ;;
+    esac
+}
+# Only the standalone administrator script accepts arguments. Agent commands
+# already have a fixed source version, download URL and digest.
+if [ "$admin" = setup-worker ]; then
+    shift
+    info ARGUMENTS '正在检查源版本和下载参数。'
+    if [ "${1-}" = --from ]; then
+        # Keep the literal Agent marker unique in the rendered task.
+        operation=UPGRADE
+        marker="PATCHKIT-$operation/1"
+        from=${2-}
+        case "$from" in *[!0-9.]*|'') fail DEPLOY_FAILED '请为 --from 提供三段十进制版本号。' ;; esac
+        printf '%s\n' "$from" | LC_ALL=C grep -Eq '^(0|[1-9][0-9]{0,8})([.](0|[1-9][0-9]{0,8})){2}$' ||
+            fail DEPLOY_FAILED '源版本必须为三段十进制数，每段最多九位，不允许前导零。'
+        shift 2
+    fi
+    if [ "${1-}" = --prefix ]; then
+        valid_prefix "${2-}" || fail DEPLOY_FAILED '请为 --prefix 提供 HTTPS 目录，不要包含凭据、查询参数或路径跳转。'
+        url="${2%/}@ASSET_PATH@"
+        shift 2
+    fi
+    [ "$#" = 0 ] || fail DEPLOY_FAILED '仅接受可选参数 --from 原版本 和 --prefix HTTPS目录，请按此顺序提供。'
+fi
+if [ -n "$from" ]; then
+    [ "$from" != '@VERSION@' ] && printf '%s\n' "$from" '@VERSION@' | sort -V -C || fail WORKER_CHANGED '升级目标必须高于原版本，请重新检测版本。'
+fi
+dir=/opt/komari/patchkit
+info DIRECTORY "正在检查安装目录 $dir 及其上级目录。"
+for parent in /opt /opt/komari "$dir"; do
+    [ ! -L "$parent" ] || fail DEPLOY_PERMISSION "$parent 是符号链接，请检查实际安装路径。"
+    if [ ! -e "$parent" ]; then
+        [ -z "$from" ] || fail WORKER_CHANGED "升级所需的目录 $parent 已不存在，请重新检测版本。"
+        mkdir -m 0755 "$parent" || fail DEPLOY_PERMISSION "无法创建目录 $parent，请检查文件系统是否可写。"
+    fi
+    [ -d "$parent" ] || fail DEPLOY_PERMISSION "$parent 不是目录，请检查安装路径。"
+    trusted "$parent"
+done
+# Serialize even delayed Agent jobs without leaving a lock file on the node.
+info LOCK "正在锁定安装目录 $dir。"
+reason="无法打开 $dir，请检查目录的读取权限。"
+exec 9<"$dir"
+reason=
+command -v flock >/dev/null || fail DEPLOY_FAILED '未找到 flock，请安装 util-linux。'
+flock -n 9 || fail DEPLOY_FAILED '无法锁定安装目录，请确认其他部署任务已结束。'
+target="$dir/patchkit"
+previous="$dir/.patchkit.previous"
+info CURRENT '正在检查原文件和已安装版本。'
+[ ! -e "$previous" ] && [ ! -L "$previous" ] || fail UPGRADE_ROLLBACK_FAILED "存在未处理的备份 $previous，请人工核对后再部署。"
+check_current() {
+    [ ! -L "$target" ] || fail DEPLOY_PERMISSION "$target 是符号链接，拒绝替换。"
+    if [ -e "$target" ]; then
+        [ -f "$target" ] || fail DEPLOY_PERMISSION "$target 必须是普通文件。"
+        trusted "$target"
+        # Reinstalling the verified build can repair a lost execute bit.
+        if [ -z "$from" ] && [ ! -x "$target" ]; then
+            printf '%s  %s\n' '@DIGEST@' "$target" | sha256sum -c --status - || fail WORKER_CHANGED '现有文件无法执行，且摘要与目标不符，拒绝修复。'
+            return
+        fi
+        current=$(timeout -k 1 5 "$target" --version) || fail WORKER_CHANGED "无法读取 $target 的版本，请检查文件及执行权限。"
+        [ "$current" = "${from:-@VERSION@}" ] || fail WORKER_CHANGED "原版本与预期 v${from:-@VERSION@} 不符，请重新检测版本。旧版需选择升级采集器。"
+    else
+        [ -z "$from" ] || fail WORKER_CHANGED '原采集器不存在，请检查安装路径或改用首次安装。'
+    fi
+}
+check_current
+tmp=$(mktemp "$dir/.patchkit.XXXXXXXX") || fail DEPLOY_PERMISSION '无法创建采集器临时文件，请检查磁盘空间和目录权限。'
+if [ "$admin" = setup-worker ] && [ -z "$from" ] && [ -f "$target" ] &&
+    printf '%s  %s\n' '@DIGEST@' "$target" | sha256sum -c --status -; then
+    # Repair access offline without chmod'ing an existing inode or its hard links.
+    info REPAIR '现有文件摘要匹配，正在离线修复权限。'
+    cp -- "$target" "$tmp" || fail DEPLOY_PERMISSION '无法复制已验证的采集器，请检查磁盘空间。'
+else
+    info DOWNLOAD '正在下载采集器 v@VERSION@。'
+    command -v curl >/dev/null || fail DEPLOY_DOWNLOAD '未找到 curl，请先安装 curl。'
+    curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 75 --output "$tmp" "$url" || {
+        status=$?
+        case "$status" in
+            5|6) hint='域名解析失败，请检查 DNS 和代理设置。' ;;
+            7) hint='连接失败，请检查网络和下载源是否可达。' ;;
+            22) hint='服务器返回 HTTP 错误，请核对下载路径、版本和访问权限。' ;;
+            23) hint="无法写入临时文件，请检查 $dir 的可用空间。" ;;
+            28) hint='下载超时，请检查网络或更换镜像。' ;;
+            35|60|77) hint='TLS 连接或证书验证失败，请检查系统时间和 CA 证书。' ;;
+            *) hint='请检查下载源和网络设置。' ;;
+        esac
+        fail DEPLOY_DOWNLOAD "下载失败（curl 退出码 $status），$hint"
+    }
+fi
+info CHECKSUM '正在核对采集器 SHA-256。'
+printf '%s  %s\n' '@DIGEST@' "$tmp" | sha256sum -c --status - || fail DEPLOY_CHECKSUM '采集器摘要校验失败，请核对下载源与发布清单。'
+info VERSION '正在验证候选采集器版本。'
+chmod 0755 "$tmp" || fail DEPLOY_PERMISSION '无法为临时文件设置执行权限。'
+candidate=$(timeout -k 1 5 "$tmp" --version) || fail DEPLOY_FAILED '候选采集器未能启动，请检查挂载选项和执行权限。'
+[ "$candidate" = '@VERSION@' ] || fail DEPLOY_FAILED '采集器版本与目标 v@VERSION@ 不符，拒绝安装。'
+info CURRENT '正在再次核对原版本，防止覆盖期间发生的改动。'
+check_current
+# Stage a versioned, non-executable copy for the administrator. This task
+# never runs the policy script or modifies sudoers.
+if [ -x /usr/bin/apt-get ]; then
+    scripts="$dir/scripts"
+    policy="$scripts/apt-policy-v@VERSION@.sh"
+    info POLICY "正在核对授权脚本 $policy。本次部署不会执行授权。"
+    [ ! -L "$scripts" ] || fail DEPLOY_PERMISSION "$scripts 是符号链接，拒绝写入。"
+    if [ ! -e "$scripts" ]; then
+        mkdir -m 0755 "$scripts" || fail DEPLOY_PERMISSION "无法创建脚本目录 $scripts。"
+        scripts_added=$scripts
+    fi
+    [ -d "$scripts" ] || fail DEPLOY_PERMISSION "$scripts 必须是目录。"
+    trusted "$scripts"
+    if [ -e "$policy" ] || [ -L "$policy" ]; then
+        [ -f "$policy" ] || fail DEPLOY_PERMISSION "$policy 必须是普通文件。"
+        trusted "$policy"
+        printf '%s  %s\n' '@POLICY_DIGEST@' "$policy" | sha256sum -c --status - ||
+            fail DEPLOY_CHECKSUM '已有授权脚本与发布版本不符，请核对文件内容。'
+    else
+        policy_tmp=$(mktemp "$scripts/.apt-policy.XXXXXXXX") || fail DEPLOY_PERMISSION '无法创建临时授权脚本。'
+        cat > "$policy_tmp" <<'PATCHKIT_POLICY' || fail DEPLOY_PERMISSION '无法写入授权脚本，请检查磁盘空间。'
+@APT_POLICY@
+PATCHKIT_POLICY
+        printf '%s  %s\n' '@POLICY_DIGEST@' "$policy_tmp" | sha256sum -c --status - ||
+            fail DEPLOY_CHECKSUM '授权脚本摘要校验失败，请重新获取完整的配置命令。'
+        chmod 0644 "$policy_tmp" || fail DEPLOY_PERMISSION '无法为授权脚本设置 0644 权限。'
+        ln -T -- "$policy_tmp" "$policy" || fail DEPLOY_PERMISSION '无法安装授权脚本，请检查脚本目录和硬链接支持。'
+        policy_added=$policy
+        rm -f -- "$policy_tmp" || fail DEPLOY_PERMISSION '无法清理临时授权脚本。'
+        policy_tmp=
+    fi
+else
+    info POLICY '未检测到 apt-get，跳过 APT 授权脚本。'
+fi
+# Only the administrator's command changes access to the dedicated Worker
+# directory. Leave /opt and the Agent's own directory untouched.
+if [ "$admin" = setup-worker ]; then
+    info PERMISSIONS '正在将采集器归属设为 root:root，并为专用目录设置 0755 权限。'
+    chown 0:0 "$tmp" || fail DEPLOY_PERMISSION '无法调整采集器所有者，请检查文件系统挂载选项。'
+    chmod 0755 "$dir" || fail DEPLOY_PERMISSION "无法为 $dir 设置 0755 权限。"
+fi
+if [ -n "$from" ]; then
+    info BACKUP "正在备份原采集器 v$from。"
+    ln -T -- "$target" "$previous" || fail DEPLOY_FAILED '无法创建备份，请检查磁盘空间和硬链接支持。'
+    backup=$previous
+fi
+info INSTALL "正在原子替换 $target。"
+mv -Tf -- "$tmp" "$target" || fail DEPLOY_FAILED '无法替换采集器，请检查文件系统状态和目标路径。'
+tmp=
+if [ -n "$from" ]; then
+    # Only the digest-verified worker may issue this compact doctor frame.
+    info DOCTOR '正在运行新版自检，验证 PackageKit 查询。'
+    report=$(timeout -k 2 95 "$target" doctor) || {
+        case "$?" in 124|137) fail DEPLOY_FAILED '新版采集器自检超时，请检查系统负载和 PackageKit 服务。' ;; esac
+        case "$report" in
+            *'"code":"BUS_UNAVAILABLE"'*) fail DEPLOY_FAILED '自检失败，无法连接系统总线，请检查 D-Bus。' ;;
+            *'"code":"SERVICE_UNAVAILABLE"'*) fail DEPLOY_FAILED '自检失败，请检查 PackageKit 安装和服务状态。' ;;
+            *) fail DEPLOY_FAILED '新版采集器自检失败，请检查 PackageKit 后端和查询权限。' ;;
+        esac
+    }
+    case "$report" in
+        *[[:cntrl:]]*) fail DEPLOY_FAILED '自检回包含有异常控制字符。' ;;
+        'PATCHKIT/2 {'*'}') ;;
+        *) fail DEPLOY_FAILED '自检回包协议不匹配，请检查目标版本。' ;;
+    esac
+    for field in '"schema":2' '"collector_version":"@VERSION@"' '"action":"doctor"' '"status":"ok"' '"error":null' '"query":true'; do
+        case "$report" in
+            *"$field,"*|*"$field}"*) ;;
+            *) fail DEPLOY_FAILED '自检未确认目标版本及查询能力，请检查 PackageKit 后端。' ;;
+        esac
+    done
+    trap '' HUP INT TERM
+    info CLEANUP '自检通过，正在删除升级备份。'
+    rm -- "$backup" || fail DEPLOY_FAILED '无法清理升级备份，请检查目录权限。'
+fi
+trap - EXIT HUP INT TERM
+info DONE '采集器 v@VERSION@ 已部署。请在插件页面检测版本并执行节点自检。'
+printf '%s OK @DIGEST@\n' "$marker"

@@ -15,6 +15,8 @@ from integration import BINARY, PLUGIN, REMOTE, INSTALL_DIR, VERSION, check, doc
 
 ACCOUNT = "patchkitprobe"
 HELPER = INSTALL_DIR + "/apt-maintenance"
+POLICY = PLUGIN.with_name("patchkit-apt-policy.sh")
+POLICY_PATH = f"{INSTALL_DIR}/scripts/apt-policy-v{VERSION}.sh"
 IMAGE = b"""FROM ubuntu:24.04
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends sudo
 """
@@ -25,6 +27,8 @@ def generated_commands():
         script = bundle.read("pages/apt-grants.js")
         deployment = bundle.read("lib/deployment.js")
         probe = bundle.read("lib/permissions.js")
+        check(bundle.read("scripts/patchkit-apt-policy.sh") == POLICY.read_bytes(),
+              "Plugin ZIP and Release have different APT policies")
     # Execute exactly the asset loaded by the admin page, with no DOM or network.
     js = """
 const vm = require('node:vm'), fs = require('node:fs')
@@ -44,7 +48,9 @@ require('node:assert').ok(exported(deployment).command.includes('\\n'+policy+'\\
 process.stdout.write(JSON.stringify([commands, fallback, policy, exported(probe).permissionCommand, grant({installOnly:true})]))
 """
     inputs = json.dumps([s.decode() for s in (script, deployment, probe)]).encode()
-    return json.loads(subprocess.check_output(["node", "-e", js], input=inputs))
+    commands, fallback, policy, probe, install_only = json.loads(subprocess.check_output(["node", "-e", js], input=inputs))
+    check(POLICY.read_bytes() == (policy + "\n").encode(), "Release policy differs from the plugin's embedded script")
+    return commands, fallback, probe, install_only
 
 
 def main():
@@ -70,6 +76,26 @@ def main():
         def policy(verb, allowed):
             run("sudo", "-n", "-k", "-l", "-u", "root", "--", HELPER, verb, user=ACCOUNT, code=0 if allowed else 1)
 
+        def configure(command, *steps, error=None, user="root"):
+            result = subprocess.run(["docker", "exec", "--user", user, node, "sh", "-ec", command],
+                                    capture_output=True, encoding="utf-8", timeout=60)
+            log = result.stderr
+            check(result.returncode == (1 if error else 0), f"Unexpected policy status: {log}")
+            check(log.startswith("[PatchKit][INFO][ADMIN] "), f"Missing first step: {log}")
+            pos = 0
+            for step in steps:
+                pos = log.find(f"[PatchKit][INFO][{step}] ", pos)
+                check(pos >= 0, f"Missing or out-of-order policy step {step}: {log}")
+                pos += 1
+            if error:
+                check(f"[PatchKit][ERROR][{error}] " in log, f"Expected {error}: {log}")
+                check(not result.stdout and "[COMPLETE]" not in log, "Failed policy reported success")
+            else:
+                check("[ERROR]" not in log and "[INFO][COMPLETE]" in log.splitlines()[-1], log)
+                check(result.stdout.startswith("PatchKit ") and len(result.stdout.splitlines()) == 1,
+                      "Policy diagnostics leaked to stdout")
+            return log
+
         run("useradd", "-M", ACCOUNT)
         run("mkdir", "-p", INSTALL_DIR)
         docker("cp", BINARY, node + ":/run/test-worker")
@@ -83,22 +109,25 @@ for n in 1 2 3 4 5 6 7 8 9 10; do
     package pkfixture-extra-$n 2
 done
 """)
-        commands, fallback, setup, probe, install_only = generated_commands()
+        commands, fallback, probe, install_only = generated_commands()
         grant_index, grant_upgrades, grant_both, revoke_index, revoke_upgrades, revoke_both = commands
-        setup_path = f"{INSTALL_DIR}/apt-policy-v{VERSION}.sh"
-        run("sh", "-ec", f"cat > {setup_path} <<'PATCHKIT_POLICY'\n{setup}\nPATCHKIT_POLICY")
+        docker("cp", POLICY, node + ":/run/policy.sh")
+        run("install", "-D", "-o", "root", "-g", "root", "-m", "0644", "/run/policy.sh", POLICY_PATH)
         existing = run("ls", "-A", "/etc/sudoers.d")
+        configure(f"/bin/sh {POLICY_PATH} install-helper", error="ADMIN_REQUIRED", user=ACCOUNT)
         # Explicitly reject a user-owned binary, then reproduce the documented
         # install regardless of the UID Docker assigned to the copied asset.
-        run("sh", "-ec", install_only, code=1)
+        configure(install_only, "REQUEST", "SUDOERS", "LOCK", "VALIDATE_SUDOERS", "WORKER", "CLEANUP",
+                  error="PATH_OWNER")
         run("test", "!", "-e", HELPER)
         run("install", "-o", "root", "-g", "root", "-m", "0755", "/run/test-worker", REMOTE)
-        run("sh", "-ec", install_only)
+        configure(install_only, "WORKER", "TOOLS", "HELPER", "HELPER_INSTALLED", "VERIFY", "CLEANUP")
         check(existing == run("ls", "-A", "/etc/sudoers.d"), "Helper installation granted a privilege")
         run("test", "-x", HELPER)
-        run("sh", "-ec", grant_index.replace(ACCOUNT, "root"), code=1)
-        run("sh", "-ec", fallback)
-        run("sh", "-ec", grant_index)
+        configure(grant_index.replace(ACCOUNT, "root"), "REQUEST", error="INVALID_ACCOUNT")
+        configure(grant_index.replace(ACCOUNT, "missingagent"), "ACCOUNT", error="ACCOUNT_UNKNOWN")
+        configure(fallback, "ACCOUNT", "HELPER_EXISTS", "RULE_CHECK", "GRANT", "VERIFY", "VERIFY_RULE")
+        configure(grant_index, "RULE_UNCHANGED", "VERIFY_RULE")
         policy("update", True)
         policy("upgrade", False)
         policy("upgrade-package", False)
@@ -130,7 +159,7 @@ EOF""")
         check(any(e["stage"] == "downloading" for e in done["events"]), "Missing APT download progress")
         check("/repo" not in json.dumps(done), "Leaked APT source in status")
         check(version("a") == "1", "Index refresh upgraded a package")
-        run("sh", "-ec", grant_upgrades)
+        configure(grant_upgrades, "GRANT", "VERIFY_RULE", "VERIFY_RULE")
         policy("upgrade", True)
         policy("upgrade-package", True)
         check(run("sh", "-ec", probe, user=ACCOUNT).endswith(" managed managed"), "Wrong helper permissions")
@@ -182,22 +211,31 @@ printf 'Package: pkfixture-a\\nPin: version 1\\nPin-Priority: 1100\\n' > /etc/ap
         check(version("a") == "2", "A pinned package was downgraded")
         print("New dependency and pinned downgrades were blocked", flush=True)
 
-        run("sh", "-ec", revoke_index)
+        configure(revoke_index, "RULE_CHECK", "REVOKE", "VERIFY")
         policy("update", False)
         policy("upgrade", True)
-        run("sh", "-ec", grant_both)
-        run("sh", "-ec", revoke_upgrades)
+        configure(grant_both, "GRANT", "RULE_UNCHANGED")
+        configure(revoke_upgrades, "REVOKE")
         policy("update", True)
         policy("upgrade", False)
         policy("upgrade-package", False)
-        run("sh", "-ec", revoke_both)
-        run("sh", "-ec", revoke_both)
+        configure(revoke_both, "REVOKE", "RULE_UNCHANGED")
+        configure(revoke_both, "RULE_UNCHANGED", "RULE_UNCHANGED")
         policy("update", False)
         run("visudo", "-cq")
         foreign = f"/etc/sudoers.d/komari-patchkit-{ACCOUNT}-upgrade"
         run("sh", "-ec", f"echo '# existing policy' > {foreign}; chmod 0440 {foreign}")
-        run("sh", "-ec", grant_both, code=1)
-        run("sh", "-ec", revoke_upgrades, code=1)
+        run("rm", HELPER)
+        log = configure(grant_both, "HELPER_INSTALLED", "GRANT", "ROLLBACK", "ROLLBACK_RULE",
+                        "ROLLBACK_HELPER", "CLEANUP", error="RULE_CONFLICT")
+        check(log.index("[RULE_CONFLICT]") < log.index("[ROLLBACK]") and "existing policy" not in log,
+              "Rollback diagnostics lost the original error or leaked sudoers contents")
+        run("test", "!", "-e", HELPER)
+        configure(grant_index, "HELPER_INSTALLED", "GRANT")
+        configure(revoke_both, "REVOKE", "ROLLBACK", "ROLLBACK_RULE", error="RULE_CONFLICT")
+        policy("update", True)
+        configure(revoke_index, "REVOKE")
+        configure(revoke_upgrades, error="RULE_CONFLICT")
         check(run("cat", foreign) == "# existing policy", "Overwrote an external sudoers entry")
         run("test", "!", "-e", f"/etc/sudoers.d/komari-patchkit-{ACCOUNT}-update")
         print("Independent, repeatable revocation passed", flush=True)
