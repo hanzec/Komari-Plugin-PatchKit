@@ -916,6 +916,42 @@ test('only an explicit non-root deployment result requests manual setup', () => 
   }
 })
 
+test('failed deployment diagnostics are bounded and old frames stay compatible', () => {
+  const result = (action, output, exit_code) =>
+    workerResult({ action }, { worker_from: '0.1.5' }, { result: output, exit_code })
+  const deploy = 'PATCHKIT-DEPLOY/1 '
+  const frame = deploy + 'DEPLOY_DOWNLOAD 1002 DOWNLOAD'
+  const line = 'PATCHKIT-LOG/1 [DOWNLOAD] curl failed (exit 22): returned error 404'
+  assert.deepEqual(result('deploy', frame, 1), {
+    error: 'DEPLOY_DOWNLOAD', agent_uid: 1002, deployment_step: 'DOWNLOAD',
+  })
+  assert.deepEqual(result('deploy', frame + '\n' + line + '\n', 1), {
+    error: 'DEPLOY_DOWNLOAD', agent_uid: 1002, deployment_step: 'DOWNLOAD',
+    deployment_log: ['[DOWNLOAD] curl failed (exit 22): returned error 404'],
+  })
+  assert.deepEqual(
+    result('upgrade', 'PATCHKIT-UPGRADE/1 UPGRADE_ROLLED_BACK 1000 DOCTOR\nPATCHKIT-LOG/1 [DOCTOR] failed\n', 1),
+    {
+      error: 'UPGRADE_ROLLED_BACK', version: '0.1.5', agent_uid: 1000, deployment_step: 'DOCTOR',
+      deployment_log: ['[DOCTOR] failed'],
+    }
+  )
+  const tooMany = Array.from({ length: 13 }, (_, i) => 'PATCHKIT-LOG/1 line ' + i).join('\n')
+  for (const output of [
+    frame + '\nunknown line',
+    frame + '\nPATCHKIT-LOG/1 ',
+    frame + '\nPATCHKIT-LOG/1 bad\u0001char',
+    frame + '\n' + tooMany,
+    frame + '\nPATCHKIT-LOG/1 ' + 'x'.repeat(241),
+    frame + '\nPATCHKIT-LOG/1 ' + 'x'.repeat(5000),
+    deploy + 'OK ' + deployment.digest + '\nPATCHKIT-LOG/1 success log',
+  ]) {
+    const exit = output.includes('\nPATCHKIT-LOG/1 success log') ? 0 : 1
+    assert.deepEqual(result('deploy', output, exit), { error: 'DEPLOY_FAILED' })
+  }
+  assert.deepEqual(result('version', deployment.version + '\nPATCHKIT-LOG/1 extra', 0), { error: 'INVALID_RESULT' })
+})
+
 test('Privilege Helper is offline and independent of Agent downloads and upgrade parameters',
   { skip: !deployment.digest }, () => {
     const file = fs.readFileSync(path.join(plugin, 'scripts/privilege-helper.sh'))
@@ -1049,6 +1085,27 @@ test('deploy shares the node lock, survives reload and never creates a scan snap
     h.complete(h.tasks[1], 'PATCHKIT-DEPLOY/1 OK ' + '0'.repeat(64))
     await h.tick(2500)
     assert.equal(h.svc.run(second.run_id)[0].error, 'DEPLOY_FAILED')
+  })
+
+test('failed deployment diagnostics survive reload and stay with the batch',
+  { skip: !deployment.digest }, async (t) => {
+    const h = harness(t)
+    await h.request('/nodes')
+    const { run_id } = await h.request('/deployments', { nodes: [A], confirmed: true })
+    await h.tick()
+    h.complete(h.tasks[0],
+      'PATCHKIT-DEPLOY/1 DEPLOY_DOWNLOAD 1002 DOWNLOAD\n' +
+      'PATCHKIT-LOG/1 [DOWNLOAD] curl failed (exit 22): returned error 404\n', 1)
+    await h.tick(2500)
+    const expected = ['[DOWNLOAD] curl failed (exit 22): returned error 404']
+    const row = h.svc.run(run_id)[0]
+    assert.equal(row.error, 'DEPLOY_DOWNLOAD')
+    assert.deepEqual(row.deployment_log, expected)
+    assert.deepEqual(h.svc.describe(h.nodes[A]).last.deployment_log, expected)
+    h.reload()
+    await h.request('/nodes')
+    assert.deepEqual(h.svc.run(run_id)[0].deployment_log, expected)
+    assert.deepEqual(h.svc.history(A)[0].deployment_log, expected)
   })
 
 test('admin session, CSRF, origin, node scope, body allowlist and field redaction', async (t) => {

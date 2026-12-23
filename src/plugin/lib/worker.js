@@ -30,18 +30,43 @@ function validDeploymentStep(step) {
   return steps.has(step)
 }
 
+const LOG_PREFIX = 'PATCHKIT-LOG/1 '
+const MAX_LOG_LINES = 12
+const MAX_LOG_LINE = 240
+const MAX_RESULT = 4096
+
+function parseDeploymentLog(lines) {
+  if (!lines.length) return []
+  if (lines.length > MAX_LOG_LINES) return null
+  const log = []
+  for (const line of lines) {
+    if (!line.startsWith(LOG_PREFIX)) return null
+    const text = line.slice(LOG_PREFIX.length)
+    if (!text || text.length > MAX_LOG_LINE || !/^[\x20-\x7e]+$/.test(text)) return null
+    log.push(text)
+  }
+  return log
+}
+
 function workerResult(run, e, row) {
-  const output = typeof row.result === 'string' && row.result.length <= 256
-    ? row.result.replace(/\r?\n$/, '') : ''
-  if (row.exit_code === -1 && output === 'Remote control is disabled.') return { error: 'REMOTE_DISABLED' }
+  const raw = typeof row.result === 'string' && row.result.length <= MAX_RESULT
+    ? row.result.replace(/\r\n/g, '\n').replace(/\n$/, '') : ''
+  const lines = raw ? raw.split('\n') : []
+  const output = lines.shift() || ''
+  if (row.exit_code === -1 && output === 'Remote control is disabled.' && !lines.length)
+    return { error: 'REMOTE_DISABLED' }
   if (run.action === 'version') {
     if (row.exit_code !== 0) return { error: 'START_FAILED' }
+    if (lines.length) return { error: 'INVALID_RESULT' }
     return validVersion(output) ? { version: output } : { error: 'INVALID_RESULT' }
   }
   const upgrade = run.action === 'upgrade'
   const marker = upgrade ? 'PATCHKIT-UPGRADE/1 ' : 'PATCHKIT-DEPLOY/1 '
   const invalid = { error: 'DEPLOY_FAILED' }
   if (!output.startsWith(marker)) return invalid
+  const log = parseDeploymentLog(lines)
+  if (!log) return invalid
+  const details = log.length ? { deployment_log: log } : {}
   const fields = output.slice(marker.length).split(' ')
   const status = fields.shift()
   if (status === 'OK' && (!run.digest || fields.shift() !== run.digest)) return invalid
@@ -59,15 +84,20 @@ function workerResult(run, e, row) {
     if (fields.length) return invalid
   }
   if (row.exit_code === 0) {
+    if (log.length) return invalid
     if (status === 'SETUP_REQUIRED' && meta.agent_uid !== 0) return { setup_required: true, ...meta }
     if (status === 'OK') return { version: run.worker_target || deployment.version, ...meta }
   }
   if (row.exit_code === 1) {
-    if (upgrade && status === 'UPGRADE_ROLLED_BACK') return { error: status, version: e.worker_from, ...meta }
+    if (upgrade && status === 'UPGRADE_ROLLED_BACK')
+      return { error: status, version: e.worker_from, ...meta, ...details }
     if (/^(?:DEPLOY_(?:UNSUPPORTED|PERMISSION|DOWNLOAD|CHECKSUM|FAILED)|WORKER_CHANGED|UPGRADE_ROLLBACK_FAILED)$/.test(status))
-      return { error: status, ...meta }
+      return { error: status, ...meta, ...details }
   }
   return invalid
 }
 
-module.exports = { validVersion, workerStatus, workerResult, validAgentUid, validDeploymentStep }
+module.exports = {
+  validVersion, workerStatus, workerResult, validAgentUid, validDeploymentStep,
+  parseDeploymentLog, MAX_LOG_LINES, MAX_LOG_LINE,
+}

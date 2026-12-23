@@ -1,6 +1,6 @@
 # PatchKit v1 内部接口
 
-本文描述 v0.1.6。此版本由插件通过 Agent 下载并部署文件，Privilege Helper 独立检查环境和设置专用目录权限，沿用 v0.1.3 的 HTTP 前缀、采集器查询格式和 APT 维护命令，支持的版本号见[采集器协议](#采集器协议)。
+本文描述 v0.1.7。此版本由插件通过 Agent 下载并部署文件，Privilege Helper 独立检查环境和设置专用目录权限，沿用 v0.1.3 的 HTTP 前缀、采集器查询格式和 APT 维护命令，支持的版本号见[采集器协议](#采集器协议)。部署失败时回包附带的有界日志保存为条目 `deployment_log`。
 
 同源前缀为 `/api/patchkit/v1`。所有请求都要求 Komari 用户会话、admin 角色、用户 UUID 和实时节点范围。1.7.0 用户管理员拥有全局节点权限。访客返回 401，非管理员、Agent、API Key 或越界访问返回 403。服务端仅从当前清单投影 UUID、名称、分组及在线状态，已被移除的节点不会出现在接口中。
 
@@ -14,7 +14,7 @@
 | POST | `/scans` | `{"nodes":["<uuid>"],"action":"scan"}`，动作也可为 `doctor`、`version` 或 `permissions`。HTTP 202 返回 `run_id` |
 | POST | `/deployments` | 只接受 `{"nodes":["<uuid>"],"confirmed":true}`，HTTP 202 返回 `{"run_id":"<id>"}`，任务动作是 `deploy` |
 | POST | `/upgrades` | 同样只接受节点和确认标志，HTTP 202 返回 `run_id`，任务动作是 `upgrade`。逐个节点判定是否符合升级条件 |
-| GET | `/runs/:id` | 返回 `run_id`、范围内的 `entries`，含动作、来源、任务 ID、时间、状态和错误码 |
+| GET | `/runs/:id` | 返回 `run_id`、范围内的 `entries`，含动作、来源、任务 ID、时间、状态、错误码及失败部署的 `deployment_log` |
 | POST | `/maintenance` | 单节点操作，见[APT 任务进度查询](#apt-任务进度查询)。HTTP 202 返回 `run_id` |
 | GET | `/nodes/:uuid/logs` | 必填 `run_id`，返回 `{run_id,events,truncated}`，仅支持该节点的维护批次 |
 | GET | `/nodes/:uuid/worker-setup` | 必填 `run_id`，返回 `{run_id,agent_uid,command,local_command}`，仅支持该节点目录待授权或出现 `DEPLOY_PERMISSION` 的安装或升级批次 |
@@ -70,7 +70,7 @@ POST 必须使用 `application/json`，头 `X-PatchKit-CSRF` 使用当前用户�
 
 ## 节点本地 APT 维护
 
-v0.1.6 的 [APT 授权界面](deployment.md#配置和撤销-apt-授权)在浏览器本地生成命令，由节点管理员通过 SSH 审核并执行。「独立脚本」使用管理员下载并校验的 `patchkit-apt-policy.sh`，「节点脚本」调用 `/opt/komari/patchkit/scripts/apt-policy-v0.1.6.sh`，「完整脚本」通过标准输入提供同一份[管理脚本](../scripts/apt-policy.sh.in)。授权和撤销参数为指定账号、`grant` 或 `revoke`，以及 `update`、`upgrade` 两项中的一项或两项。单独传入 `install-helper` 时只安装助手，不修改 sudoers。插件不会提交账号或远程修改 sudoers。管理员通过独立的 `POST /maintenance` 接口确认系统维护。`POST /upgrades` 仅升级 PatchKit 采集器。
+v0.1.7 的 [APT 授权界面](deployment.md#配置和撤销-apt-授权)在浏览器本地生成命令，由节点管理员通过 SSH 审核并执行。「独立脚本」使用管理员下载并校验的 `patchkit-apt-policy.sh`，「节点脚本」调用 `/opt/komari/patchkit/scripts/apt-policy-v0.1.7.sh`，「完整脚本」通过标准输入提供同一份[管理脚本](../scripts/apt-policy.sh.in)。授权和撤销参数为指定账号、`grant` 或 `revoke`，以及 `update`、`upgrade` 两项中的一项或两项。单独传入 `install-helper` 时只安装助手，不修改 sudoers。插件不会提交账号或远程修改 sudoers。管理员通过独立的 `POST /maintenance` 接口确认系统维护。`POST /upgrades` 仅升级 PatchKit 采集器。
 
 [采集器 CLI](../src/collector/cli.cpp) 接受三种[本地维护命令](deployment.md#apt-维护命令)，以 `/usr/bin/sudo -n -k -u root -- /opt/komari/patchkit/apt-maintenance` 调用[维护助手](../scripts/apt-maintenance.sh)。助手只接收一个固定动作参数。
 
@@ -129,9 +129,9 @@ v0.1.6 的 [APT 授权界面](deployment.md#配置和撤销-apt-授权)在浏览
 | --- | ---: | --- |
 | `OK <sha256> <UID>` | 0 | 校验摘要，记录版本和 `agent_uid` |
 | `SETUP_REQUIRED <UID>` | 0 | 只有非零 UID 可申请专用目录，记录 `status="skipped"`、`setup_required=true`、`error=null`，保留旧版和快照，暂停同一目标自动重试 |
-| `<错误码> <UID> <步骤>` | 1 | 记录 `agent_uid` 和 `deployment_step`，例如 `HELPER_CHECKSUM` 表示权限助手校验失败，`CHECKSUM` 表示采集器校验失败 |
+| `<错误码> <UID> <步骤>` | 1 | 记录 `agent_uid`、`deployment_step` 和有界部署日志，例如 `HELPER_CHECKSUM` 表示权限助手校验失败，`CHECKSUM` 表示采集器校验失败 |
 
-旧版在途任务可缺少 UID 和步骤。插件不会根据历史错误猜测 UID，无法验证的旧授权命令需重新提交部署批次。
+失败帧之后可附带最多 12 行诊断，每行格式为 `PATCHKIT-LOG/1 <文本>`，文本只包含可打印 ASCII 字符，最长 240 字节，整个回包不超过 4096 字节。脚本记录失败码、步骤、curl 退出状态和错误、校验摘要差异、版本探测以及升级后自检结果等具体信息。插件校验后以 `deployment_log` 字符串数组保存在批次条目中，列表、批次、历史和重载后的记录都能读取，随任务历史到期清理。成功和 `SETUP_REQUIRED` 回包仍为单行。旧版在途任务可缺少 UID、步骤和日志。插件不会根据历史错误猜测 UID，无法验证的旧授权命令需重新提交部署批次。
 
 管理员通过 `GET /nodes/:uuid/worker-setup?run_id=…` 取得两条可选的单行 SSH 命令。`command` 从该批次下载目录获取 `privilege-helper.sh`，`local_command` 复制当前目录的同名脚本。两者均将文件写入私有临时文件，核对内置 SHA-256 后执行，再清理临时文件。`SETUP_REQUIRED` 对应 `grant UID`，`DEPLOY_PERMISSION` 对应只读的 `check UID`。助手仅检查环境、准备目录和调整目录权限。管理员核对 UID 后在目标节点 root 终端执行命令，逐步日志写到标准错误。成功后在插件中重试安装或升级。
 
@@ -139,7 +139,7 @@ v0.1.6 的 [APT 授权界面](deployment.md#配置和撤销-apt-授权)在浏览
 
 musl 全静态构建会将配套采集器的 SHA-256 写入插件。单独编译插件或使用系统 GLib 的动态开发构建时，插件缺少校验值，安装请求返回 HTTP 503 和 `DEPLOY_UNAVAILABLE`。下载地址不可达或缺少相应文件时，节点返回 `DEPLOY_DOWNLOAD`。校验值不一致时返回 `DEPLOY_CHECKSUM`，原文件保留。
 
-v0.1.6 以 root 远程安装或升级时，若节点的 `/usr/bin/apt-get` 可执行，还会在采集器的 `scripts/` 子目录写入归 root 所有的 `apt-policy-v0.1.6.sh`。已存在的同名脚本也须通过所有者、权限和 SHA-256 校验。部署不执行授权，不自动安装 `apt-maintenance` 或修改 sudoers。
+v0.1.7 以 root 远程安装或升级时，若节点的 `/usr/bin/apt-get` 可执行，还会在采集器的 `scripts/` 子目录写入归 root 所有的 `apt-policy-v0.1.7.sh`。已存在的同名脚本也须通过所有者、权限和 SHA-256 校验。部署不执行授权，不自动安装 `apt-maintenance` 或修改 sudoers。
 
 提交成功仅表示已创建批次。通过 `GET /api/patchkit/v1/runs/:id` 查看各节点结果。安装任务成功时退出码为 0，回包为 `PATCHKIT-DEPLOY/1 OK <sha256> <UID>`，校验值须与该批次一致。安装不生成查询快照，完成后需另外发起 `doctor` 验证 PackageKit。`deploy` 是插件任务动作，采集器的 PackageKit 查询命令为 `doctor` 和 `scan`，`status` 另用独立的 JSON 格式。
 
@@ -162,18 +162,18 @@ v0.1.6 以 root 远程安装或升级时，若节点的 `/usr/bin/apt-get` 可�
 
 ## 采集器协议
 
-采集器执行 `doctor` 或 `scan` 时，在标准输出写入协议头、一个空格、单行 UTF-8 JSON 和一个 LF，成功退出 0，失败退出非零值。协议头的版本号必须与 JSON 的 `schema` 相同。v0.1.6 插件接受以下组合。
+采集器执行 `doctor` 或 `scan` 时，在标准输出写入协议头、一个空格、单行 UTF-8 JSON 和一个 LF，成功退出 0，失败退出非零值。协议头的版本号必须与 JSON 的 `schema` 相同。v0.1.7 插件接受以下组合。
 
 | 协议头 | `schema` | `collector_version` | 包记录 |
 | --- | ---: | --- | --- |
-| `PATCHKIT/2` | 2 | `0.1.2`、`0.1.3`、`0.1.4`、`0.1.5`、`0.1.6` | 精简字段 |
+| `PATCHKIT/2` | 2 | `0.1.2`、`0.1.3`、`0.1.4`、`0.1.5`、`0.1.6`、`0.1.7` | 精简字段 |
 | `PATCHKIT/1` | 1 | `0.1.0`、`0.1.1`、早期预览版 `0.1.2` | 完整字段 |
 
-v0.1.2 至 v0.1.5 正式版插件只接受表中不高于各自版本号的组合。v0.1.6 采集器只输出 `PATCHKIT/2`，插件会拒绝标为 `PATCHKIT/1` 的 `0.1.6` 数据。请先更新插件，再按[节点部署说明](deployment.md)替换采集器。
+v0.1.2 至 v0.1.6 正式版插件只接受表中不高于各自版本号的组合。v0.1.7 采集器只输出 `PATCHKIT/2`，插件会拒绝标为 `PATCHKIT/1` 的 `0.1.7` 数据。请先更新插件，再按[节点部署说明](deployment.md)替换采集器。
 
 ### JSON 文档与样例
 
-[JSON Schema](result.schema.json) 定义了协议头之后的 JSON 对象。下表保留了 v0.1.2 的历史样例。v0.1.3 至 v0.1.6 继续使用相同的 v2 字段，`collector_version` 填对应版本号。样例为便于阅读保留了缩进。实际传输时使用单行 JSON，前面加对应的协议头和空格，结尾加 LF。
+[JSON Schema](result.schema.json) 定义了协议头之后的 JSON 对象。下表保留了 v0.1.2 的历史样例。v0.1.3 至 v0.1.7 继续使用相同的 v2 字段，`collector_version` 填对应版本号。样例为便于阅读保留了缩进。实际传输时使用单行 JSON，前面加对应的协议头和空格，结尾加 LF。
 
 | 场景 | `PATCHKIT/2` | `PATCHKIT/1` |
 | --- | --- | --- |

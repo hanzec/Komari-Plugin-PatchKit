@@ -2,7 +2,7 @@
 
 本版以单个 Komari Server 1.7.0 调度实例为基线。Agent 1.7.0 运行在目标 Linux 系统上。容器内 Agent 默认只能查看容器自身，不要为此自动挂载宿主机 D-Bus。
 
-v0.1.6 由插件通过 Agent [自动下载、校验并部署采集器](#通过-komari-远程安装)。[Privilege Helper](#独立脚本和日志) 只检查环境和设置目录权限。[普通账号的 Agent](#普通账号的-agent) 使用独立目录，无需 root 或通用 sudo 权限。
+v0.1.7 由插件通过 Agent [自动下载、校验并部署采集器](#通过-komari-远程安装)。[Privilege Helper](#独立脚本和日志) 只检查环境和设置目录权限。[普通账号的 Agent](#普通账号的-agent) 使用独立目录，无需 root 或通用 sudo 权限。
 
 v0.1.3 新增[执行权限检测](#执行权限检测)、[APT 维护命令](#apt-维护命令)和[授权界面](#配置和撤销-apt-授权)。只需盘点更新时，可跳过 APT 授权。安装采集器、自检和定时扫描都不会自动授予权限或升级系统软件包。
 
@@ -12,6 +12,7 @@ v0.1.3 新增[执行权限检测](#执行权限检测)、[APT 维护命令](#apt
 
 | 版本 | 采集器自身的运行依赖 | 安装方式 |
 | --- | --- | --- |
+| [v0.1.7](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.7) | 全静态采集器。目录权限与 APT 授权分别管理 | 插件按 Agent UID 部署，失败时展示具体部署日志 |
 | [v0.1.6](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.6) | 全静态采集器。目录权限与 APT 授权分别管理 | 插件按 Agent UID 部署，普通账号缺少专用目录时由管理员授权 |
 | [v0.1.5](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.5) | 全静态采集器。只读权限检测可在安装前运行 | 支持独立脚本、插件远程部署和手动安装 |
 | [v0.1.4](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.4) | 全静态采集器。可选的 APT 维护需要 sudo、维护助手和 APT 工具 | root Agent 可直接部署，普通账号由节点管理员执行配置命令 |
@@ -39,7 +40,7 @@ dnf install PackageKit dbus
 
 ## 2. 安装采集器
 
-下载 v0.1.6 的 [komari-plugin-patchkit.zip](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.6/komari-plugin-patchkit.zip) 和 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.6/SHA256SUMS)。核对插件的 SHA-256 后，在 Komari 后台「插件管理」上传并启用 ZIP。首次部署建议选一台测试机[远程安装](#通过-komari-远程安装)。已有旧版采集器时请先更新插件，再按[升级与回滚](#升级与回滚)操作。
+下载 v0.1.7 的 [komari-plugin-patchkit.zip](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.7/komari-plugin-patchkit.zip) 和 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.7/SHA256SUMS)。核对插件的 SHA-256 后，在 Komari 后台「插件管理」上传并启用 ZIP。首次部署建议选一台测试机[远程安装](#通过-komari-远程安装)。已有旧版采集器时请先更新插件，再按[升级与回滚](#升级与回滚)操作。
 
 插件根据 Agent 的有效 UID 选择下载目录。表中的 `<UID>` 代表实际数字，例如 `15151`。采集器在目标目录中名为 `patchkit`，权限助手名为 `privilege-helper.sh`。
 
@@ -52,15 +53,15 @@ dnf install PackageKit dbus
 
 ### 独立脚本和日志
 
-[本版 Release](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.6) 与完整插件 ZIP 的 `scripts/` 目录包含以下三个脚本。仓库中的 `.sh.in` 是构建模板，不能直接执行。
+[本版 Release](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.7) 与完整插件 ZIP 的 `scripts/` 目录包含以下三个脚本。仓库中的 `.sh.in` 是构建模板，不能直接执行。
 
 | 脚本 | 作用 | 执行身份 |
 | --- | --- | --- |
-| [privilege-helper.sh](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.6/privilege-helper.sh) | 检查环境、准备和授权 Agent 专用目录 | 普通账号可检查，root 可授权 |
-| [patchkit-permissions.sh](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.6/patchkit-permissions.sh) | 核对 UID、sudo 策略与 APT 权限 | Agent 实际运行账号 |
-| [patchkit-apt-policy.sh](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.6/patchkit-apt-policy.sh) | 安装维护助手、授予或撤销 APT 权限 | 节点管理员 |
+| [privilege-helper.sh](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.7/privilege-helper.sh) | 检查环境、准备和授权 Agent 专用目录 | 普通账号可检查，root 可授权 |
+| [patchkit-permissions.sh](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.7/patchkit-permissions.sh) | 核对 UID、sudo 策略与 APT 权限 | Agent 实际运行账号 |
+| [patchkit-apt-policy.sh](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.7/patchkit-apt-policy.sh) | 安装维护助手、授予或撤销 APT 权限 | 节点管理员 |
 
-**先校验脚本。** 在只有管理员能写入的目录保存下载的脚本与同版 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.6/SHA256SUMS)。以下示例核对 Privilege Helper，校验其他脚本时替换文件名。请确认输出为 `OK` 再执行。不要以 root 身份直接运行普通账号可修改的文件。
+**先校验脚本。** 在只有管理员能写入的目录保存下载的脚本与同版 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.7/SHA256SUMS)。以下示例核对 Privilege Helper，校验其他脚本时替换文件名。请确认输出为 `OK` 再执行。不要以 root 身份直接运行普通账号可修改的文件。
 
 ```sh
 file=privilege-helper.sh
@@ -106,13 +107,13 @@ printf 'exit=%s\n' "$rc"
 
 出现 `[PatchKit][ERROR][RULE_CONFLICT]` 时，先核对提示中的现有规则。脚本会保留冲突文件，若前一步新增过其他规则，还需查看后续回滚结果。更多情况见[错误码](#错误码)。
 
-这些日志留在执行脚本的终端或指定文件中，不会自动上传到 Komari。Agent 的远程部署回包保持单行，页面根据返回的步骤和错误码标出失败位置。通过页面查看 APT 维护任务的进度时，见[跟踪进度与查看日志](#跟踪进度与查看日志)。
+Privilege Helper 和权限检测脚本的诊断日志留在执行脚本的终端或指定文件中，不会自动上传到 Komari。远程安装或升级失败时，部署任务在首行结果帧后附带最多 12 行有界诊断，页面按失败步骤、错误码和可展开的部署日志展示下载错误、校验差异、版本探测或自检失败等具体原因；成功和目录待授权的回包保持单行。部署日志保存在批次条目中，随任务历史到期清理。通过页面查看 APT 维护任务的进度时，见[跟踪进度与查看日志](#跟踪进度与查看日志)。
 
 ### 配置下载镜像
 
 默认使用 GitHub Releases。若节点无法访问 GitHub，可按以下步骤配置 HTTPS 镜像。
 
-1. 将 [patchkit-linux-amd64](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.6/patchkit-linux-amd64) 和 [privilege-helper.sh](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.6/privilege-helper.sh) 原样放到同一版本目录，例如 `https://mirror.example.com/patchkit/v0.1.6/`。两者缺一不可。若自行构建，请使用同一次[完整构建](../README.md#构建插件和采集器)的插件 ZIP、采集器和脚本。
+1. 将 [patchkit-linux-amd64](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.7/patchkit-linux-amd64) 和 [privilege-helper.sh](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.7/privilege-helper.sh) 原样放到同一版本目录，例如 `https://mirror.example.com/patchkit/v0.1.7/`。两者缺一不可。若自行构建，请使用同一次[完整构建](../README.md#构建插件和采集器)的插件 ZIP、采集器和脚本。
 2. 进入 **插件设置 → Komari PatchKit → 采集器安装与升级**，在 **Worker 二进制下载地址前缀** 中填入 `https://mirror.example.com/patchkit`，点「保存并重载」。
 
 前缀留空恢复默认值 `https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download`。插件去掉末尾斜杠，自动追加 `/v{版本号}/` 和文件名。修改前缀只影响新建批次，已排队和执行中的任务仍使用提交时的地址。
@@ -128,7 +129,7 @@ printf 'exit=%s\n' "$rc"
 3. Agent 自动下载权限助手和采集器，分别与插件内置的 SHA-256 比对。权限助手校验通过后写入目标目录，部署任务不会执行它。采集器还须通过 `--version` 检查，随后才会原子替换。
 4. 在「查看结果」核对每台节点的结果。安装成功后点「节点自检」，通过后点「检查更新」。首次安装只验证文件与版本。安装不会修改系统软件包、PackageKit、Agent 或 sudo 策略。
 
-仅 root Agent 在有 `/usr/bin/apt-get` 的节点部署时，另存归 root 所有的 `/opt/komari/patchkit/scripts/apt-policy-v0.1.6.sh`，权限为 `0644`。此脚本不自动执行。普通账号按需使用[独立 APT 授权脚本](#配置和撤销-apt-授权)。
+仅 root Agent 在有 `/usr/bin/apt-get` 的节点部署时，另存归 root 所有的 `/opt/komari/patchkit/scripts/apt-policy-v0.1.7.sh`，权限为 `0644`。此脚本不自动执行。普通账号按需使用[独立 APT 授权脚本](#配置和撤销-apt-授权)。
 
 ### 普通账号的 Agent
 
@@ -167,6 +168,7 @@ Privilege Helper 会在必要时创建 `/opt/komari`，核对 `/opt/komari/patch
 
 将以下任一组文件复制到 Linux x86-64 节点。请勿混用不同版本的采集器和校验清单。
 
+- v0.1.7 使用 [patchkit-linux-amd64](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.7/patchkit-linux-amd64) 和 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.7/SHA256SUMS)。
 - v0.1.6 使用 [patchkit-linux-amd64](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.6/patchkit-linux-amd64) 和 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.6/SHA256SUMS)。
 - v0.1.5 使用 [patchkit-linux-amd64](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.5/patchkit-linux-amd64) 和 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.5/SHA256SUMS)。
 - v0.1.4 使用 [patchkit-linux-amd64](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.4/patchkit-linux-amd64) 和 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.4/SHA256SUMS)。
@@ -290,7 +292,7 @@ fi
 
 **3. 由节点管理员执行。** 页面仅在浏览器生成命令，不向服务器提交账号或下发授权。管理员逐台核对账号、动作、脚本内容和文件所有者，再点 **复制命令**，粘贴到该节点的管理员 SSH 终端执行。脚本通过 `sudo` 以 root 身份运行，需要 `visudo`、`flock`、`setsid`、`apt-get` 和 `dpkg` 等工具，且系统须启用 `/etc/sudoers.d`。授权过程不执行 APT 更新或升级。
 
-**普通账号使用「独立脚本」。** 将同版 [patchkit-apt-policy.sh](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.6/patchkit-apt-policy.sh) 放在节点上仅管理员可写的目录，进入该目录执行页面生成的一行命令。命令会复制脚本、校验 SHA-256，然后运行已验证的副本。也可[先手动校验](#独立脚本和日志)，再按以下示例同时授予两项权限。请把 `komari-agent` 换成实际账号，如只需一项，仅保留对应的 `update` 或 `upgrade`。
+**普通账号使用「独立脚本」。** 将同版 [patchkit-apt-policy.sh](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.7/patchkit-apt-policy.sh) 放在节点上仅管理员可写的目录，进入该目录执行页面生成的一行命令。命令会复制脚本、校验 SHA-256，然后运行已验证的副本。也可[先手动校验](#独立脚本和日志)，再按以下示例同时授予两项权限。请把 `komari-agent` 换成实际账号，如只需一项，仅保留对应的 `update` 或 `upgrade`。
 
 ```sh
 /usr/bin/sudo /bin/sh ./patchkit-apt-policy.sh komari-agent grant update upgrade
@@ -299,7 +301,7 @@ fi
 **只有 root Agent 远程部署过本版 APT 脚本时可用「节点脚本」。** 若 Agent 本身以 root 运行，可选「仅安装助手 → 生成安装命令」，无需填写账号或勾选权限。以下命令只安装助手，不添加或撤销 sudoers 规则。
 
 ```sh
-/usr/bin/sudo /bin/sh /opt/komari/patchkit/scripts/apt-policy-v0.1.6.sh install-helper
+/usr/bin/sudo /bin/sh /opt/komari/patchkit/scripts/apt-policy-v0.1.7.sh install-helper
 ```
 
 也可在页面改选 **完整脚本**。复制多行命令的全部内容，保留末行 `PATCHKIT_POLICY` 并按回车。多行命令内含同一份脚本，可直接完成本次授权、撤销或安装助手。
@@ -336,7 +338,7 @@ fi
 
 ### 错误码
 
-部署失败时，点「查看结果」核对失败步骤。`HELPER_DOWNLOAD` 和 `HELPER_CHECKSUM` 对应 `privilege-helper.sh`，`DOWNLOAD` 和 `CHECKSUM` 对应 `patchkit-linux-amd64`。`DOCTOR` 表示升级后自检。目录权限命令的详细日志在节点 SSH 终端查看。
+部署失败时，点「查看结果」核对失败步骤、错误码和「部署日志」。`HELPER_DOWNLOAD` 和 `HELPER_CHECKSUM` 对应 `privilege-helper.sh`，`DOWNLOAD` 和 `CHECKSUM` 对应 `patchkit-linux-amd64`。`DOCTOR` 表示升级后自检。目录权限命令的详细日志在节点 SSH 终端查看。
 
 | 现象 | 建议核对 |
 | --- | --- |

@@ -3,7 +3,9 @@ const fs = require('fs')
 const path = require('path')
 const { uuid, runId, taskId } = require('./identity')
 const { validStoredPrefix } = require('./download')
-const { validVersion, workerStatus, validAgentUid, validDeploymentStep } = require('./worker')
+const {
+  validVersion, workerStatus, validAgentUid, validDeploymentStep, MAX_LOG_LINES, MAX_LOG_LINE,
+} = require('./worker')
 const { validPermissions } = require('./permissions')
 const { validServices } = require('./services')
 const { validStoredMaintenance } = require('./maintenance')
@@ -40,6 +42,10 @@ function validRun(run, id) {
           (e.status === 'success' || e.status === 'failed' || (e.setup_required && e.agent_uid > 0)))) &&
         (e.deployment_step === undefined || (e.status === 'failed' && e.agent_uid !== undefined &&
           validDeploymentStep(e.deployment_step))) &&
+        (e.deployment_log === undefined || (e.status === 'failed' && (run.action === 'deploy' || run.action === 'upgrade') &&
+          Array.isArray(e.deployment_log) && e.deployment_log.length > 0 && e.deployment_log.length <= MAX_LOG_LINES &&
+          e.deployment_log.every((line) => typeof line === 'string' && line.length > 0 &&
+            line.length <= MAX_LOG_LINE && /^[\x20-\x7e]+$/.test(line)))) &&
         (e.setup_required === undefined || (e.setup_required === true && e.status === 'skipped' &&
           e.error === null && taskId(e.task_id) && !!e.command_hash && validVersion(run.worker_target) &&
           run.workerDownloadPrefix !== undefined && (run.action === 'deploy' ||

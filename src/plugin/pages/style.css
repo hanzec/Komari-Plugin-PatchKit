@@ -1,7 +1,5 @@
 :root {
   color-scheme: light dark;
-  --bg: #f3f5f9;
-  --bg-glow: radial-gradient(960px 320px at 50% -140px, #dbeafe66, transparent 70%);
   --card: #ffffff;
   --subtle: #f8fafc;
   --code-bg: #f1f5f9;
@@ -61,8 +59,6 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #0b1019;
-    --bg-glow: radial-gradient(960px 320px at 50% -140px, #1e3a8a38, transparent 70%);
     --card: #121926;
     --subtle: #172030;
     --code-bg: #1e293b;
@@ -117,7 +113,6 @@
 body {
   margin: 0;
   min-height: 100dvh;
-  background: var(--bg-glow) no-repeat, var(--bg);
   color: var(--text);
   font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   font-variant-numeric: tabular-nums;
@@ -1361,6 +1356,26 @@ label.workerSetupInfo { flex-wrap: nowrap; cursor: pointer; margin-bottom: 12px 
   border: 1px solid var(--tone-edge);
   color: var(--tone);
   font-size: 12.5px;
+}
+.deployLog {
+  margin-top: 8px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--subtle);
+  color: var(--text-2);
+}
+.deployLog summary {
+  cursor: pointer;
+  padding: 7px 10px;
+  font-size: 12.5px;
+  font-weight: 560;
+}
+.deployLogText {
+  margin: 0;
+  padding: 0 10px 9px;
+  font: 12px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 /* Deploy & Schedule Drawers */

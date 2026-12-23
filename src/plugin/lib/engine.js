@@ -116,6 +116,7 @@ function entry(run, e) {
     worker_version: e.worker_version || null,
     ...(e.agent_uid !== undefined ? { agent_uid: e.agent_uid } : {}),
     ...(e.deployment_step ? { deployment_step: e.deployment_step } : {}),
+    ...(e.deployment_log ? { deployment_log: e.deployment_log } : {}),
     ...(e.setup_required ? { setup_required: true } : {}),
     permissions: permissionsFor(e),
     restart_services: servicesFor(e),
@@ -265,6 +266,7 @@ function engine(server, root, clock) {
       if (setupRequired) delete e.setup_required
       delete e.agent_uid
       delete e.deployment_step
+      delete e.deployment_log
       throw err
     }
     const lock = locks.get(e.uuid)
@@ -550,6 +552,7 @@ function engine(server, root, clock) {
       const result = workerResult(run, e, row)
       if (result.agent_uid !== undefined) e.agent_uid = result.agent_uid
       if (result.deployment_step) e.deployment_step = result.deployment_step
+      if (result.deployment_log) e.deployment_log = result.deployment_log
       if (result.setup_required) return finish(run, e, 'skipped', null, true)
       if (result.version) e.worker_version = result.version
       return finish(run, e, result.error ? 'failed' : 'success', result.error)
@@ -638,13 +641,18 @@ function engine(server, root, clock) {
       }
       for (const pair of Array.from(locks.values())) {
         if (stopped) return
-        if (pair.e.status === 'sending') finish(pair.run, pair.e, 'unknown', 'DISPATCH_UNKNOWN')
-        if (pair.e.status === 'waiting') await poll(pair, false)
-        const { run, e } = pair
-        if (run.action === 'maintenance' && e.status === 'waiting' && !stopped)
-          await sampleMaintenance(run, e, online)
-        if (run.action === 'scan' && run.source === 'schedule' && e.status === 'success' &&
-          run.autoUpgradeDigest === deployment.digest && autoEligible(e.uuid, run.actor)) completed.push(pair)
+        try {
+          if (pair.e.status === 'sending') finish(pair.run, pair.e, 'unknown', 'DISPATCH_UNKNOWN')
+          if (pair.e.status === 'waiting') await poll(pair, false)
+          const { run, e } = pair
+          if (run.action === 'maintenance' && e.status === 'waiting' && !stopped)
+            await sampleMaintenance(run, e, online)
+          if (run.action === 'scan' && run.source === 'schedule' && e.status === 'success' &&
+            run.autoUpgradeDigest === deployment.digest && autoEligible(e.uuid, run.actor)) completed.push(pair)
+        } catch (err) {
+          // Keep polling other nodes when one record or RPC fails.
+          console.error('PatchKit: 节点任务状态刷新失败')
+        }
       }
       await scheduleUpgrades(completed)
       await scheduleDue()

@@ -144,6 +144,7 @@ export interface RunEntry {
   setup_required?: true
   agent_uid?: number
   deployment_step?: string
+  deployment_log?: string[]
   restart_services: ServiceRestartReport | null
   permissions: PermissionReport | null
   operation?: MaintenanceRequest['operation']

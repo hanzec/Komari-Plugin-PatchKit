@@ -273,7 +273,7 @@ class Api:
                 else:
                     check(MIRROR_URL in task["command"], "Worker upgrade did not use the configured mirror")
                 check(result["exit_code"] == (1 if error else 0), f"Unexpected {action} exit code")
-                payloads[row["uuid"]] = result["result"].strip()
+                payloads[row["uuid"]] = result["result"].strip().split("\n", 1)[0]
                 continue
             frame = result["result"]
             command = f'PATCHKIT_MAX_OUTPUT_KIB={limit_kib} "$worker" {action}'
@@ -739,6 +739,8 @@ def verify_privilege_helper(api, uid, container, digest, fixtures):
     failed, _ = api.run("deploy", [uid], error="DEPLOY_CHECKSUM")
     entry, = api.request(PREFIX + "runs/" + failed)["entries"]
     check(entry["deployment_step"] == "HELPER_CHECKSUM", "Agent did not identify the failed step")
+    check(entry.get("deployment_log") and any("sha256 mismatch" in line for line in entry["deployment_log"]),
+          f"Missing bounded deployment log: {entry}")
     check(docker("exec", container, "ls", "-A", private) == "", "Corrupt helper was installed")
 
     # Only a fresh confirmed plugin task may download and install the Worker.

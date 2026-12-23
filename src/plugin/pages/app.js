@@ -96,6 +96,18 @@ function explainEntry(e) {
   const step = deploymentSteps[e.deployment_step]
   return (typeof step === 'string' ? '失败步骤「' + step + '」(' + e.deployment_step + ')。' : '') + explain(e.error)
 }
+function deploymentLog(e) {
+  const lines = e?.deployment_log
+  if (!Array.isArray(lines) || !lines.length) return null
+  const details = el(
+    'details',
+    'deployLog',
+    el('summary', '', '部署日志 · ' + lines.length + ' 行'),
+    el('pre', 'deployLogText', lines.join('\n'))
+  )
+  details.open = true
+  return details
+}
 const running = (e) => ['pending', 'sending', 'waiting'].includes(e?.status)
 const actionNames = { scan: '检查更新', doctor: '节点自检', permissions: '检测权限', deploy: '安装采集器', version: '检测版本', upgrade: '升级采集器', maintenance: 'APT 维护' }
 const activity = { scan: '扫描', doctor: '自检', permissions: '权限检测', deploy: '安装', version: '版本检测', upgrade: '升级', maintenance: 'APT 维护' }
@@ -188,10 +200,20 @@ async function api(path, body) {
     options.headers = { 'Content-Type': 'application/json', 'X-PatchKit-CSRF': csrf }
     options.body = JSON.stringify(body)
   }
-  const response = await fetch('/api/patchkit/v1' + path, options)
-  const data = await response.json()
-  if (!response.ok) throw new Error(data.error)
-  return data
+  const controller = new AbortController()
+  options.signal = controller.signal
+  const timeout = setTimeout(() => controller.abort(), 15000)
+  try {
+    const response = await fetch('/api/patchkit/v1' + path, options)
+    const data = await response.json()
+    if (!response.ok) throw new Error(data.error)
+    return data
+  } catch (err) {
+    if (err && err.name === 'AbortError') throw new Error('RPC_UNAVAILABLE')
+    throw err
+  } finally {
+    clearTimeout(timeout)
+  }
 }
 
 // append() inserts all strings as text, including node names and package IDs.
@@ -850,20 +872,10 @@ async function refresh() {
     if ($('drawer').open && openedNode) {
       const updated = inventory.find((n) => n.uuid === openedNode.uuid)
       if (!updated) $('drawer').close()
-      else if (
-        updated.online !== openedNode.online ||
-        updated.name !== openedNode.name ||
-        updated.last?.run_id !== openedNode.last?.run_id ||
-        updated.last?.status !== openedNode.last?.status ||
-        updated.last?.maintenance?.updated_at !== openedNode.last?.maintenance?.updated_at ||
-        updated.worker?.checked_at !== openedNode.worker?.checked_at ||
-        updated.worker?.status !== openedNode.worker?.status ||
-        updated.worker?.auto_blocked !== openedNode.worker?.auto_blocked ||
-        updated.permissions?.checked_at !== openedNode.permissions?.checked_at ||
-        updated.restart_services?.checked_at !== openedNode.restart_services?.checked_at ||
-        updated.stale !== openedNode.stale
-      ) {
+      else if (JSON.stringify(updated) !== JSON.stringify(openedNode)) {
         showNode(updated, $('body').querySelector('.tabs [aria-selected=true]')?.dataset.view)
+      } else {
+        openedNode = updated
       }
     }
     if ($('drawer').open && refreshLogs) refreshLogs()
@@ -941,7 +953,7 @@ async function refresh() {
       $('refresh').disabled = false
       $('refresh').classList.remove('is-loading')
       const fast = inventory.some(filters.running) || (batch && !batch.done)
-      if (!document.hidden) timer = setTimeout(refresh, fast ? 4000 : 60000)
+      if (!document.hidden) timer = setTimeout(refresh, fast ? 2000 : 5000)
     }
   }
 }
@@ -1394,6 +1406,8 @@ function events(entries, history) {
     if (hasSetupCommand(e) && (!history || openedNode?.last?.run_id !== e.run_id)) event.append(workerSetup(e))
     if (e.error && e.error !== e.permissions?.error)
       event.append(el('div', remoteDisabled(e) ? 'eventError neutral' : 'eventError bad', explainEntry(e)))
+    const log = deploymentLog(e)
+    if (log) event.append(log)
     if (e.permissions) event.append(permissionDetails(e.permissions))
     if (e.action === 'maintenance') {
       if (!e.maintenance && e.package) event.append(el('code', '', e.package))
@@ -1552,6 +1566,8 @@ function showNode(n, preferred) {
   if (n.last?.error && n.last.error !== n.permissions?.error) {
     const tone = remoteDisabled(n.last) ? 'neutral' : 'bad'
     status.append(el('div', 'notice ' + tone, el('span', 'noticeIcon', svgIcon('alert')), el('span', '', explainEntry(n.last))))
+    const log = deploymentLog(n.last)
+    if (log) status.append(log)
   }
   status.append(restartServices(n.restart_services))
   status.append(permissionDetails(n.permissions))
@@ -1782,5 +1798,11 @@ document.addEventListener('keydown', (event) => {
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) clearTimeout(timer)
   else refresh()
+})
+window.addEventListener('focus', () => {
+  if (!document.hidden) refresh()
+})
+window.addEventListener('online', () => {
+  if (!document.hidden) refresh()
 })
 refresh()

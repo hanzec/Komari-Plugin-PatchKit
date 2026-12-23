@@ -2,7 +2,7 @@
   "name": "Komari PatchKit",
   "short": "patchkit",
   "icon": "Package",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "description": "通过原版 Agent 管理采集器，使用 PackageKit 只读盘点更新。支持权限检测、定时扫描和历史快照。管理员可确认单节点 APT 维护、跟踪进度并查看日志。",
   "komari": ">=1.7.0",
   "entry": "script.js",
