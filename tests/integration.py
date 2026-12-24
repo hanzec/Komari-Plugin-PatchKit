@@ -489,10 +489,10 @@ def verify(api, containers, digest, fixtures):
         check(docker("exec", container, "cat", "/run/patchkit-downloads").splitlines()
               == [RELEASE_URL, MIRROR_URL, MIRROR_URL],
               f"{container}: unexpected downloads after checksum failure")
-        docker("cp", BINARY, container + ":" + REMOTE)
-        docker("exec", container, "chmod", "0755", REMOTE)
         docker("cp", BINARY, container + ":/run/patchkit-release")
-        docker("exec", container, "chmod", "644", "/run/patchkit-release")
+        docker("exec", container, "chmod", "0644", "/run/patchkit-release")
+        docker("exec", container, "install", "-o", "0", "-g", "0", "-m", "0755",
+               "/run/patchkit-release", REMOTE)
     for uid in ids:
         entry = next(row for row in api.request(PREFIX + f"runs/{failed}")["entries"] if row["uuid"] == uid)
         check(entry.get("agent_uid") == 0 and entry.get("deployment_step") == "CHECKSUM"
