@@ -3,21 +3,101 @@ const fs = require('fs')
 const path = require('path')
 const { uuid, runId, taskId } = require('./identity')
 const { validStoredPrefix } = require('./download')
-const {
-  validVersion, workerStatus, validAgentUid, validDeploymentStep, MAX_LOG_LINES, MAX_LOG_LINE,
-} = require('./worker')
+const { validVersion, workerStatus, validAgentUid, validDeploymentStep } = require('./worker')
 const { validPermissions } = require('./permissions')
 const { validServices } = require('./services')
 const { validStoredMaintenance } = require('./maintenance')
-const { validateSnapshot, MIN_OUTPUT_KIB, MAX_OUTPUT_KIB } = require('./protocol')
+const { validateSnapshot } = require('./protocol')
+const {
+  MIN_OUTPUT_KIB, MAX_OUTPUT_KIB, MAX_LOG_LINES, MAX_LOG_LINE, SHA256_PATTERN,
+} = require('./catalog')
+
+const HAS_COMMAND_HASH_ACTIONS = ['deploy', 'upgrade', 'permissions', 'maintenance', 'version']
+const DEPLOYMENT_LOG_ACTIONS = ['deploy', 'upgrade', 'version']
+const PERMISSION_ACTIONS = ['doctor', 'permissions']
+const WAITING_STATUSES = ['sending', 'waiting']
+const RUN_STATUSES = [
+  'pending', 'sending', 'waiting', 'success', 'skipped', 'failed', 'unknown', 'timeout',
+]
+const PRINTABLE_LINE = /^[\x20-\x7e]+$/
+
+function validCommandHash(value) {
+  return typeof value === 'string' && SHA256_PATTERN.test(value)
+}
 
 function validAction(run) {
   if (run.action === 'maintenance') return validStoredMaintenance(run)
   if (run.action === 'scan') return true
   if (['doctor', 'version', 'permissions'].includes(run.action)) return run.source === 'manual'
-  if (!/^[0-9a-f]{64}$/.test(run.digest) || !validStoredPrefix(run.workerDownloadPrefix)) return false
+  if (!SHA256_PATTERN.test(run.digest) || !validStoredPrefix(run.workerDownloadPrefix)) return false
   if (run.action === 'deploy') return run.source === 'manual'
   return run.action === 'upgrade' && validVersion(run.worker_target) && run.workerDownloadPrefix !== undefined
+}
+
+function validAgentUidField(run, e) {
+  return validAgentUid(e.agent_uid) &&
+    (run.action === 'deploy' || run.action === 'upgrade') &&
+    (e.status === 'success' || e.status === 'failed' || (e.setup_required && e.agent_uid > 0))
+}
+
+function validDeploymentStepField(run, e) {
+  return e.status === 'failed' && e.agent_uid !== undefined && validDeploymentStep(e.deployment_step)
+}
+
+// Bounded printable diagnostics attached to a failed deployment, upgrade or
+// version probe. The Worker parser normalizes every line to this shape.
+function validDeploymentLog(run, e) {
+  return e.status === 'failed' && DEPLOYMENT_LOG_ACTIONS.includes(run.action) &&
+    Array.isArray(e.deployment_log) && e.deployment_log.length > 0 && e.deployment_log.length <= MAX_LOG_LINES &&
+    e.deployment_log.every((line) => typeof line === 'string' && line.length > 0 &&
+      line.length <= MAX_LOG_LINE && PRINTABLE_LINE.test(line))
+}
+
+function validSetupEntry(run, e) {
+  return e.setup_required === true && e.status === 'skipped' &&
+    e.error === null && taskId(e.task_id) && !!e.command_hash && validVersion(run.worker_target) &&
+    run.workerDownloadPrefix !== undefined && (run.action === 'deploy' ||
+      (run.action === 'upgrade' && workerStatus(e.worker_from, run.worker_target) === 'outdated'))
+}
+
+function validRestartServices(run, e) {
+  return !!(run.checkServices && e.remoteExecuted && validServices(e.restart_services))
+}
+
+function validEntryPermissions(run, e) {
+  return PERMISSION_ACTIONS.includes(run.action) && validPermissions(e.permissions)
+}
+
+function validEntryCommandHash(run, e) {
+  return !!((HAS_COMMAND_HASH_ACTIONS.includes(run.action) || run.checkPermissions || run.checkServices) &&
+    validCommandHash(e.command_hash))
+}
+
+function validUpgradeSource(run, e) {
+  return run.action !== 'upgrade' || e.status === 'skipped' ||
+    workerStatus(e.worker_from, run.worker_target) === 'outdated'
+}
+
+function validEntry(run, e) {
+  return (
+    uuid(e.uuid) &&
+    (e.agent_uid === undefined || validAgentUidField(run, e)) &&
+    (e.deployment_step === undefined || validDeploymentStepField(run, e)) &&
+    (e.deployment_log === undefined || validDeploymentLog(run, e)) &&
+    (e.setup_required === undefined || validSetupEntry(run, e)) &&
+    (run.action === 'maintenance' || (e.maintenance === undefined && e.events === undefined)) &&
+    (e.remoteExecuted === undefined || e.remoteExecuted === true) &&
+    (e.restart_services === undefined || validRestartServices(run, e)) &&
+    (e.permissions === undefined || validEntryPermissions(run, e)) &&
+    (e.worker_from == null || validVersion(e.worker_from)) &&
+    (e.worker_version == null || validVersion(e.worker_version)) &&
+    (e.command_hash === undefined || validEntryCommandHash(run, e)) &&
+    validUpgradeSource(run, e) &&
+    RUN_STATUSES.includes(e.status) &&
+    (e.task_id === null || taskId(e.task_id)) &&
+    (!WAITING_STATUSES.includes(e.status) || Number.isFinite(e.deadline)) &&
+    (e.status !== 'waiting' || taskId(e.task_id))
+  )
 }
 
 function validRun(run, id) {
@@ -35,40 +115,7 @@ function validRun(run, id) {
     Number.isFinite(run.created) &&
     Array.isArray(run.entries) &&
     run.entries.length > 0 &&
-    run.entries.every(
-      (e) =>
-        uuid(e.uuid) &&
-        (e.agent_uid === undefined || (validAgentUid(e.agent_uid) && (run.action === 'deploy' || run.action === 'upgrade') &&
-          (e.status === 'success' || e.status === 'failed' || (e.setup_required && e.agent_uid > 0)))) &&
-        (e.deployment_step === undefined || (e.status === 'failed' && e.agent_uid !== undefined &&
-          validDeploymentStep(e.deployment_step))) &&
-        (e.deployment_log === undefined || (e.status === 'failed' &&
-          (run.action === 'deploy' || run.action === 'upgrade' || run.action === 'version') &&
-          Array.isArray(e.deployment_log) && e.deployment_log.length > 0 && e.deployment_log.length <= MAX_LOG_LINES &&
-          e.deployment_log.every((line) => typeof line === 'string' && line.length > 0 &&
-            line.length <= MAX_LOG_LINE && /^[\x20-\x7e]+$/.test(line)))) &&
-        (e.setup_required === undefined || (e.setup_required === true && e.status === 'skipped' &&
-          e.error === null && taskId(e.task_id) && !!e.command_hash && validVersion(run.worker_target) &&
-          run.workerDownloadPrefix !== undefined && (run.action === 'deploy' ||
-            (run.action === 'upgrade' && workerStatus(e.worker_from, run.worker_target) === 'outdated')))) &&
-        (run.action === 'maintenance' || (e.maintenance === undefined && e.events === undefined)) &&
-        (e.remoteExecuted === undefined || e.remoteExecuted === true) &&
-        (e.restart_services === undefined || (run.checkServices && e.remoteExecuted && validServices(e.restart_services))) &&
-        (e.permissions === undefined || (['doctor', 'permissions'].includes(run.action) &&
-          validPermissions(e.permissions))) &&
-        (e.worker_from == null || validVersion(e.worker_from)) &&
-        (e.worker_version == null || validVersion(e.worker_version)) &&
-        (e.command_hash === undefined || ((['deploy', 'upgrade', 'permissions', 'maintenance', 'version'].includes(run.action) || run.checkPermissions || run.checkServices) &&
-          typeof e.command_hash === 'string' && /^[a-f0-9]{64}$/.test(e.command_hash))) &&
-        (run.action !== 'upgrade' || e.status === 'skipped' ||
-          workerStatus(e.worker_from, run.worker_target) === 'outdated') &&
-        ['pending', 'sending', 'waiting', 'success', 'skipped', 'failed', 'unknown', 'timeout'].includes(
-          e.status
-        ) &&
-        (e.task_id === null || taskId(e.task_id)) &&
-        (!['sending', 'waiting'].includes(e.status) || Number.isFinite(e.deadline)) &&
-        (e.status !== 'waiting' || taskId(e.task_id))
-    )
+    run.entries.every((e) => validEntry(run, e))
   )
 }
 
@@ -194,4 +241,8 @@ function store(root, now) {
   }
 }
 
-module.exports = { store }
+module.exports = {
+  store, validRun, validAction, validEntry,
+  validAgentUidField, validDeploymentStepField, validDeploymentLog, validSetupEntry,
+  validRestartServices, validEntryPermissions, validEntryCommandHash, validUpgradeSource,
+}

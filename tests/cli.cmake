@@ -11,7 +11,7 @@ foreach(command IN ITEMS "patchkit status" "patchkit update" "patchkit upgrade" 
         message(FATAL_ERROR "Missing command in help: ${command}")
     endif()
 endforeach()
-if(NOT EXISTS "/run/komari-patchkit/status")
+if(NOT EXISTS "/opt/komari/patchkit/run/status")
     execute_process(COMMAND "${BINARY}" status OUTPUT_VARIABLE idle ERROR_VARIABLE log
                     OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
     if(NOT idle STREQUAL [=[{"status":"idle"}]=] OR log)

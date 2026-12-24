@@ -1,6 +1,9 @@
 'use strict'
 
 const deployment = require('./deployment')
+const {
+  DEPLOYMENT_STEPS, LOG_PREFIX, MAX_LOG_LINES, MAX_LOG_LINE, MAX_RESULT, REMOTE_DISABLED_TEXT,
+} = require('./catalog')
 
 // Only canonical release numbers may be substituted into the Agent script.
 function validVersion(value) {
@@ -21,19 +24,9 @@ function validAgentUid(uid) {
   return Number.isInteger(uid) && uid >= 0 && uid < 4294967295
 }
 
-const steps = new Set([
-  'PLATFORM', 'DIRECTORY', 'LOCK', 'CURRENT', 'HELPER_DOWNLOAD', 'HELPER_CHECKSUM',
-  'DOWNLOAD', 'CHECKSUM', 'VERSION', 'POLICY', 'BACKUP', 'INSTALL', 'DOCTOR', 'CLEANUP',
-])
-
 function validDeploymentStep(step) {
-  return steps.has(step)
+  return DEPLOYMENT_STEPS.includes(step)
 }
-
-const LOG_PREFIX = 'PATCHKIT-LOG/1 '
-const MAX_LOG_LINES = 12
-const MAX_LOG_LINE = 240
-const MAX_RESULT = 16384
 
 function parseDeploymentLog(lines) {
   const log = []
@@ -51,7 +44,7 @@ function workerResult(run, e, row) {
   const raw = result.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/\n+$/, '')
   const lines = raw ? raw.split('\n') : []
   const output = lines.shift() || ''
-  if (row.exit_code === -1 && output === 'Remote control is disabled.' && !lines.length)
+  if (row.exit_code === -1 && output === REMOTE_DISABLED_TEXT && !lines.length)
     return { error: 'REMOTE_DISABLED' }
   if (run.action === 'version') {
     const log = parseDeploymentLog(raw ? [output, ...lines] : [])
@@ -73,7 +66,7 @@ function workerResult(run, e, row) {
   const fields = output.slice(marker.length).split(' ')
   const status = fields.shift()
   if (status === 'OK' && (!run.digest || fields.shift() !== run.digest)) return invalid
-  // In-flight v0.1.5 tasks carry no UID. Never infer one for a privilege grant.
+  // Older frames may omit the UID. Never invent one for legacy records.
   const meta = {}
   if (fields.length) {
     const uid = fields.shift()
@@ -88,10 +81,12 @@ function workerResult(run, e, row) {
   }
   if (row.exit_code === 0) {
     if (log.length) return invalid
+    // Kept only so old history and in-flight legacy tasks remain readable.
     if (status === 'SETUP_REQUIRED' && meta.agent_uid !== 0) return { setup_required: true, ...meta }
     if (status === 'OK') return { version: run.worker_target || deployment.version, ...meta }
   }
   if (row.exit_code === 1) {
+    // Rollback statuses belong to legacy tasks only; keep them readable.
     if (upgrade && status === 'UPGRADE_ROLLED_BACK')
       return { error: status, version: e.worker_from, ...meta, ...details }
     if (/^(?:DEPLOY_(?:UNSUPPORTED|PERMISSION|DOWNLOAD|CHECKSUM|FAILED)|WORKER_CHANGED|UPGRADE_ROLLBACK_FAILED)$/.test(status))

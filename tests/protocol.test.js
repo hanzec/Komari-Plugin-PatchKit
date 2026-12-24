@@ -4,8 +4,10 @@ const test = require('node:test')
 const assert = require('node:assert/strict')
 const path = require('node:path')
 const plugin = process.env.PATCHKIT_PLUGIN_DIR || path.resolve(__dirname, '../build/plugin')
-const { parse, validateSnapshot, MIN_OUTPUT_KIB, MAX_OUTPUT_KIB, DEFAULT_OUTPUT_KIB } =
-  require(path.join(plugin, 'lib/protocol'))
+const catalog = require(path.join(plugin, 'lib/catalog'))
+const protocol = require(path.join(plugin, 'lib/protocol'))
+const worker = require(path.join(plugin, 'lib/worker'))
+const { parse, validateSnapshot, MIN_OUTPUT_KIB, MAX_OUTPUT_KIB, DEFAULT_OUTPUT_KIB } = protocol
 const apt = require('../doc/examples/apt.json')
 const dnf = require('../doc/examples/dnf.json')
 const doctor = require('../doc/examples/doctor.json')
@@ -24,8 +26,55 @@ function reject(value, code = 'INVALID_RESULT', exitCode = 0, action = 'scan', m
   assert.throws(() => parse(output, exitCode, action, maxOutputKiB), { message: code })
 }
 
+test('catalog is the single runtime source for protocol and deployment constants', () => {
+  assert.deepEqual(catalog.COLLECTOR_VERSIONS[1], ['0.1.0', '0.1.1', '0.1.2'])
+  assert.deepEqual(catalog.COLLECTOR_VERSIONS[2], [
+    '0.1.2', '0.1.3', '0.1.4', '0.1.5', '0.1.6', '0.1.7', '0.1.8', '0.1.9',
+  ])
+  assert.deepEqual(catalog.BACKENDS, ['apt', 'aptcc', 'dnf', 'dnf5'])
+  assert.deepEqual(catalog.RESTART_HINTS, [
+    null, 'none', 'application', 'session', 'system', 'security-session', 'security-system',
+  ])
+  assert.deepEqual(catalog.DEPLOYMENT_STEPS, [
+    'PLATFORM', 'DIRECTORY', 'LOCK', 'CURRENT', 'HELPER_DOWNLOAD', 'HELPER_CHECKSUM',
+    'DOWNLOAD', 'CHECKSUM', 'VERSION', 'POLICY', 'BACKUP', 'INSTALL', 'DOCTOR', 'CLEANUP',
+  ])
+  assert.deepEqual(catalog.ACTIVE_DEPLOYMENT_STEPS, [
+    'DOWNLOAD', 'CHECKSUM', 'VERSION', 'INSTALL',
+  ])
+  for (const step of catalog.ACTIVE_DEPLOYMENT_STEPS) assert.ok(catalog.DEPLOYMENT_STEPS.includes(step))
+  for (const legacy of ['HELPER_DOWNLOAD', 'HELPER_CHECKSUM', 'BACKUP', 'DOCTOR', 'CLEANUP'])
+    assert.ok(catalog.DEPLOYMENT_STEPS.includes(legacy))
+  assert.equal(catalog.ROOT_DEPLOY_COMMAND, '/usr/bin/sudo /opt/komari/patchkit-agent deploy')
+  assert.deepEqual(catalog.ERROR_CODES, [
+    'GI_MISSING', 'TYPELIB_MISSING', 'BUS_UNAVAILABLE', 'SERVICE_UNAVAILABLE',
+    'BACKEND_UNSUPPORTED', 'QUERY_UNSUPPORTED', 'NOT_AUTHORIZED', 'TRANSACTION_FAILED',
+    'PACKAGE_INVALID', 'TIMEOUT', 'INTERNAL_ERROR', 'INVALID_ACTION',
+  ])
+  assert.deepEqual(
+    [catalog.MIN_OUTPUT_KIB, catalog.DEFAULT_OUTPUT_KIB, catalog.MAX_OUTPUT_KIB], [64, 4096, 8192]
+  )
+  assert.equal(catalog.LOG_PREFIX, 'PATCHKIT-LOG/1 ')
+  assert.deepEqual([catalog.MAX_LOG_LINES, catalog.MAX_LOG_LINE, catalog.MAX_RESULT], [12, 240, 16384])
+  assert.equal(catalog.REMOTE_DISABLED_TEXT, 'Remote control is disabled.')
+  assert.ok(catalog.SHA256_PATTERN.test('a'.repeat(64)))
+  assert.equal(catalog.SHA256_PATTERN.test('a'.repeat(63)), false)
+  assert.equal(catalog.SHA256_PATTERN.test('A'.repeat(64)), false)
+  // Protocol and Worker re-export the same values instead of keeping copies.
+  assert.equal(protocol.MIN_OUTPUT_KIB, catalog.MIN_OUTPUT_KIB)
+  assert.equal(protocol.DEFAULT_OUTPUT_KIB, catalog.DEFAULT_OUTPUT_KIB)
+  assert.equal(protocol.MAX_OUTPUT_KIB, catalog.MAX_OUTPUT_KIB)
+  assert.equal(worker.MAX_LOG_LINES, catalog.MAX_LOG_LINES)
+  assert.equal(worker.MAX_LOG_LINE, catalog.MAX_LOG_LINE)
+  assert.ok(Object.isFrozen(catalog))
+  for (const key of ['COLLECTOR_VERSIONS', 'BACKENDS', 'RESTART_HINTS', 'ERROR_CODES',
+    'DEPLOYMENT_STEPS', 'ACTIVE_DEPLOYMENT_STEPS'])
+    assert.ok(Object.isFrozen(catalog[key]), key)
+  for (const versions of Object.values(catalog.COLLECTOR_VERSIONS)) assert.ok(Object.isFrozen(versions))
+})
+
 test('PATCHKIT/1 accepts supported collector versions for scans, diagnostics and errors', () => {
-  const versions = ['0.1.0', '0.1.1', '0.1.2']
+  const versions = catalog.COLLECTOR_VERSIONS[1]
   for (const fixture of [apt, dnf, doctor, error]) {
     assert.equal(fixture.collector_version, '0.1.2')
     for (const collector_version of versions) {
@@ -167,7 +216,16 @@ test('wire marker, schema and collector version must agree', () => {
   reject(frame(aptV2, '02'), 'UNSUPPORTED_PROTOCOL')
   reject(frame(aptV2, 2) + frame(apt), 'DUPLICATE_RESULT')
   reject(frame(aptV2, 2) + 'PATCHKIT/3 {}', 'DUPLICATE_RESULT')
-  for (const collector_version of ['0.1.0', '0.1.1', '0.1.9', '0.1.2\n', ['0.1.2']]) {
+  for (const collector_version of catalog.COLLECTOR_VERSIONS[2]) {
+    assert.deepEqual(parse(frame({ ...aptV2, collector_version }, 2), 0, 'scan'), {
+      ...apt, schema: 2, collector_version,
+    })
+    assert.deepEqual(parse(frame({ ...doctorV2, collector_version }, 2), 0, 'doctor'), {
+      ...doctorV2, collector_version,
+    })
+    reject(frame({ ...errorV2, collector_version }, 2), 'BUS_UNAVAILABLE', 1)
+  }
+  for (const collector_version of ['0.1.0', '0.1.1', '0.1.10', '0.1.2\n', ['0.1.2']]) {
     for (const item of [aptV2, doctorV2, errorV2]) {
       reject(frame({ ...item, collector_version }, 2), 'UNSUPPORTED_PROTOCOL',
         item.status === 'error' ? 1 : 0, item.action)
@@ -223,7 +281,7 @@ test('wire budget is bounded, configurable and includes UTF-8 stderr and line en
 
 test('snapshots validate expanded successful payloads without interpreting them as wire records', () => {
   const full = parse(frame(aptV2, 2), 0, 'scan')
-  for (const collector_version of ['0.1.3', '0.1.4', '0.1.5', '0.1.6', '0.1.7', '0.1.8']) {
+  for (const collector_version of catalog.COLLECTOR_VERSIONS[2]) {
     const current = parse(frame({ ...aptV2, collector_version }, 2), 0, 'scan')
     assert.deepEqual(current, { ...full, collector_version })
     assert.equal(validateSnapshot(current, 'scan'), current)

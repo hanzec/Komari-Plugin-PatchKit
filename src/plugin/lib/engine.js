@@ -1,12 +1,13 @@
 'use strict'
 
 const crypto = require('crypto')
-const { inventory, taskId, fail } = require('./identity')
+const { inventory, taskId, submittedTask, fetchedTask, fail } = require('./identity')
 const { store } = require('./store')
-const { parse, MIN_OUTPUT_KIB, MAX_OUTPUT_KIB, DEFAULT_OUTPUT_KIB } = require('./protocol')
+const { parse } = require('./protocol')
+const { MIN_OUTPUT_KIB, MAX_OUTPUT_KIB, DEFAULT_OUTPUT_KIB } = require('./catalog')
 const deployment = require('./deployment')
-const { workerPrefix, workerCommand, setupCommands } = require('./download')
-const { workerStatus, workerResult, validAgentUid } = require('./worker')
+const { workerPrefix, workerCommand } = require('./download')
+const { workerStatus, workerResult } = require('./worker')
 const { permissionCommand, permissionResult, permissionReport, disabledPermissions, resolveWorker } = require('./permissions')
 const { serviceCommand, splitServices } = require('./services')
 const apt = require('./maintenance')
@@ -15,6 +16,17 @@ const LEGACY_COMMANDS = {
   scan: '/opt/komari/patchkit/patchkit scan',
   doctor: '/opt/komari/patchkit/patchkit doctor',
   version: '/opt/komari/patchkit/patchkit --version',
+}
+
+// Group nodes by the administrator who owns their schedule so each actor gets
+// one batch per tick, in the order the scheduler collected them.
+function groupByActor(items) {
+  const grouped = new Map()
+  for (const { actor, id } of items) {
+    if (!grouped.has(actor)) grouped.set(actor, [])
+    grouped.get(actor).push(id)
+  }
+  return grouped
 }
 
 function commandFor(run, e) {
@@ -297,11 +309,11 @@ function engine(server, root, clock) {
     if (workerStatus(worker(node.uuid).version) !== 'current') return 'WORKER_MISMATCH'
     const p = latestPermissions(history.get(node.uuid) || [])
     if (p?.remote === 'disabled') return 'REMOTE_DISABLED'
-    if (request.operation !== 'status') {
-      const { latest, doctor } = snapshots(node.uuid)
-      if (['not_applicable', 'no_apt'].includes(p?.apt_update) ||
-          [latest, doctor].some((s) => s && ['dnf', 'dnf5'].includes(s.backend))) return 'APT_UNSUPPORTED'
-    }
+    // DNF/DNF5 nodes are supported. Only an explicit probe result saying no
+    // supported package manager is present blocks maintenance up front; the
+    // inline permission check in the task reports missing permissions later.
+    if (request.operation !== 'status' && (p?.apt_update === 'no_apt' || p?.error === 'APT_MISSING'))
+      return 'APT_UNSUPPORTED'
     return null
   }
 
@@ -387,7 +399,7 @@ function engine(server, root, clock) {
       .filter((id) => schedule[id].next <= now())
       .slice(0, 100)
     if (!due.length) return
-    const grouped = new Map()
+    const pending = []
     for (const id of due) {
       const item = schedule[id]
       if (!nodes.has(id)) {
@@ -395,32 +407,32 @@ function engine(server, root, clock) {
         delete schedule[id]
         continue
       }
-      if (!grouped.has(item.actor)) grouped.set(item.actor, [])
-      grouped.get(item.actor).push(id)
+      pending.push({ id, actor: item.actor })
       schedule[id] = nextScan(item.actor, settings.policy)
     }
     db.saveSchedules(schedule)
-    for (const [actor, ids] of grouped) enqueue(ids, 'scan', actor, 'schedule', nodes)
+    for (const [actor, ids] of groupByActor(pending)) enqueue(ids, 'scan', actor, 'schedule', nodes)
   }
 
   function autoEligible(id, actor) {
-    return settings.policy.autoUpgradeWorker && settings.workerUpgradeAvailable &&
-      schedule[id] && schedule[id].actor === actor && worker(id).blocked !== deployment.version &&
-      workerStatus(worker(id).version) === 'outdated'
+    if (!settings.policy.autoUpgradeWorker || !settings.workerUpgradeAvailable) return false
+    const scheduled = schedule[id]
+    if (!scheduled || scheduled.actor !== actor) return false
+    const state = worker(id)
+    return state.blocked !== deployment.version && workerStatus(state.version) === 'outdated'
   }
 
   async function scheduleUpgrades(completed) {
     if (!completed.length) return
     const nodes = await inventory(server, true)
     if (stopped) return
-    const grouped = new Map()
+    const eligible = []
     for (const { run, e } of completed) {
       const node = nodes.get(e.uuid)
       if (!node || node.online !== true || !autoEligible(e.uuid, run.actor)) continue
-      if (!grouped.has(run.actor)) grouped.set(run.actor, [])
-      grouped.get(run.actor).push(e.uuid)
+      eligible.push({ id: e.uuid, actor: run.actor })
     }
-    for (const [actor, ids] of grouped) enqueue(ids, 'upgrade', actor, 'schedule', nodes)
+    for (const [actor, ids] of groupByActor(eligible)) enqueue(ids, 'upgrade', actor, 'schedule', nodes)
   }
 
   async function dispatch(run, e, nodes) {
@@ -470,18 +482,10 @@ function engine(server, root, clock) {
     }
     if (!task || !taskId(task.task_id)) return finish(run, e, 'unknown', 'MISSING_TASK_ID')
     e.task_id = task.task_id
-    const clients = task.clients == null ? [] : task.clients
-    const queued = task.queued_clients == null ? [] : task.queued_clients
-    if (
-      !Array.isArray(clients) ||
-      !Array.isArray(queued) ||
-      clients.length + queued.length !== 1 ||
-      clients.concat(queued)[0] !== e.uuid
-    ) {
-      return finish(run, e, 'unknown', 'TASK_MISMATCH')
-    }
-    e.clients = clients
-    e.queued_clients = queued
+    const targets = submittedTask(task, e.uuid)
+    if (!targets) return finish(run, e, 'unknown', 'TASK_MISMATCH')
+    e.clients = targets.clients
+    e.queued_clients = targets.queued
     e.status = 'waiting'
     e.attempt = 0
     e.pollAt = now() + POLL[0]
@@ -509,15 +513,7 @@ function engine(server, root, clock) {
     } catch (_) {
       return
     } // Temporary read failure, never resend.
-    if (
-      !task ||
-      task.task_id !== e.task_id ||
-      !matchesCommand(run, e, task.command) ||
-      !Array.isArray(task.clients) ||
-      task.clients.length !== 1 ||
-      task.clients[0] !== e.uuid ||
-      !Array.isArray(task.results)
-    ) {
+    if (!fetchedTask(task, e.uuid, e.task_id) || !matchesCommand(run, e, task.command)) {
       if (!expired) finish(run, e, 'failed', 'TASK_MISMATCH')
       return
     }
@@ -559,6 +555,7 @@ function engine(server, root, clock) {
       if (result.agent_uid !== undefined) e.agent_uid = result.agent_uid
       if (result.deployment_step) e.deployment_step = result.deployment_step
       if (result.deployment_log) e.deployment_log = result.deployment_log
+      // Legacy in-flight tasks only; new deployments no longer request setup.
       if (result.setup_required) return finish(run, e, 'skipped', null, true)
       if (result.version) e.worker_version = result.version
       return finish(run, e, result.error ? 'failed' : 'success', result.error)
@@ -732,19 +729,6 @@ function engine(server, root, clock) {
     history(id) {
       return (history.get(id) || []).map((p) => entry(p.run, p.e))
     },
-    workerSetup(uuid, id) {
-      const run = runs.get(id)
-      const e = run?.entries.find((item) => item.uuid === uuid)
-      if (!e || !writesWorker(run.action) ||
-        !(e.setup_required || (e.status === 'failed' && e.error === 'DEPLOY_PERMISSION'))) fail(404, 'NOT_FOUND')
-      // Rebuild from this plugin's trusted template only. Never copy command
-      // text from an Agent, an HTTP request or a stored task result.
-      if (!deployment.digest || run.worker_target !== deployment.version || run.digest !== deployment.digest)
-        fail(409, 'WORKER_SETUP_EXPIRED')
-      const script = commandFor(run, e)
-      if (!validAgentUid(e.agent_uid) || commandHash(script) !== e.command_hash) fail(409, 'WORKER_SETUP_EXPIRED')
-      return { run_id: id, ...setupCommands(run.workerDownloadPrefix, e.agent_uid, e.setup_required === true) }
-    },
     logs(uuid, id) {
       const run = runs.get(id)
       const e = run?.entries.find((item) => item.uuid === uuid)
@@ -758,4 +742,4 @@ function engine(server, root, clock) {
     },
   }
 }
-module.exports = { engine, summary }
+module.exports = { engine, summary, groupByActor }

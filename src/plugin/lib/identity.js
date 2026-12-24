@@ -11,6 +11,27 @@ function runId(value) {
 function taskId(value) {
   return typeof value === 'string' && /^[a-zA-Z0-9]{16}$/.test(value)
 }
+
+// Normalize a fresh admin:exec response for a task that must target exactly
+// the submitting node. Missing queue lists are empty; malformed lists and
+// foreign targets are rejected.
+function submittedTask(task, id) {
+  if (!task || typeof task !== 'object' || Array.isArray(task) || !taskId(task.task_id)) return null
+  const clients = task.clients == null ? [] : task.clients
+  const queued = task.queued_clients == null ? [] : task.queued_clients
+  if (!Array.isArray(clients) || !Array.isArray(queued)) return null
+  const targets = clients.concat(queued)
+  return targets.length === 1 && targets[0] === id ? { clients, queued } : null
+}
+
+// A task read back by ID must still carry the same task ID, target only this
+// node and expose a result list before any row is interpreted.
+function fetchedTask(task, id, expected) {
+  return !!task && typeof task === 'object' && !Array.isArray(task) &&
+    task.task_id === expected && Array.isArray(task.clients) &&
+    task.clients.length === 1 && task.clients[0] === id && Array.isArray(task.results)
+}
+
 function fail(status, error) {
   const err = new Error(error)
   err.httpStatus = status
@@ -105,4 +126,6 @@ async function inventory(server, withStatus) {
   }
   return nodes
 }
-module.exports = { uuid, runId, taskId, fail, session, protection, inventory }
+module.exports = {
+  uuid, runId, taskId, submittedTask, fetchedTask, fail, session, protection, inventory,
+}

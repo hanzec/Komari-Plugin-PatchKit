@@ -1,4 +1,5 @@
 #include "cli.hpp"
+#include "deploy.hpp"
 #include "protocol.hpp"
 #include "status.hpp"
 
@@ -20,12 +21,19 @@
 namespace {
 using patchkit::Failure;
 using patchkit::frame;
+namespace error_code = patchkit::error_code;
 
 // The Agent merges stdout and stderr. Never print arbitrary command-line,
 // GLib or D-Bus diagnostics into a protocol frame.
 int emit(const std::string& wire, int status) {
     return std::fwrite(wire.data(), 1, wire.size(), stdout) == wire.size() &&
            std::fflush(stdout) == 0 ? status : EXIT_FAILURE;
+}
+
+// Arguments rejected before any backend query must still produce exactly one
+// redacted invalid-action frame.
+int emit_invalid_frame() {
+    return emit(frame("invalid", "", Failure(error_code::invalid_action)), EXIT_FAILURE);
 }
 
 // Feed sudo an optional package and task ID on separate lines. Never inherit the
@@ -59,30 +67,49 @@ int maintenance(int argc, char** argv) {
         }
         input.append(id).push_back('\n');
     }
+    const std::string manager = patchkit::detect_manager();
+    if (manager.empty()) {
+        std::fputs("PatchKit: no supported package manager found (apt-get, dnf5, dnf)\n", stderr);
+        return EXIT_FAILURE;
+    }
     if (!prepare_input(input)) {
-        std::fputs("Cannot prepare input for APT maintenance.\n", stderr);
+        std::fputs("Cannot prepare input for package maintenance.\n", stderr);
         return EXIT_FAILURE;
     }
 
     // Replace this process, preserving the helper's exit status and output.
     // No shell, package names in argv, inherited environment or query timeout.
+    char refresh[] = "update";
+    char upgrade[] = "upgrade";
+    char package[] = "upgrade-package";
+    char* action = single ? package : (update ? refresh : upgrade);
+    char path[] = "PATH=/usr/sbin:/usr/bin:/sbin:/bin";
+    char locale[] = "LC_ALL=C";
+    char* env[] = {path, locale, nullptr};
+    const std::string helper = "/opt/komari/patchkit/" + manager + "-maintenance";
+    if (geteuid() == 0) {
+        // A root Agent can run the embedded helper directly and needs no
+        // sudoers rule; make sure the data directory and helper are present.
+        std::string error;
+        if (!patchkit::ensure_root_hooks(manager, error)) {
+            std::fprintf(stderr, "PatchKit: %s\n", error.c_str());
+            return EXIT_FAILURE;
+        }
+        char* args[] = {const_cast<char*>(helper.c_str()), action, nullptr};
+        ::execve(helper.c_str(), args, env);
+        std::fprintf(stderr, "Cannot execute %s for package maintenance.\n", helper.c_str());
+        return 126;
+    }
     char sudo_path[] = "/usr/bin/sudo";
     char non_interactive[] = "-n";
     char ignore_cache[] = "-k";
     char run_as[] = "-u";
     char root[] = "root";
     char separator[] = "--";
-    char helper[] = "/opt/komari/patchkit/apt-maintenance";
-    char refresh[] = "update";
-    char upgrade[] = "upgrade";
-    char package[] = "upgrade-package";
-    char* args[] = {sudo_path, non_interactive, ignore_cache, run_as, root, separator, helper,
-                    single ? package : (update ? refresh : upgrade), nullptr};
-    char path[] = "PATH=/usr/sbin:/usr/bin:/sbin:/bin";
-    char locale[] = "LC_ALL=C";
-    char* env[] = {path, locale, nullptr};
+    char* args[] = {sudo_path, non_interactive, ignore_cache, run_as, root, separator,
+                    const_cast<char*>(helper.c_str()), action, nullptr};
     ::execve(sudo_path, args, env);
-    std::fputs("Cannot execute /usr/bin/sudo for APT maintenance.\n", stderr);
+    std::fputs("Cannot execute /usr/bin/sudo for package maintenance.\n", stderr);
     return 126;
 }
 
@@ -99,7 +126,7 @@ public:
             if (wake_.wait_until(lock, start + deadlines.exit_after, [this] { return done_; })) return;
             // A native call may never respond to cancellation. The main
             // thread joins us before it writes, so only one frame can escape.
-            const auto wire = frame(action, "", Failure("TIMEOUT"));
+            const auto wire = frame(action, "", Failure(error_code::timeout));
             const auto written = ::write(STDOUT_FILENO, wire.data(), wire.size());
             (void)written;
             std::_Exit(EXIT_FAILURE);
@@ -131,16 +158,16 @@ int run(const std::string& action, bool verbose, std::size_t limit_kib,
         if (verbose) spdlog::info("Starting {}", action);
         Watchdog watchdog(cancel, action, deadlines);
         auto data = query(action, backend, cancel);
-        if (g_cancellable_is_cancelled(cancel)) throw Failure("TIMEOUT");
+        if (g_cancellable_is_cancelled(cancel)) throw Failure(error_code::timeout);
         output = frame(action, backend, std::move(data), limit_kib);
         status = EXIT_SUCCESS;
     } catch (const Failure& error) {
-        const auto code = g_cancellable_is_cancelled(cancel) ? "TIMEOUT" : error.what();
+        const auto code = g_cancellable_is_cancelled(cancel) ? error_code::timeout : error.what();
         if (verbose) spdlog::error("{} failed: {}", action, code);
         output = frame(action, backend, Failure(code));
     } catch (...) {
-        if (verbose) spdlog::error("{} failed: INTERNAL_ERROR", action);
-        output = frame(action, backend, Failure("INTERNAL_ERROR"));
+        if (verbose) spdlog::error("{} failed: {}", action, error_code::internal_error);
+        output = frame(action, backend, Failure(error_code::internal_error));
     }
     if (verbose && status == EXIT_SUCCESS) spdlog::info("{} completed ({})", action, backend);
     return emit(output, status);
@@ -151,16 +178,18 @@ int patchkit::run_cli(int argc, char** argv, Query& query, Deadlines deadlines) 
     // Maintenance accepts exact argv forms only. Keep CLI11's query options,
     // environment overrides and argument normalization off this path.
     const std::string_view requested = argc > 1 ? argv[1] : "";
+    if (requested == "version") return emit(std::string(PATCHKIT_VERSION) + "\n", EXIT_SUCCESS);
+    if (requested == "deploy") return patchkit::run_deploy(argc, argv);
     if (requested == "update" || requested == "upgrade") return maintenance(argc, argv);
     if (requested == "status") {
         if (argc != 2) return emit("{\"error\":\"INVALID_ACTION\"}\n", 2);
-        const auto result = maintenance_status("/run/komari-patchkit/status", 0);
+        const auto result = maintenance_status("/opt/komari/patchkit/run/status", 0);
         return emit(result.dump() + '\n', result.contains("error") ? EXIT_FAILURE : EXIT_SUCCESS);
     }
 
     CLI::App app{"Komari PatchKit", "patchkit"};
-    app.footer("  patchkit status            Read the current or last APT task as JSON\n\n"
-               "APT maintenance (requires a configured sudo helper, no options):\n"
+    app.footer("  patchkit status            Read the current or last package maintenance task as JSON\n\n"
+               "Package maintenance (APT/DNF; requires root-installed hooks or sudo, no options):\n"
                "  patchkit update            Refresh package indexes\n"
                "  patchkit upgrade           Upgrade installed packages\n"
                "  patchkit update <package>  Upgrade one installed package\n"
@@ -179,7 +208,7 @@ int patchkit::run_cli(int argc, char** argv, Query& query, Deadlines deadlines) 
         app.parse(argc, argv);
     } catch (const CLI::ParseError& error) {
         if (error.get_exit_code() == 0) return app.exit(error);
-        return emit(frame("invalid", "", Failure("INVALID_ACTION")), EXIT_FAILURE);
+        return emit_invalid_frame();
     }
 
     // Only accept a complete decimal integer. Reject signs, suffixes and
@@ -190,7 +219,7 @@ int patchkit::run_cli(int argc, char** argv, Query& query, Deadlines deadlines) 
     // CLI11 ignores empty environment values. An explicit CLI value still wins.
     const bool ignored_env = limit_option->empty() && std::getenv(limit_env) != nullptr;
     if (ignored_env || parsed.ec != std::errc{} || parsed.ptr != end || !patchkit::valid_output_kib(limit_kib)) {
-        return emit(frame("invalid", "", Failure("INVALID_ACTION")), EXIT_FAILURE);
+        return emit_invalid_frame();
     }
 
     g_log_set_writer_func([](GLogLevelFlags, const GLogField*, gsize, gpointer) {

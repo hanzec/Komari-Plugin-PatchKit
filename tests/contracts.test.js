@@ -1,0 +1,63 @@
+'use strict'
+const test = require('node:test')
+const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const path = require('node:path')
+
+const root = path.resolve(__dirname, '..')
+const plugin = process.env.PATCHKIT_PLUGIN_DIR || path.resolve(__dirname, '../build/plugin')
+const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8')
+const catalog = require(path.join(plugin, 'lib/catalog'))
+
+test('manifest, catalog, protocol schema and documentation list the same versions', () => {
+  const manifest = JSON.parse(read('src/plugin/komari-plugin.json'))
+  const vcpkg = JSON.parse(read('vcpkg.json'))
+  const schema = JSON.parse(read('doc/result.schema.json'))
+  assert.equal(manifest.version, vcpkg['version-semver'])
+  assert.equal(schema.title, `Komari PatchKit ${manifest.version} · PATCHKIT/1 & PATCHKIT/2`)
+  assert.deepEqual(schema.then.properties.collector_version.enum, [...catalog.COLLECTOR_VERSIONS[2]])
+  assert.deepEqual(schema.else.properties.collector_version.enum, [...catalog.COLLECTOR_VERSIONS[1]])
+  const protocol = read('doc/protocol.md')
+  assert.ok(protocol.includes(`本文描述 v${manifest.version}。`))
+  const row = protocol.match(/^\| `PATCHKIT\/2` \| 2 \| ([^|]+) \|/m)
+  assert.ok(row, 'missing PATCHKIT/2 version table row')
+  assert.ok(row[1].includes('`' + manifest.version + '`'), 'current version missing from protocol table')
+})
+
+test('collector sources and deployment scripts share the catalog contract', () => {
+  const protocolCpp = read('src/collector/protocol.cpp')
+  const table = protocolCpp.match(/constexpr Error errors\[\] = \{([\s\S]*?)\n\};/)
+  assert.ok(table, 'missing collector error table')
+  const emitted = [...table[1].matchAll(/\{"([A-Z_]+)",\s*"/g)].map((m) => m[1])
+  assert.ok(emitted.length > 0)
+  for (const code of emitted) assert.ok(catalog.ERROR_CODES.includes(code), code)
+  for (const backend of catalog.BACKENDS) assert.ok(protocolCpp.includes(`"${backend}"`), backend)
+  const deploy = read('scripts/deploy.sh.in')
+  for (const step of catalog.ACTIVE_DEPLOYMENT_STEPS) assert.ok(deploy.includes(step), step)
+  for (const step of ['INSTALL', 'DOWNLOAD', 'CHECKSUM', 'VERSION']) assert.ok(deploy.includes(step), step)
+  assert.ok(deploy.includes('@DEFAULT_PREFIX@@ASSET_PATH@'))
+  assert.ok(deploy.includes('@DIGEST@') && deploy.includes('@VERSION@'))
+  // The worker installer no longer needs helper/policy scripts or a C++ verify.
+  assert.ok(!/helper|@APT_POLICY@|policy-digest|verify/.test(deploy))
+  const collectorCmake = read('src/collector/CMakeLists.txt')
+  assert.ok(collectorCmake.includes('apt-maintenance.sh') && collectorCmake.includes('dnf-maintenance.sh'))
+  assert.ok(read('src/collector/deploy.cpp').includes('embedded::apt_hook'))
+  for (const hook of ['scripts/dnf-maintenance.sh', 'scripts/apt-maintenance.sh']) {
+    const text = read(hook)
+    assert.ok(text.includes('base=/opt/komari/patchkit') && text.includes('dir=$base/run'), hook)
+  }
+})
+
+test('management page exposes catalog deployment steps and error explanations', () => {
+  const app = read('src/plugin/pages/app.js')
+  const stepsBlock = app.match(/const deploymentSteps = \{([\s\S]*?)\n\}/)
+  assert.ok(stepsBlock, 'missing deploymentSteps map')
+  const steps = [...stepsBlock[1].matchAll(/([A-Z_]+):/g)].map((m) => m[1])
+  assert.deepEqual(steps, [...catalog.DEPLOYMENT_STEPS])
+  const errorsBlock = app.match(/const errors = \{([\s\S]*?)\n\}/)
+  assert.ok(errorsBlock, 'missing errors map')
+  const errors = new Set([...errorsBlock[1].matchAll(/^\s*([A-Z_]+):/gm)].map((m) => m[1]))
+  for (const code of catalog.ERROR_CODES) assert.ok(errors.has(code), code)
+  assert.ok(app.includes(catalog.ROOT_DEPLOY_COMMAND), 'missing root deploy command')
+  assert.ok(errors.has('PERMISSION_REQUIRED'), 'missing maintenance permission error')
+})

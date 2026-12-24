@@ -6,6 +6,7 @@
 #include <fstream>
 #include <limits>
 #include <string>
+#include <utility>
 
 namespace {
 using nlohmann::json;
@@ -168,6 +169,44 @@ TEST(InventoryTest, AcceptsVersionPunctuationEmptyRepositoriesAndMaximumFieldLen
     EXPECT_EQ(inventory.rows().size(), 3u);
 }
 
+TEST(ValidationTest, PackageFieldsRespectLengthRepositoryAndCharacterRules) {
+    EXPECT_TRUE(
+        patchkit::valid_field("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._+:~^%-"));
+    EXPECT_TRUE(patchkit::valid_field(std::string(512, 'x')));
+    EXPECT_FALSE(patchkit::valid_field(std::string(513, 'x')));
+    EXPECT_FALSE(patchkit::valid_field(""));
+    EXPECT_TRUE(patchkit::valid_field("", true));
+    EXPECT_TRUE(patchkit::valid_field("deb/main", true));
+    EXPECT_FALSE(patchkit::valid_field("deb/main"));
+    EXPECT_FALSE(patchkit::valid_field("a//b", true));
+    EXPECT_FALSE(patchkit::valid_field("repo name", true));
+    EXPECT_FALSE(patchkit::valid_field("repo\n", true));
+    EXPECT_FALSE(patchkit::valid_field("repo\r", true));
+    EXPECT_FALSE(patchkit::valid_field("repo;name"));
+    EXPECT_FALSE(patchkit::valid_field("repo@name", true));
+    EXPECT_FALSE(patchkit::valid_field("repo=name"));
+    const auto max_repository = std::string(511, 'x') + "/";
+    EXPECT_TRUE(patchkit::valid_field(max_repository, true));
+    EXPECT_FALSE(patchkit::valid_field(max_repository + "x", true));
+}
+
+TEST(ValidationTest, AptPackageNamesUseLowercaseDebianBoundaries) {
+    EXPECT_TRUE(patchkit::valid_package("ab"));
+    EXPECT_TRUE(patchkit::valid_package("0z"));
+    EXPECT_TRUE(patchkit::valid_package("libstdc++6"));
+    EXPECT_TRUE(patchkit::valid_package("g++"));
+    EXPECT_TRUE(patchkit::valid_package(std::string(255, 'a')));
+    EXPECT_TRUE(patchkit::valid_package("a.b-" + std::string(251, '9')));
+    EXPECT_FALSE(patchkit::valid_package(""));
+    EXPECT_FALSE(patchkit::valid_package("a"));
+    EXPECT_FALSE(patchkit::valid_package(std::string(256, 'a')));
+    for (const auto* name : {"Apt", "curl=7", "curl-", "curl.", "+foo", ".foo", "foo bar", "foo_1",
+                             "foo/oldstable", "foo:amd64", "f\xc3\xb6o"}) {
+        SCOPED_TRACE(name);
+        EXPECT_FALSE(patchkit::valid_package(name));
+    }
+}
+
 TEST(ProtocolTest, EmptyScanSucceedsOnEachSupportedBackend) {
     for (const auto* backend : {"apt", "aptcc", "dnf", "dnf5"}) {
         SCOPED_TRACE(backend);
@@ -194,6 +233,26 @@ TEST(ProtocolTest, ErrorFramesCarryKnownCodesWithoutReportingZeroUpdates) {
         EXPECT_FALSE(data.at("error").at("message").get<std::string>().empty());
         EXPECT_FALSE(data.contains("counts"));
         EXPECT_FALSE(data.contains("packages"));
+    }
+}
+
+TEST(ProtocolTest, ErrorCodeConstantsMatchStableWireCodes) {
+    const std::pair<const char*, const char*> expected[] = {
+        {patchkit::error_code::bus_unavailable, "BUS_UNAVAILABLE"},
+        {patchkit::error_code::service_unavailable, "SERVICE_UNAVAILABLE"},
+        {patchkit::error_code::backend_unsupported, "BACKEND_UNSUPPORTED"},
+        {patchkit::error_code::query_unsupported, "QUERY_UNSUPPORTED"},
+        {patchkit::error_code::not_authorized, "NOT_AUTHORIZED"},
+        {patchkit::error_code::transaction_failed, "TRANSACTION_FAILED"},
+        {patchkit::error_code::package_invalid, "PACKAGE_INVALID"},
+        {patchkit::error_code::timeout, "TIMEOUT"},
+        {patchkit::error_code::invalid_action, "INVALID_ACTION"},
+        {patchkit::error_code::internal_error, "INTERNAL_ERROR"},
+    };
+    for (const auto& [constant, wire] : expected) {
+        SCOPED_TRACE(wire);
+        EXPECT_STREQ(constant, wire);
+        EXPECT_EQ(decode(frame("scan", "apt", Failure(constant))).at("error").at("code"), wire);
     }
 }
 
@@ -253,6 +312,16 @@ TEST(ProtocolTest, RejectsOutOfRangeBudgetsBeforeMultiplyingBy1024) {
         SCOPED_TRACE(limit);
         expect_failure("INVALID_ACTION", [&] { frame("scan", "apt", Inventory{}.finish(false), limit); });
     }
+}
+
+TEST(ProtocolTest, OutputLimitConstantsKeepDocumentedRange) {
+    EXPECT_EQ(patchkit::min_output_kib, 64u);
+    EXPECT_EQ(patchkit::max_output_kib, 8192u);
+    EXPECT_EQ(patchkit::default_output_kib, 4096u);
+    EXPECT_FALSE(patchkit::valid_output_kib(patchkit::min_output_kib - 1));
+    EXPECT_TRUE(patchkit::valid_output_kib(patchkit::min_output_kib));
+    EXPECT_TRUE(patchkit::valid_output_kib(patchkit::max_output_kib));
+    EXPECT_FALSE(patchkit::valid_output_kib(patchkit::max_output_kib + 1));
 }
 
 class OutputLimitTest : public testing::TestWithParam<std::size_t> {};

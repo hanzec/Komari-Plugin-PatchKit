@@ -29,10 +29,6 @@ foreach(port IN ITEMS cli11 fmt nlohmann-json spdlog packagekit-glib2)
 endforeach()
 file(WRITE "${DIST}/THIRD-PARTY-NOTICES.txt" "${notices}")
 set(assets komari-plugin-patchkit.zip patchkit-linux-amd64 packagekit-source.tar.gz THIRD-PARTY-NOTICES.txt)
-foreach(script IN ITEMS privilege-helper.sh patchkit-apt-policy.sh patchkit-permissions.sh)
-    file(COPY_FILE "${SCRIPTS}/${script}" "${DIST}/${script}" ONLY_IF_DIFFERENT)
-    list(APPEND assets "${script}")
-endforeach()
 list(JOIN assets "\", \"" list)
 file(WRITE "${DIST}/release.json"
 "{

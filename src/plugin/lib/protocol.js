@@ -1,25 +1,10 @@
 'use strict'
 
 // PATCHKIT/1 and PATCHKIT/2. Never expose raw output or error.message to the UI.
-const MIN_OUTPUT_KIB = 64
-const MAX_OUTPUT_KIB = 8192
-const DEFAULT_OUTPUT_KIB = 4096
-const BACKENDS = ['apt', 'aptcc', 'dnf', 'dnf5']
-const ERRORS = [
-  'GI_MISSING',
-  'TYPELIB_MISSING',
-  'BUS_UNAVAILABLE',
-  'SERVICE_UNAVAILABLE',
-  'BACKEND_UNSUPPORTED',
-  'QUERY_UNSUPPORTED',
-  'NOT_AUTHORIZED',
-  'TRANSACTION_FAILED',
-  'PACKAGE_INVALID',
-  'TIMEOUT',
-  'INTERNAL_ERROR',
-  'INVALID_ACTION',
-]
-const RESTART = [null, 'none', 'application', 'session', 'system', 'security-session', 'security-system']
+const {
+  MIN_OUTPUT_KIB, MAX_OUTPUT_KIB, DEFAULT_OUTPUT_KIB,
+  BACKENDS, RESTART_HINTS, ERROR_CODES, COLLECTOR_VERSIONS, REMOTE_DISABLED_TEXT,
+} = require('./catalog')
 const BASE = ['schema', 'collector_version', 'action', 'status', 'backend', 'collected_at', 'error']
 
 function check(valid, code) {
@@ -55,7 +40,7 @@ function validatePackage(pkg, seen, schema, compact) {
   seen.add(pkg.id)
   check(Array.isArray(pkg.installed) && pkg.installed.every(atom))
   check(new Set(pkg.installed).size === pkg.installed.length)
-  check((schema === 1 && pkg.restart === undefined) || RESTART.indexOf(pkg.restart) >= 0)
+  check((schema === 1 && pkg.restart === undefined) || RESTART_HINTS.includes(pkg.restart))
   if (compact) {
     check(typeof pkg.security === 'boolean')
     return {
@@ -160,17 +145,14 @@ function decode(source) {
 
 function validateEnvelope(data, action) {
   check(data && typeof data === 'object' && !Array.isArray(data))
-  check(
-    (data.schema === 1 && ['0.1.0', '0.1.1', '0.1.2'].includes(data.collector_version)) ||
-      (data.schema === 2 && ['0.1.2', '0.1.3', '0.1.4', '0.1.5', '0.1.6', '0.1.7', '0.1.8'].includes(data.collector_version)),
-    'UNSUPPORTED_PROTOCOL'
-  )
+  const versions = data.schema === 1 || data.schema === 2 ? COLLECTOR_VERSIONS[data.schema] : null
+  check(!!versions && versions.includes(data.collector_version), 'UNSUPPORTED_PROTOCOL')
   check(data.action === action, 'ACTION_MISMATCH')
   timestamp(data.collected_at)
 }
 
 function validateSuccess(data, compact) {
-  check(data.status === 'ok' && data.error === null && BACKENDS.indexOf(data.backend) >= 0)
+  check(data.status === 'ok' && data.error === null && BACKENDS.includes(data.backend))
   if (data.action === 'scan') validateScan(data, compact)
   else validateDoctor(data)
   return data
@@ -209,7 +191,7 @@ function parse(output, exitCode, action, maxOutputKiB = DEFAULT_OUTPUT_KIB) {
   check(Number.isInteger(exitCode), 'EXIT_MISMATCH')
   check(typeof output === 'string', 'MISSING_RESULT')
   checkWireSize(output, maxOutputKiB)
-  if (exitCode === -1 && output.trim() === 'Remote control is disabled.') {
+  if (exitCode === -1 && output.trim() === REMOTE_DISABLED_TEXT) {
     throw new Error('REMOTE_DISABLED')
   }
   // Agent output can include stderr. Avoid splitting a large stream into lines.
@@ -226,9 +208,9 @@ function parse(output, exitCode, action, maxOutputKiB = DEFAULT_OUTPUT_KIB) {
   if (data.status === 'error') {
     check(exitCode !== 0, 'EXIT_MISMATCH')
     fields(data, BASE)
-    check(data.backend === null || BACKENDS.indexOf(data.backend) >= 0)
+    check(data.backend === null || BACKENDS.includes(data.backend))
     fields(data.error, ['code', 'message'])
-    check(ERRORS.indexOf(data.error.code) >= 0)
+    check(ERROR_CODES.includes(data.error.code))
     check(typeof data.error.message === 'string' && data.error.message.length <= 256)
     throw new Error(data.error.code)
   }

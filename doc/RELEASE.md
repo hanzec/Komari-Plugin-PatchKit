@@ -1,30 +1,31 @@
-## Komari PatchKit v0.1.8 · 保留真实部署错误原因
+## Komari PatchKit v0.1.9
 
-本版修复 v0.1.7 部署失败时丢失具体原因、并把已安装节点误显示为需要重新安装的问题。
+本版支持 APT 与 DNF/DNF5 的只读扫描、刷新索引和软件包升级；安装采集器不再提权，维护权限只在用户点击刷新或升级时检查。
 
-- **保留真实错误**：协议帧缺失、日志格式异常、版本或部署脚本直接输出错误时，清理并截断原始输出写入执行日志，不再替换成无原因的通用 `DEPLOY_FAILED`。
-- **避免误判采集器丢失**：失败任务带有诊断日志时保留节点上次确认的采集器版本和状态；只有安装结果确实无法确认的歧义任务仍标记版本未知。
-- **减少脚本误失败**：`--version` 和升级后 `doctor` 的标准错误单独捕获，不再混入 stdout 导致正常版本或自检被误判；失败时仍保留标准错误用于排查。
-- **状态自动刷新**：任务运行期间约每 2 秒、空闲时每 5 秒刷新列表；窗口重新聚焦或网络恢复时立即刷新。节点详情、批次结果和日志同步更新。
-- **兼容性**：旧版在途批次、无日志的失败回包和 v0.1.2 至 v0.1.7 采集器回包继续可用。插件与采集器版本均为 v0.1.8。
+- **统一目录**：采集器二进制位于 `/opt/komari/patchkit-agent`（与 Komari Agent 可执行文件同级），脚本和运行数据位于 `/opt/komari/patchkit/`。
+- **短下载安装**：控制面板点击安装或升级时，如果本地已有同版本二进制则直接跳过；否则用一条短命令下载、校验 SHA-256 与版本并原子替换。全程以 Agent 当前账号运行，不需要 root、不写 sudoers、不安装提权脚本。
+- **APT / DNF 维护**：支持刷新索引、升级全部软件包和升级指定软件包。只读盘点继续通过 PackageKit 使用 `apt`、`aptcc`、`dnf`、`dnf5` 后端；Rocky/RHEL 上的 `yum` 通常指向 DNF，扫描同样支持。
+- **按需授权**：安装、版本检测、自检和扫描不提示提权。点击刷新/升级时才检查对应包管理器的 sudo 权限；缺少时面板返回 `PERMISSION_REQUIRED` 并显示 root 命令：
+  ```sh
+  /usr/bin/sudo /opt/komari/patchkit-agent deploy
+  ```
+  `deploy` 以 `/opt/komari/patchkit-agent` 的属主作为目标 Agent 账号，自动检测或安装 `apt`/`dnf` 维护 hooks，在 `/opt/komari/patchkit/` 写入 root 所有的 `apt-maintenance`、`dnf-maintenance` 和 `run/`，并写入仅允许 `update`、`upgrade`、`upgrade-package` 三个 helper 动作的 `/etc/sudoers.d/komari-patchkit-<账号>-apt|dnf`。Agent 以 root 运行时不需要 `deploy` 或 sudo。
+- **状态与日志**：维护状态保存在 `/opt/komari/patchkit/run/status`（root 所有，Agent 只读），阶段事件和进度在面板展示；不保存软件源 URL、完整包管理器输出或未受限日志。
+- **无回滚**：采集器安装、升级和维护 hooks 均不创建备份、不自动回滚；升级失败或校验失败时保留原采集器二进制。
+- **清理旧入口**：移除 `privilege-helper.sh`、`apt-policy.sh`、`worker-setup`、目录待授权和主动权限检测界面；旧的历史任务记录仍可读取。
 
-| Agent 身份 | 节点目录 | 权限 |
-| --- | --- | --- |
-| 普通账号 | `/opt/komari/patchkit/agents/<UID>/` | 本账号专用，目录模式 `0700` |
-| root | `/opt/komari/patchkit/` | 共享目录归 root 所有，root Agent 只使用该目录中的采集器 |
+### 安装
 
-### 安装或从旧版升级
+1. 下载 [komari-plugin-patchkit.zip](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.9/komari-plugin-patchkit.zip) 和 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.9/SHA256SUMS)，核对 SHA-256 后在 Komari「插件管理」上传并启用。
+2. 节点为 Linux x86-64，提供 `curl`、GNU `coreutils`、`sha256sum`、`mktemp` 和系统 D-Bus / PackageKit；Agent 允许远程任务，运行 Agent 的账号可写 `/opt/komari`。
+3. 在补丁管理页勾选节点并点「安装采集器」，完成后运行「节点自检」。
+4. 需要刷新索引或升级软件包时，按面板提示由节点管理员以 root 执行 `deploy` 命令安装对应 hooks。
 
-1. **先更新服务端插件。** 备份数据，使用 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.8/SHA256SUMS) 校验 [komari-plugin-patchkit.zip](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.8/komari-plugin-patchkit.zip)，在 Komari「插件管理」上传并启用。使用镜像时，先在 `v0.1.8/` 下同步 [patchkit-linux-amd64](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.8/patchkit-linux-amd64) 和 [privilege-helper.sh](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.8/privilege-helper.sh)。
-2. **再部署采集器。** 新节点选「安装采集器」。已有旧版时选「检测版本 → 待升级 → 升级采集器」。普通账号从共享版本升级会保留原文件。新版自检失败时尝试回退。旧版快照和查询回包仍可读取，页面 APT 维护要求插件与采集器同版。
-3. **仅在出现「目录待授权」时**，点「查看结果 → 复制授权命令」。管理员核对 Agent UID，在节点的 root SSH 终端执行一行命令。命令会下载权限助手或复制本地文件，核对 SHA-256 后才运行目录授权。看到 `[INFO][COMPLETE]` 后，回到插件点「重试安装」或「重试升级」并确认。安装成功后运行「节点自检 → 检查更新」。
+完整说明见[节点部署与运维](https://github.com/hanzec/Komari-Plugin-PatchKit/blob/v0.1.9/doc/deployment.md)。
 
-### 独立脚本
+### 发布附件
 
-- [Privilege Helper](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.8/privilege-helper.sh) 取代 v0.1.5 的采集器配置脚本。`check [UID]` 只读检查环境，`grant UID` 准备专用目录并设置权限。脚本不下载、不安装、不执行采集器，不修改 sudoers。请勿沿用旧批次的安装命令。
-- [patchkit-permissions.sh](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.8/patchkit-permissions.sh) 用于检查 Agent 身份和 APT 授权，可在部署采集器前运行。
-- [patchkit-apt-policy.sh](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.8/patchkit-apt-policy.sh) 由管理员单独授予或撤销 APT 权限。普通账号请使用「独立脚本」。只有 root Agent 在 APT 节点额外写入 `scripts/apt-policy-v0.1.8.sh`。既有授权继续有效，只读盘点无需授权。
-
-节点需为 Linux x86-64，远程部署需要 `curl`、GNU `coreutils` 和 `flock`，查询更新需要 D-Bus 和 PackageKit 服务。详见[部署、权限与错误排查](https://github.com/hanzec/Komari-Plugin-PatchKit/blob/v0.1.8/doc/deployment.md)。
-
-发布附件还包含 `release.json`、`THIRD-PARTY-NOTICES.txt` 和未经修改的 PackageKit 1.2.8 源码 `packagekit-source.tar.gz`，可配合本版源码[重新构建采集器](https://github.com/hanzec/Komari-Plugin-PatchKit/blob/v0.1.8/README.md#开发与验证)。
+- [komari-plugin-patchkit.zip](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.9/komari-plugin-patchkit.zip)
+- [patchkit-linux-amd64](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.9/patchkit-linux-amd64)
+- `packagekit-source.tar.gz`：未经修改的 PackageKit 1.2.8 上游源码，用于按 [采集器源码](https://github.com/hanzec/Komari-Plugin-PatchKit/blob/v0.1.9/src/collector/) 重新链接
+- `release.json`、`THIRD-PARTY-NOTICES.txt`、`SHA256SUMS`

@@ -14,6 +14,8 @@ struct Error {
     const char* message;
 };
 
+// Keep each entry as a literal code/message pair: the cross-language contract
+// test extracts the stable error code list from this table.
 constexpr Error errors[] = {
     {"BUS_UNAVAILABLE", "无法连接系统 D-Bus。"},
     {"SERVICE_UNAVAILABLE", "无法读取 PackageKit 服务状态。"},
@@ -30,25 +32,13 @@ Error lookup(std::string_view code) {
     for (auto error : errors) {
         if (code == error.code) return error;
     }
-    return {"INTERNAL_ERROR", "采集器内部错误。"};
-}
-
-bool valid_field(std::string_view field, bool repository = false) {
-    if (field.size() > 512 || (field.empty() && !repository)) return false;
-    if (repository && field.find("//") != std::string_view::npos) return false;
-    constexpr std::string_view allowed =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._+:~^%-";
-    for (char c : field) {
-        if (repository && c == '/') continue;
-        if (allowed.find(c) == std::string_view::npos) return false;
-    }
-    return true;
+    return {error_code::internal_error, "采集器内部错误。"};
 }
 
 std::string take_field(std::string_view& id) {
     const auto end = id.find(';');
     if (end == std::string_view::npos || !valid_field(id.substr(0, end))) {
-        throw Failure("PACKAGE_INVALID");
+        throw Failure(error_code::package_invalid);
     }
     const auto field = id.substr(0, end);
     id.remove_prefix(end + 1);
@@ -60,20 +50,20 @@ std::string timestamp() {
     std::tm utc{};
     char buffer[21];
     if (!gmtime_r(&now, &utc) || !std::strftime(buffer, sizeof buffer, "%Y-%m-%dT%H:%M:%SZ", &utc)) {
-        throw Failure("INTERNAL_ERROR");
+        throw Failure(error_code::internal_error);
     }
     return buffer;
 }
 
 std::string encode(const std::string& action, const std::string& backend, json payload,
                    const Failure* failure, std::size_t limit_kib) {
-    if (!valid_output_kib(limit_kib)) throw Failure("INVALID_ACTION");
+    if (!valid_output_kib(limit_kib)) throw Failure(error_code::invalid_action);
     const auto max_bytes = limit_kib * 1024;
     const bool valid_action = action == "doctor" || action == "scan";
     const bool valid_backend = supported_backend(backend);
-    if (!failure && !valid_action) throw Failure("INVALID_ACTION");
-    if (!failure && !valid_backend) throw Failure("BACKEND_UNSUPPORTED");
-    if (!payload.is_object()) throw Failure("INTERNAL_ERROR");
+    if (!failure && !valid_action) throw Failure(error_code::invalid_action);
+    if (!failure && !valid_backend) throw Failure(error_code::backend_unsupported);
+    if (!payload.is_object()) throw Failure(error_code::internal_error);
 
     payload["schema"] = 2;
     payload["collector_version"] = PATCHKIT_VERSION;
@@ -90,12 +80,12 @@ std::string encode(const std::string& action, const std::string& backend, json p
 
     if (payload.contains("packages")) {
         auto& packages = payload.at("packages");
-        if (!packages.is_array()) throw Failure("INTERNAL_ERROR");
+        if (!packages.is_array()) throw Failure(error_code::internal_error);
         auto rows = std::exchange(packages, json::array());
         // Reserve the full envelope, LF, and "false" (one byte longer than "true").
         payload["truncated"] = false;
         const auto base = prefix.size() + payload.dump().size() + 1;
-        if (base > max_bytes) throw Failure("INTERNAL_ERROR");
+        if (base > max_bytes) throw Failure(error_code::internal_error);
         auto remaining = max_bytes - base;
         for (auto& row : rows) {
             const auto bytes = row.dump().size();
@@ -110,7 +100,7 @@ std::string encode(const std::string& action, const std::string& backend, json p
     }
 
     auto wire = std::string(prefix) + payload.dump() + '\n';
-    if (wire.size() > max_bytes) throw Failure("INTERNAL_ERROR");
+    if (wire.size() > max_bytes) throw Failure(error_code::internal_error);
     return wire;
 }
 } // namespace
@@ -121,12 +111,32 @@ bool supported_backend(std::string_view backend) {
     return backend == "apt" || backend == "aptcc" || backend == "dnf" || backend == "dnf5";
 }
 
+bool valid_field(std::string_view field, bool repository) {
+    if (field.size() > validation::max_field_length || (field.empty() && !repository)) return false;
+    if (repository && field.find("//") != std::string_view::npos) return false;
+    return std::all_of(field.begin(), field.end(), [repository](char c) {
+        if (repository && c == '/') return true;
+        return validation::ascii_alnum(c) ||
+               validation::field_punctuation.find(c) != std::string_view::npos;
+    });
+}
+
+bool valid_package(std::string_view name) {
+    const auto alnum = [](char c) { return validation::ascii_lower(c) || validation::ascii_digit(c); };
+    return name.size() >= validation::min_package_length &&
+           name.size() <= validation::max_package_length &&
+           alnum(name.front()) && (alnum(name.back()) || name.back() == '+') &&
+           std::all_of(name.begin(), name.end(), [alnum](char c) {
+               return alnum(c) || validation::package_punctuation.find(c) != std::string_view::npos;
+           });
+}
+
 void Inventory::candidate(const std::string& id, bool security) {
     std::string_view remaining(id);
     const auto name = take_field(remaining);
     take_field(remaining); // Validate the version, which remains in the full ID.
     const auto arch = take_field(remaining);
-    if (!valid_field(remaining, true)) throw Failure("PACKAGE_INVALID");
+    if (!valid_field(remaining, true)) throw Failure(error_code::package_invalid);
 
     // Only identical full IDs are duplicates. Security evidence is sticky.
     const auto [entry, inserted] = index_.emplace(id, rows_.size());

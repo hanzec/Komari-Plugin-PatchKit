@@ -1,332 +1,50 @@
-# Komari Agent task only. Return one bounded result frame plus, on failure,
-# bounded diagnostics lines. Never leak control characters or unbounded output.
 set -eu
 exec 2>/dev/null
 export PATH=/usr/local/bin:/usr/bin:/bin LC_ALL=C
 umask 077
 marker='PATCHKIT-@MODE@/1'
-from='@FROM_VERSION@'
+target='/opt/komari/patchkit-agent'
 url='@DEFAULT_PREFIX@@ASSET_PATH@'
-base=/opt/komari/patchkit
-dir=$base
-uid=
+uid=$(/usr/bin/id -u)
 tmp=
-helper_tmp=
-policy_tmp=
-policy_added=
-scripts_added=
-backup=
-diag_tmp=
-migrating=
-migrated=
-code=DEPLOY_FAILED
-step=PLATFORM
-log_text=
-log_lines=0
-fail() { code=$1; exit 1; }
-clean() {
-    cleaned=$(printf '%s' "$1" | LC_ALL=C tr '\r\n\t' '   ' 2>/dev/null |
-        LC_ALL=C tr -cd '\040-\176' 2>/dev/null | LC_ALL=C cut -c1-200 2>/dev/null) || cleaned=
-    printf '%s' "$cleaned"
+cleanup() {
+    rc=$?
+    trap - EXIT HUP INT TERM
+    [ -z "$tmp" ] || rm -f -- "$tmp"
+    exit "$rc"
 }
-addlog() {
-    [ "$log_lines" -lt 12 ] || return 0
-    cleaned=$(clean "$1")
-    [ -n "$cleaned" ] || return 0
-    log_text="${log_text}PATCHKIT-LOG/1 [${step}] ${cleaned}
-"
-    log_lines=$((log_lines + 1))
-    return 0
-}
-run() {
-    label=$1
-    failure=$2
-    shift 2
-    if output=$( "$@" 2>&1 ); then
-        return 0
-    else
-        status=$?
-    fi
-    addlog "$label failed (exit $status): $output"
-    fail "$failure"
-}
-abort() {
-    trap - EXIT
-    trap '' HUP INT TERM
-    set +e
-    [ "$log_lines" -gt 0 ] || addlog "deployment failed: $code"
-    if [ -n "$backup" ]; then
-        if [ ! -f "$backup" ] || [ -L "$backup" ]; then
-            code=UPGRADE_ROLLBACK_FAILED
-        elif [ "$backup" -ef "$target" ]; then
-            rm -f -- "$backup" || code=UPGRADE_ROLLBACK_FAILED
-        elif mv -Tf -- "$backup" "$target"; then
-            code=UPGRADE_ROLLED_BACK
-        else
-            code=UPGRADE_ROLLBACK_FAILED
-        fi
-        addlog "rollback result: $code"
-    elif [ -n "$migrated" ]; then
-        # The previous root-owned Worker never moved. Re-enable the fallback.
-        if rm -f -- "$target"; then code=UPGRADE_ROLLED_BACK; else code=UPGRADE_ROLLBACK_FAILED; fi
-        addlog "rollback result: $code"
-    fi
-    for file in "$tmp" "$helper_tmp" "$policy_tmp" "$policy_added"; do
-        [ -z "$file" ] || rm -f -- "$file"
-    done
-    [ -z "$scripts_added" ] || rmdir -- "$scripts_added"
-    [ -z "$diag_tmp" ] || [ "$diag_tmp" = /dev/null ] || rm -f -- "$diag_tmp"
-    if [ -n "$uid" ]; then
-        printf '%s %s %s %s\n' "$marker" "$code" "$uid" "$step"
-    else
-        printf '%s %s\n' "$marker" "$code"
-    fi
-    [ -z "$log_text" ] || printf '%s' "$log_text"
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+if [ -x "$target" ] && [ "$("$target" --version 2>/dev/null)" = '@VERSION@' ]; then
+    printf '%s OK @DIGEST@ %s\n' "$marker" "$uid"
+    exit 0
+fi
+tmp=$(mktemp "$target.XXXXXXXX") || {
+    printf '%s DEPLOY_PERMISSION %s INSTALL\nPATCHKIT-LOG/1 [INSTALL] cannot create temporary file next to %s\n' "$marker" "$uid" "$target"
     exit 1
 }
-trap abort EXIT
-trap 'exit 1' HUP INT TERM
-needs_directory() {
-    trap - EXIT HUP INT TERM
-    printf '%s SETUP_REQUIRED %s\n' "$marker" "$uid"
-    exit 0
-}
-trusted() {
-    [ ! -L "$1" ] || { addlog "symlink not allowed: $1"; fail DEPLOY_PERMISSION; }
-    attrs=$(stat -c '%u:%a' "$1" 2>&1) || { addlog "stat failed for $1: $attrs"; fail DEPLOY_PERMISSION; }
-    if [ "${attrs%:*}" != "$2" ]; then
-        addlog "owner mismatch: $1 expected $2, got ${attrs%:*}"
-        fail DEPLOY_PERMISSION
-    fi
-    if [ "$((0${attrs#*:} & 022))" != 0 ]; then
-        addlog "group or other writable: $1 mode ${attrs#*:}"
-        fail DEPLOY_PERMISSION
-    fi
-}
-
-uid=$(/usr/bin/id -u)
-platform=$(uname -s):$(uname -m)
-[ "$platform" = Linux:x86_64 ] || { addlog "unsupported platform: $platform"; fail DEPLOY_UNSUPPORTED; }
-if [ -n "$from" ]; then
-    if ! { [ "$from" != '@VERSION@' ] && printf '%s\n' "$from" '@VERSION@' | sort -V -C; }; then
-        addlog "source version '$from' is not older than '@VERSION@'"
-        fail WORKER_CHANGED
-    fi
-fi
-step=DIRECTORY
-for parent in /opt /opt/komari "$base"; do
-    [ ! -L "$parent" ] || { addlog "symlink not allowed: $parent"; fail DEPLOY_PERMISSION; }
-    if [ ! -e "$parent" ]; then
-        [ "$uid" = 0 ] || needs_directory
-        [ -z "$from" ] || { addlog "shared directory missing during upgrade: $parent"; fail WORKER_CHANGED; }
-        run "mkdir $parent" DEPLOY_PERMISSION mkdir -m 0755 "$parent"
-    fi
-    [ -d "$parent" ] || { addlog "not a directory: $parent"; fail DEPLOY_PERMISSION; }
-    trusted "$parent" 0
-done
-if [ "$uid" != 0 ]; then
-    # Only the Agent's dedicated directory is writable by its account.
-    # Do not try sudo, write to a parent, or run a downloaded helper.
-    dir="$base/agents/$uid"
-    for parent in "$base/agents" "$dir"; do
-        [ ! -L "$parent" ] || { addlog "symlink not allowed: $parent"; fail DEPLOY_PERMISSION; }
-        [ -e "$parent" ] || needs_directory
-        [ -d "$parent" ] || { addlog "not a directory: $parent"; fail DEPLOY_PERMISSION; }
-        if [ "$parent" = "$dir" ]; then
-            dir_attrs=$(stat -c '%u:%a' "$dir" 2>/dev/null) || dir_attrs=
-            [ "$dir_attrs" = "$uid:700" ] || needs_directory
-            [ -r "$dir" ] && [ -w "$dir" ] && [ -x "$dir" ] || needs_directory
-        else
-            trusted "$parent" 0
-        fi
-    done
-fi
-
-step=LOCK
-exec 9<"$dir"
-flock -n 9 || { addlog "directory lock is busy: $dir"; fail DEPLOY_FAILED; }
-target="$dir/patchkit"
-previous="$dir/.patchkit.previous"
-step=CURRENT
-[ ! -e "$previous" ] && [ ! -L "$previous" ] || {
-    addlog "leftover backup exists: $previous"
-    fail UPGRADE_ROLLBACK_FAILED
-}
-current_path=$target
-current_owner=$uid
-if [ "$uid" != 0 ] && [ ! -e "$target" ] && [ ! -L "$target" ] && [ -e "$base/patchkit" ]; then
-    current_path=$base/patchkit
-    current_owner=0
-    migrating=yes
-fi
-check_current() {
-    if [ -n "$migrating" ] && { [ -e "$target" ] || [ -L "$target" ]; }; then
-        addlog "private Worker target appeared while migrating: $target"
-        fail WORKER_CHANGED
-    fi
-    [ ! -L "$current_path" ] || { addlog "symlink not allowed: $current_path"; fail DEPLOY_PERMISSION; }
-    if [ -e "$current_path" ]; then
-        [ -f "$current_path" ] || { addlog "not a regular file: $current_path"; fail DEPLOY_PERMISSION; }
-        trusted "$current_path" "$current_owner"
-        if [ -z "$from" ] && [ ! -x "$current_path" ]; then
-            if ! printf '%s  %s\n' '@DIGEST@' "$current_path" | sha256sum -c --status - 2>/dev/null; then
-                actual=$(sha256sum "$current_path" 2>/dev/null | cut -d' ' -f1 2>/dev/null) || actual=
-                addlog "existing file is not executable and digest differs: $current_path (${actual:-unreadable})"
-                fail WORKER_CHANGED
-            fi
-            return
-        fi
-        if [ -z "$diag_tmp" ]; then
-            diag_tmp=$(mktemp "${TMPDIR:-/tmp}/patchkit-deploy.XXXXXXXX" 2>/dev/null) || diag_tmp=/dev/null
-        fi
-        if current=$(timeout -k 1 5 "$current_path" --version 2>"$diag_tmp"); then
-            :
-        else
-            status=$?
-            detail=$(cat "$diag_tmp" 2>/dev/null) || detail=
-            addlog "version probe failed for $current_path (exit $status): $detail"
-            fail WORKER_CHANGED
-        fi
-        expected=${from:-@VERSION@}
-        [ "$current" = "$expected" ] || {
-            addlog "installed version '$current' does not match expected '$expected'"
-            fail WORKER_CHANGED
-        }
-    else
-        [ -z "$from" ] || { addlog "installed Worker missing at $current_path"; fail WORKER_CHANGED; }
-    fi
-}
-check_current
-download() {
-    if output=$(curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time "$1" --output "$2" "$3" 2>&1); then
-        return 0
-    else
-        status=$?
-    fi
-    addlog "curl failed (exit $status) for ${3##*/}: $output"
-    fail DEPLOY_DOWNLOAD
-}
-check_sha() {
-    if printf '%s  %s\n' "$2" "$1" | sha256sum -c --status - 2>/dev/null; then
-        return 0
-    fi
-    actual=$(sha256sum "$1" 2>/dev/null | cut -d' ' -f1 2>/dev/null) || actual=
-    addlog "sha256 mismatch for ${1##*/}: expected $2, got ${actual:-unreadable}"
-    fail "$3"
-}
-step=HELPER_DOWNLOAD
-helper_tmp=$(mktemp "$dir/.privilege.XXXXXXXX" 2>&1) || {
-    addlog "create temporary file failed in $dir: $helper_tmp"
-    fail DEPLOY_PERMISSION
-}
-download 15 "$helper_tmp" "${url%/*}/privilege-helper.sh"
-step=HELPER_CHECKSUM
-check_sha "$helper_tmp" '@PRIVILEGE_DIGEST@' DEPLOY_CHECKSUM
-run "chmod privilege-helper.sh" DEPLOY_PERMISSION chmod 0644 "$helper_tmp"
-run "install privilege-helper.sh" DEPLOY_PERMISSION mv -Tf -- "$helper_tmp" "$dir/privilege-helper.sh"
-helper_tmp=
-step=DOWNLOAD
-tmp=$(mktemp "$dir/.patchkit.XXXXXXXX" 2>&1) || {
-    addlog "create temporary file failed in $dir: $tmp"
-    fail DEPLOY_PERMISSION
-}
-download 75 "$tmp" "$url"
-step=CHECKSUM
-check_sha "$tmp" '@DIGEST@' DEPLOY_CHECKSUM
-step=VERSION
-run "chmod collector" DEPLOY_PERMISSION chmod 0755 "$tmp"
-if [ -z "$diag_tmp" ]; then
-    diag_tmp=$(mktemp "${TMPDIR:-/tmp}/patchkit-deploy.XXXXXXXX" 2>/dev/null) || diag_tmp=/dev/null
-fi
-if candidate=$(timeout -k 1 5 "$tmp" --version 2>"$diag_tmp"); then
-    :
-else
+if ! output=$(curl -q -fsSL --proto '=https' --proto-redir '=https' --max-time 75 --output "$tmp" "$url" 2>&1); then
     status=$?
-    detail=$(cat "$diag_tmp" 2>/dev/null) || detail=
-    addlog "candidate --version failed (exit $status): $detail"
-    fail DEPLOY_FAILED
+    printf '%s DEPLOY_DOWNLOAD %s DOWNLOAD\nPATCHKIT-LOG/1 [DOWNLOAD] curl failed (exit %s) for patchkit-agent\n' "$marker" "$uid" "$status"
+    exit 1
 fi
-[ "$candidate" = '@VERSION@' ] || {
-    addlog "candidate version '$candidate' does not match '@VERSION@'"
-    fail DEPLOY_FAILED
-}
-step=CURRENT
-check_current
-# Stage a versioned, non-executable copy for the administrator. This task
-# never runs the policy script or modifies sudoers.
-if [ "$uid" = 0 ] && [ -x /usr/bin/apt-get ]; then
-    step=POLICY
-    scripts="$dir/scripts"
-    policy="$scripts/apt-policy-v@VERSION@.sh"
-    [ ! -L "$scripts" ] || { addlog "symlink not allowed: $scripts"; fail DEPLOY_PERMISSION; }
-    if [ ! -e "$scripts" ]; then
-        run "mkdir $scripts" DEPLOY_PERMISSION mkdir -m 0755 "$scripts"
-        scripts_added=$scripts
-    fi
-    [ -d "$scripts" ] || { addlog "not a directory: $scripts"; fail DEPLOY_PERMISSION; }
-    trusted "$scripts" 0
-    if [ -e "$policy" ] || [ -L "$policy" ]; then
-        [ -f "$policy" ] || { addlog "policy path is not a regular file: $policy"; fail DEPLOY_PERMISSION; }
-        trusted "$policy" 0
-        check_sha "$policy" '@POLICY_DIGEST@' DEPLOY_CHECKSUM
-    else
-        policy_tmp=$(mktemp "$scripts/.apt-policy.XXXXXXXX" 2>&1) || {
-            addlog "create temporary policy file failed in $scripts: $policy_tmp"
-            fail DEPLOY_PERMISSION
-        }
-        if ! cat > "$policy_tmp" <<'PATCHKIT_POLICY'
-@APT_POLICY@
-PATCHKIT_POLICY
-        then
-            addlog "write temporary policy script failed: $policy_tmp"
-            fail DEPLOY_PERMISSION
-        fi
-        check_sha "$policy_tmp" '@POLICY_DIGEST@' DEPLOY_CHECKSUM
-        run "chmod policy script" DEPLOY_PERMISSION chmod 0644 "$policy_tmp"
-        run "link policy script" DEPLOY_PERMISSION ln -T -- "$policy_tmp" "$policy"
-        policy_added=$policy
-        run "remove temporary policy script" DEPLOY_PERMISSION rm -f -- "$policy_tmp"
-        policy_tmp=
-    fi
+actual=$(sha256sum "$tmp" 2>/dev/null | cut -d' ' -f1 2>/dev/null) || actual=
+if [ "$actual" != '@DIGEST@' ]; then
+    printf '%s DEPLOY_CHECKSUM %s CHECKSUM\nPATCHKIT-LOG/1 [CHECKSUM] sha256 mismatch for patchkit-agent: expected @DIGEST@, got %s\n' "$marker" "$uid" "${actual:-unreadable}"
+    exit 1
 fi
-
-if [ -n "$from" ] && [ -z "$migrating" ]; then
-    step=BACKUP
-    run "create backup link $previous" DEPLOY_FAILED ln -T -- "$target" "$previous"
-    backup=$previous
+if ! chmod 0755 "$tmp" 2>/dev/null; then
+    printf '%s DEPLOY_PERMISSION %s VERSION\nPATCHKIT-LOG/1 [VERSION] cannot make patchkit-agent executable\n' "$marker" "$uid"
+    exit 1
 fi
-step=INSTALL
-run "install collector to $target" DEPLOY_FAILED mv -Tf -- "$tmp" "$target"
+downloaded=$("$tmp" --version 2>/dev/null) || downloaded=
+if [ "$downloaded" != '@VERSION@' ]; then
+    printf '%s DEPLOY_FAILED %s VERSION\nPATCHKIT-LOG/1 [VERSION] downloaded patchkit-agent reported an unexpected version\n' "$marker" "$uid"
+    exit 1
+fi
+if ! mv -f -- "$tmp" "$target" 2>/dev/null; then
+    printf '%s DEPLOY_PERMISSION %s INSTALL\nPATCHKIT-LOG/1 [INSTALL] cannot replace %s\n' "$marker" "$uid" "$target"
+    exit 1
+fi
 tmp=
-if [ -n "$from" ]; then
-    migrated=$migrating
-    step=DOCTOR
-    if [ -z "$diag_tmp" ]; then
-        diag_tmp=$(mktemp "${TMPDIR:-/tmp}/patchkit-deploy.XXXXXXXX" 2>/dev/null) || diag_tmp=/dev/null
-    fi
-    if report=$(timeout -k 2 95 "$target" doctor 2>"$diag_tmp"); then
-        :
-    else
-        status=$?
-        detail=$(cat "$diag_tmp" 2>/dev/null) || detail=
-        addlog "post-upgrade doctor failed (exit $status): $report $detail"
-        fail DEPLOY_FAILED
-    fi
-    case "$report" in
-        *[[:cntrl:]]*) addlog "doctor output contains control characters: $report"; fail DEPLOY_FAILED ;;
-        'PATCHKIT/2 {'*'}') ;;
-        *) addlog "unexpected doctor output: $report"; fail DEPLOY_FAILED ;;
-    esac
-    for field in '"schema":2' '"collector_version":"@VERSION@"' '"action":"doctor"' '"status":"ok"' '"error":null' '"query":true'; do
-        case "$report" in
-            *"$field,"*|*"$field}"*) ;;
-            *) addlog "doctor output missing $field: $report"; fail DEPLOY_FAILED ;;
-        esac
-    done
-    trap '' HUP INT TERM
-    step=CLEANUP
-    [ -z "$backup" ] || run "remove backup $backup" DEPLOY_FAILED rm -- "$backup"
-fi
-[ -z "$diag_tmp" ] || [ "$diag_tmp" = /dev/null ] || rm -f -- "$diag_tmp"
-trap - EXIT HUP INT TERM
 printf '%s OK @DIGEST@ %s\n' "$marker" "$uid"

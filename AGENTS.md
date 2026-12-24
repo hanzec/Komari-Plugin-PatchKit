@@ -9,8 +9,8 @@
 | Komari 配置、管理页面、HTTP、调度、历史 | [插件指南](src/plugin/AGENTS.md) | [接口与持久化](doc/protocol.md)、[插件测试](tests/plugin.test.js) |
 | Linux Worker、PackageKit、命令行 | [采集器指南](src/collector/AGENTS.md) | [节点部署](doc/deployment.md)、[原生测试入口](tests/CMakeLists.txt) |
 | 采集结果、兼容性和回包上限 | [采集器协议](doc/protocol.md#采集器协议) | [JSON Schema](doc/result.schema.json)、[样例](doc/examples/)、两个模块的指南 |
-| 远程安装与镜像 | [插件指南](src/plugin/AGENTS.md)、[构建指南](cmake/AGENTS.md) | [Agent 部署任务](scripts/deploy.sh.in)、[Privilege Helper](scripts/privilege-helper.sh)、[按 UID 选择采集器](scripts/worker-path.sh)、[双发行版测试](tests/integration.py) |
-| 权限检查、授权、撤销和脚本日志 | [节点部署](doc/deployment.md#独立脚本和日志)、[构建指南](cmake/AGENTS.md) | [只读检测](scripts/permissions.sh)、[授权脚本](scripts/apt-policy.sh.in)、[维护助手](scripts/apt-maintenance.sh)、[离线 APT 测试](tests/apt_maintenance.py) |
+| 远程安装与镜像 | [插件指南](src/plugin/AGENTS.md)、[构建指南](cmake/AGENTS.md) | [Agent 部署引导](scripts/deploy.sh.in)、[统一采集器路径](scripts/worker-path.sh)、[双发行版测试](tests/integration.py) |
+| 软件包维护与授权 | [节点部署](doc/deployment.md#软件包维护apt--dnf)、[构建指南](cmake/AGENTS.md) | [权限探针](scripts/permissions.sh)、[APT hook](scripts/apt-maintenance.sh)、[DNF hook](scripts/dnf-maintenance.sh)、[维护测试](tests/apt_maintenance.py) |
 | 待重启服务 | [服务检测协议](doc/protocol.md#待重启服务)、[插件指南](src/plugin/AGENTS.md) | [检测脚本](scripts/restart-services.sh)、[解析与校验](src/plugin/lib/services.js.in)、[检测测试](tests/services.test.js) |
 | CMake、vcpkg、镜像、工作流和发布 | [构建指南](cmake/AGENTS.md) | [CI 与 Release](.github/workflows/ci-release.yml)、[发布说明](doc/RELEASE.md) |
 | 项目技能、协作规则和文档 | [技能索引](.agents/README.md) | [文档索引](doc/README.md) |

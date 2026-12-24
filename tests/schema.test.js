@@ -4,6 +4,7 @@ const assert = require('node:assert/strict')
 const path = require('node:path')
 const { createRequire } = require('node:module')
 const plugin = process.env.PATCHKIT_PLUGIN_DIR || path.resolve(__dirname, '../build/plugin')
+const catalog = require(path.join(plugin, 'lib/catalog'))
 // CMake installs dev tools under the build tree; none of them ship in the ZIP.
 const dev = createRequire(path.resolve(plugin, '../src/plugin/npm/package.json'))
 const Ajv = dev('ajv/dist/2020')
@@ -16,7 +17,11 @@ test('JSON Schema and the plugin accept matching frames and reconstruct identica
   for (const name of ['apt', 'dnf', 'doctor', 'error']) {
     const v1 = require('../doc/examples/' + name + '.json')
     const v2 = require('../doc/examples/' + name + '-v2.json')
-    for (const value of [v1, v2, { ...v2, collector_version: '0.1.3' }, { ...v2, collector_version: '0.1.4' }, { ...v2, collector_version: '0.1.5' }, { ...v2, collector_version: '0.1.6' }, { ...v2, collector_version: '0.1.7' }, { ...v2, collector_version: '0.1.8' }]) {
+    const values = [
+      ...catalog.COLLECTOR_VERSIONS[1].map((collector_version) => ({ ...v1, collector_version })),
+      ...catalog.COLLECTOR_VERSIONS[2].map((collector_version) => ({ ...v2, collector_version })),
+    ]
+    for (const value of values) {
       assert.ok(validate(value), ajv.errorsText(validate.errors))
       const wire = 'PATCHKIT/' + value.schema + ' ' + JSON.stringify(value) + '\n'
       if (value.error) assert.throws(() => parse(wire, 1, value.action), { message: value.error.code })
@@ -32,12 +37,13 @@ test('JSON Schema rejects mixed package formats, unknown versions and unexpected
   const compact = require('../doc/examples/apt-v2.json')
   const row = compact.packages[0]
   for (const invalid of [
-    { ...legacy, collector_version: '0.1.3' },
-    { ...legacy, collector_version: '0.1.4' },
-    { ...legacy, collector_version: '0.1.5' },
-    { ...legacy, collector_version: '0.1.8' },
-    { ...compact, collector_version: '0.1.1' },
-    { ...compact, collector_version: '0.1.9' },
+    ...catalog.COLLECTOR_VERSIONS[2]
+      .filter((version) => !catalog.COLLECTOR_VERSIONS[1].includes(version))
+      .map((collector_version) => ({ ...legacy, collector_version })),
+    ...catalog.COLLECTOR_VERSIONS[1]
+      .filter((version) => !catalog.COLLECTOR_VERSIONS[2].includes(version))
+      .map((collector_version) => ({ ...compact, collector_version })),
+    { ...compact, collector_version: '0.1.10' },
     { ...compact, schema: 3 },
     { ...compact, packages: legacy.packages },
     { ...legacy, packages: compact.packages },

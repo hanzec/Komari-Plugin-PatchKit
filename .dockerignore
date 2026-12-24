@@ -13,6 +13,8 @@
 !scripts/
 !scripts/*.sh
 !scripts/*.sh.in
+!scripts/lib/
+!scripts/lib/*.sh
 !tests/
 !tests/*.js
 !tests/*.cpp

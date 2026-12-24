@@ -213,6 +213,10 @@ TEST_F(Backend, MapsTransportAndWrappedClientErrorsWithoutExposingDiagnostics) {
         {G_IO_ERROR, G_IO_ERROR_TIMED_OUT, "TIMEOUT"},
         {G_IO_ERROR, G_IO_ERROR_CANCELLED, "TIMEOUT"},
         {PK_CLIENT_ERROR, PK_CLIENT_ERROR_FAILED, "TRANSACTION_FAILED"},
+        {PK_CLIENT_ERROR, PK_CLIENT_ERROR_DECLINED_SIMULATION, "TRANSACTION_FAILED"},
+        {PK_CLIENT_ERROR, 0xff + PK_ERROR_ENUM_INTERNAL_ERROR, "TRANSACTION_FAILED"},
+        {G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "TRANSACTION_FAILED"},
+        {G_DBUS_ERROR, G_DBUS_ERROR_SERVICE_UNKNOWN, "TRANSACTION_FAILED"},
     };
     for (auto c : cases) {
         SCOPED_TRACE(c.code);
@@ -236,6 +240,33 @@ TEST_F(Backend, RejectsFailedTransactionsInsteadOfReportingZeroUpdates) {
     expect_failure("QUERY_UNSUPPORTED");
     g_object_set(error, "code", PK_ERROR_ENUM_INTERNAL_ERROR, nullptr);
     expect_failure("TRANSACTION_FAILED");
+}
+
+TEST_F(Backend, MapsEveryReportedPackageKitErrorCodeThroughTheSameRules) {
+    g_autoptr(PkError) error = pk_error_new();
+    pk_results_set_error_code(updates, error);
+    for (int value = PK_ERROR_ENUM_UNKNOWN; value < PK_ERROR_ENUM_LAST; ++value) {
+        SCOPED_TRACE(value);
+        g_object_set(error, "code", static_cast<PkErrorEnum>(value), nullptr);
+        const auto* expected = value == PK_ERROR_ENUM_NOT_AUTHORIZED ? "NOT_AUTHORIZED"
+                            : value == PK_ERROR_ENUM_NOT_SUPPORTED ? "QUERY_UNSUPPORTED"
+                            : "TRANSACTION_FAILED";
+        expect_failure(expected);
+    }
+    EXPECT_EQ(update_calls, static_cast<unsigned>(PK_ERROR_ENUM_LAST));
+}
+
+TEST_F(Backend, MapsEveryWrappedPackageKitErrorAndFallsBackForUnmappedCodes) {
+    for (int value = PK_ERROR_ENUM_UNKNOWN; value < PK_ERROR_ENUM_LAST; ++value) {
+        SCOPED_TRACE(value);
+        error_domain = PK_CLIENT_ERROR;
+        error_code = 0xff + value;
+        const auto* expected = value == PK_ERROR_ENUM_NOT_AUTHORIZED ? "NOT_AUTHORIZED"
+                            : value == PK_ERROR_ENUM_NOT_SUPPORTED ? "QUERY_UNSUPPORTED"
+                            : "TRANSACTION_FAILED";
+        expect_failure(expected, "doctor");
+    }
+    EXPECT_EQ(update_calls, static_cast<unsigned>(PK_ERROR_ENUM_LAST));
 }
 
 TEST_F(Backend, SkipsOptionalLookupsForEmptyScan) {

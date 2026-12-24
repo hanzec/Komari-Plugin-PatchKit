@@ -42,10 +42,8 @@ jobs:
         run: |
           cmake -P cmake/Build.cmake
           (cd dist && sha256sum --strict --check SHA256SUMS)
-          for script in privilege-helper.sh patchkit-apt-policy.sh patchkit-permissions.sh; do
-            /bin/sh -n "dist/$script"
-            unzip -p dist/komari-plugin-patchkit.zip "scripts/$script" | cmp - "dist/$script"
-          done
+          test ! -e dist/patchkit-apt-policy.sh
+          test ! -e dist/privilege-helper.sh
 
       - name: Measure collector coverage in a separate debug build
         run: |
@@ -71,9 +69,6 @@ jobs:
 
       - name: Test Agent deployment, scans, permissions, live APT progress and server logs
         run: python tests/integration.py --server "$RUNNER_TEMP/komari" --agent "$RUNNER_TEMP/komari-agent"
-
-      - name: Check offline Privilege Helper directory permissions
-        run: python -B tests/privilege_helper.py
 
       - name: Test grants, revocation and downgrade prevention in an offline APT fixture
         run: python -B tests/apt_maintenance.py
@@ -118,5 +113,4 @@ jobs:
           gh release create "$GITHUB_REF_NAME" --verify-tag \
             --title "Komari PatchKit $GITHUB_REF_NAME" --notes-file RELEASE.md \
             komari-plugin-patchkit.zip patchkit-linux-amd64 packagekit-source.tar.gz \
-            privilege-helper.sh patchkit-apt-policy.sh patchkit-permissions.sh \
             release.json SHA256SUMS THIRD-PARTY-NOTICES.txt

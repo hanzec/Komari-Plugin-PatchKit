@@ -135,10 +135,6 @@ export function routes(server: KomariServer, service: Service): void {
     return { uuid: id, run_id: query.run_id }
   }
 
-  route('/nodes/:uuid/worker-setup', 'GET', nodeRun,
-    (_, input) => service.workerSetup(input.uuid, input.run_id)
-  )
-
   route('/nodes/:uuid/logs', 'GET', nodeRun,
     (_, input) => service.logs(input.uuid, input.run_id)
   )

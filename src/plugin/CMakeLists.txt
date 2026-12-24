@@ -20,8 +20,8 @@ add_custom_command(OUTPUT "${compiler}"
     DEPENDS package.json package-lock.json
     WORKING_DIRECTORY "${npm_dir}" VERBATIM)
 
-set(runtime lib/download.js lib/engine.js lib/identity.js lib/maintenance.js lib/protocol.js
-            lib/store.js lib/worker.js pages/app.js)
+set(runtime lib/catalog.js lib/download.js lib/engine.js lib/identity.js lib/maintenance.js
+            lib/protocol.js lib/store.js lib/worker.js pages/app.js)
 set(scripts script.js lib/api.js ${runtime})
 set(resources komari-plugin.json pages/index.html pages/style.css)
 set(files ${scripts} ${resources})
@@ -38,25 +38,19 @@ add_custom_target(plugin_typescript DEPENDS ${outputs})
 
 # The Agent, administrator commands and downloadable scripts use the same sources.
 set(script_dir "${PROJECT_SOURCE_DIR}/scripts")
-set(grants "${stage}/pages/apt-grants.js")
 set(permissions "${stage}/lib/permissions.js")
 set(services "${stage}/lib/services.js")
-set(apt_policy "${stage}/scripts/patchkit-apt-policy.sh")
 set(probe "${stage}/scripts/patchkit-permissions.sh")
-set(admin_files scripts/patchkit-apt-policy.sh scripts/patchkit-permissions.sh)
-add_custom_command(OUTPUT "${grants}" "${permissions}" "${apt_policy}" "${probe}" "${services}"
-    COMMAND "${CMAKE_COMMAND}" "-DOUTPUT=${grants}" "-DPOLICY=${apt_policy}" "-DVERSION=${PROJECT_VERSION}"
-            "-DSCRIPTS=${script_dir}" "-DPROBE=${probe}" "-DPERMISSIONS=${permissions}"
+add_custom_command(OUTPUT "${permissions}" "${probe}" "${services}"
+    COMMAND "${CMAKE_COMMAND}" "-DSCRIPTS=${script_dir}" "-DPROBE=${probe}" "-DPERMISSIONS=${permissions}"
             "-DSERVICES=${services}"
             -P "${PROJECT_SOURCE_DIR}/cmake/PermissionScripts.cmake"
-    DEPENDS pages/apt-grants.js.in lib/permissions.js.in lib/services.js.in "${script_dir}/apt-policy.sh.in"
+    DEPENDS lib/permissions.js.in lib/services.js.in
             "${script_dir}/restart-services.sh" "${script_dir}/worker-path.sh"
-            "${script_dir}/apt-maintenance.sh" "${script_dir}/permissions.sh" "${PROJECT_SOURCE_DIR}/cmake/PermissionScripts.cmake"
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" VERBATIM)
+            "${script_dir}/permissions.sh" "${script_dir}/lib/log.sh" "${script_dir}/lib/path.sh"
+            "${PROJECT_SOURCE_DIR}/cmake/PermissionScripts.cmake"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" VERBATIM)
 
-set(privilege "${stage}/scripts/privilege-helper.sh")
-list(APPEND admin_files scripts/privilege-helper.sh)
-configure_file("${script_dir}/privilege-helper.sh" "${privilege}" COPYONLY)
 if(PATCHKIT_BUILD_COLLECTOR AND PATCHKIT_STATIC_MUSL)
     set(binary "-DCOLLECTOR=$<TARGET_FILE:patchkit>")
     set(dependency patchkit)
@@ -65,18 +59,19 @@ set(deployment "${stage}/lib/deployment.js")
 add_custom_command(OUTPUT "${deployment}"
     COMMAND "${CMAKE_COMMAND}" ${binary} "-DVERSION=${PROJECT_VERSION}"
             "-DMANIFEST=${CMAKE_CURRENT_SOURCE_DIR}/komari-plugin.json"
-            "-DTEMPLATE=${script_dir}/deploy.sh.in" "-DPRIVILEGE=${privilege}"
-            "-DOUTPUT=${deployment}" "-DPOLICY=${apt_policy}"
+            "-DTEMPLATE=${script_dir}/deploy.sh.in"
+            "-DOUTPUT=${deployment}"
             -P "${PROJECT_SOURCE_DIR}/cmake/Deployment.cmake"
-    DEPENDS ${dependency} "${apt_policy}" "${script_dir}/deploy.sh.in" "${privilege}"
+    DEPENDS ${dependency} "${script_dir}/deploy.sh.in"
             komari-plugin.json "${PROJECT_SOURCE_DIR}/cmake/Deployment.cmake" VERBATIM)
 
 # Komari expects the manifest at the root. Only include runtime files.
+set(generated lib/deployment.js lib/permissions.js lib/services.js)
 add_custom_command(OUTPUT "${archive}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${PATCHKIT_DIST}"
     COMMAND "${CMAKE_COMMAND}" -E tar cf "${archive}" --format=zip --mtime=2000-01-01 --
-            ${files} lib/deployment.js lib/permissions.js lib/services.js pages/apt-grants.js ${admin_files}
-    DEPENDS ${outputs} "${deployment}" "${grants}" "${permissions}" "${services}" "${probe}" "${privilege}"
+            ${files} ${generated}
+    DEPENDS ${outputs} "${deployment}" "${permissions}" "${services}" "${probe}"
     WORKING_DIRECTORY "${stage}" VERBATIM)
 add_custom_target(plugin ALL DEPENDS "${archive}")
 add_dependencies(plugin plugin_typescript)

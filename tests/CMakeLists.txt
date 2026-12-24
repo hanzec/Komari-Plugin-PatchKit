@@ -1,7 +1,7 @@
 add_test(NAME plugin COMMAND "${NODE_EXECUTABLE}" --test
          "${CMAKE_CURRENT_SOURCE_DIR}/plugin.test.js" "${CMAKE_CURRENT_SOURCE_DIR}/protocol.test.js"
          "${CMAKE_CURRENT_SOURCE_DIR}/schema.test.js" "${CMAKE_CURRENT_SOURCE_DIR}/permissions.test.js"
-         "${CMAKE_CURRENT_SOURCE_DIR}/services.test.js")
+         "${CMAKE_CURRENT_SOURCE_DIR}/services.test.js" "${CMAKE_CURRENT_SOURCE_DIR}/contracts.test.js")
 set_tests_properties(plugin PROPERTIES ENVIRONMENT "PATCHKIT_PLUGIN_DIR=${PROJECT_BINARY_DIR}/plugin")
 if(PATCHKIT_BUILD_COLLECTOR)
     find_package(GTest CONFIG REQUIRED)

@@ -15,7 +15,6 @@ if(NOT DEFAULT_PREFIX MATCHES "^https://[A-Za-z0-9._/-]+[A-Za-z0-9]$")
 endif()
 set(ASSET_PATH "/v${VERSION}/patchkit-linux-amd64")
 set(DIGEST "")
-file(SHA256 "${PRIVILEGE}" PRIVILEGE_DIGEST)
 set(command "")
 set(upgrade "")
 function(render_task output MODE FROM_VERSION)
@@ -29,13 +28,10 @@ endfunction()
 
 if(DEFINED COLLECTOR)
     file(SHA256 "${COLLECTOR}" DIGEST)
-    file(READ "${POLICY}" APT_POLICY)
-    file(SHA256 "${POLICY}" POLICY_DIGEST)
-    string(STRIP "${APT_POLICY}" APT_POLICY)
     file(READ "${TEMPLATE}" template)
     render_task(command DEPLOY "")
-    render_task(upgrade UPGRADE "__PATCHKIT_FROM_VERSION__")
+    render_task(upgrade UPGRADE "")
 endif()
 file(WRITE "${OUTPUT}"
-    "module.exports = { version: '${VERSION}', digest: '${DIGEST}', privilegeDigest: '${PRIVILEGE_DIGEST}', defaultPrefix: '${DEFAULT_PREFIX}', "
+    "module.exports = { version: '${VERSION}', digest: '${DIGEST}', defaultPrefix: '${DEFAULT_PREFIX}', "
     "assetPath: '${ASSET_PATH}', command: \"${command}\", upgradeCommand: \"${upgrade}\" }\n")

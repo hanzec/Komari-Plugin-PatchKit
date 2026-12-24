@@ -1,5 +1,7 @@
 'use strict'
 
+const { REMOTE_DISABLED_TEXT } = require('./catalog')
+
 // This also runs before the worker on the same shell. Keep its environment,
 // stdin and diagnostics isolated, and never invoke apt or the helper.
 const permissionCommand = "(\nexec </dev/null 2>/dev/null\nset -- --agent\n@probe@\n)"
@@ -38,7 +40,7 @@ function permissionResult(row) {
       if (validPermissions(permissions)) return { permissions, error: null }
     }
   }
-  if (row && row.exit_code === -1 && output === 'Remote control is disabled.')
+  if (row && row.exit_code === -1 && output === REMOTE_DISABLED_TEXT)
     return { permissions: disabledPermissions, error: 'REMOTE_DISABLED' }
   return { permissions: unknownPermissions, error: 'INVALID_RESULT' }
 }

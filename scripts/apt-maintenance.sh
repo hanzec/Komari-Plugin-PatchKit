@@ -4,16 +4,15 @@ set -efu
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 umask 022
 cd /
+. "$(dirname "$0")/lib/path.sh"
+. "$(dirname "$0")/lib/validate.sh"
 fail() { printf 'PatchKit: %s\n' "$1" >&2; exit 1; }
 [ "$(id -u)" = 0 ] && [ "$#" = 1 ] || fail 'Expected a privileged maintenance command'
 installed() {
     dpkg-query -W -f='${db:Status-Status} ${Version}\n' -- "$1"
 }
 valid_name() {
-    case "$1" in
-        [!a-z0-9]*|*[!a-z0-9.+-]*|*[!a-z0-9+]) return 1 ;;
-    esac
-    [ "${#1}" -ge 2 ] && [ "${#1}" -le 255 ]
+    kit_valid_package "$1"
 }
 action=$1
 pkg=
@@ -45,14 +44,19 @@ esac
 # The CLI closes its private pipe after the optional task ID. Direct calls
 # receive exactly the same validation. The ID is never used as a pathname.
 if IFS= read -r task; then
-    case "$task" in *[!0-9]*) fail 'Invalid task ID' ;; esac
-    [ "${#task}" -eq 16 ] || fail 'Invalid task ID'
+    kit_valid_task_id "$task" || fail 'Invalid task ID'
 else
     IFS= read -r task < /proc/sys/kernel/random/uuid
 fi
-dir=/run/komari-patchkit
+# Data and status live next to the root-installed hooks; the directory and
+# snapshot are root-owned and never writable by group or other users.
+base=/opt/komari/patchkit
+dir=$base/run
 mkdir -p -m 0755 "$dir"
-[ ! -L "$dir" ] && [ "$(stat -c %u:%a "$dir")" = 0:755 ] || fail 'Untrusted status directory'
+for path in "$base" "$dir"; do
+    kit_path_stat "$path" || fail 'Untrusted status directory'
+    [ "$kit_path_uid:$kit_path_mode" = 0:755 ] || fail 'Untrusted status directory'
+done
 umask 077
 exec 9>"$dir/lock"
 flock -n 9 || fail 'Maintenance already running'
@@ -82,7 +86,7 @@ finish() {
     percent=-1
     if [ "$rc" -eq 0 ]; then percent=100; fi
     publish finished "$percent" -
-    rm -f -- "$work/apt"
+    rm -f -- "$work/apt" "$work/output"
     rmdir "$work"
     exit "$rc"
 }
@@ -103,11 +107,12 @@ if [ "$1" != update ]; then
         -o 'DPkg::Pre-Install-Pkgs::=/opt/komari/patchkit/apt-maintenance verify'
 fi
 # Status-Fd is a separate machine-readable channel. Only the helper sees
-# the private FIFO. Preserve the actual exit status of apt-get via wait.
+# the private FIFO. Keep raw apt output out of the terminal and the status
+# snapshot; preserve the actual exit status of apt-get via wait.
 mkfifo -m 0600 "$work/apt"
 /usr/bin/setsid -f -w /usr/bin/env -i PATH="$PATH" HOME=/root LC_ALL=C \
     DEBIAN_FRONTEND=noninteractive PATCHKIT_TARGET="$pkg" \
-    /usr/bin/apt-get -o APT::Status-Fd=3 "$@" </dev/null 3>"$work/apt" &
+    /usr/bin/apt-get -o APT::Status-Fd=3 "$@" </dev/null >"$work/output" 2>&1 3>"$work/apt" &
 apt_pid=$!
 previous=
 while IFS=: read -r kind name value description; do

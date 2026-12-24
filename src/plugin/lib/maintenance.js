@@ -1,14 +1,21 @@
 'use strict'
 
-const { uuid, runId, taskId } = require('./identity')
+const { uuid, runId, submittedTask, fetchedTask } = require('./identity')
 const { version } = require('./deployment')
 const { decode } = require('./protocol')
 const { resolveWorker } = require('./permissions')
+const {
+  MAINTENANCE_MAX_EVENTS, MAINTENANCE_MAX_RESULT, MAINTENANCE_MAX_SAMPLE_EVENTS, REMOTE_DISABLED_TEXT,
+} = require('./catalog')
 
 const STATUS = resolveWorker + '\n"$worker" status'
-const MAX_EVENTS = 1024
 const operations = ['update', 'upgrade', 'upgrade-package']
 const stages = ['starting', 'downloading', 'installing', 'configuring', 'finished']
+const APT_HELPER = '/opt/komari/patchkit/apt-maintenance'
+const DNF_HELPER = '/opt/komari/patchkit/dnf-maintenance'
+const PERMISSION_REQUIRED = 'PATCHKIT_PERMISSION_REQUIRED'
+const SUDO_MISSING = 'PATCHKIT_SUDO_MISSING'
+const UNSUPPORTED = 'PATCHKIT_UNSUPPORTED'
 const object = (v) => !!v && typeof v === 'object' && !Array.isArray(v)
 const name = (v) => typeof v === 'string' && /^[a-z0-9][a-z0-9.+-]{0,253}[a-z0-9+]$/.test(v)
 const timestamp = (v) => Number.isInteger(v) && v > 0 && v <= 253402300799
@@ -20,9 +27,41 @@ function validRequest(m) {
       : Object.keys(m).length === 2 && ['status', 'update', 'upgrade'].includes(m.operation))
 }
 
-// Only validated, closed arguments can reach the shell. Suppress APT output:
-// Komari persists the command result, and diagnostics may include repository URLs.
-// A final snapshot covers operations shorter than the sampling interval.
+// Rules a non-root Agent needs for the requested maintenance action. The
+// helper receives `update` for a refresh, `upgrade` for all packages and
+// `upgrade-package` for one package; the remaining rule is checked so a
+// partial grant never runs an action that could be rejected midway.
+function requiredRules(operation) {
+  if (operation === 'update') return ['update']
+  if (operation === 'upgrade') return ['upgrade', 'upgrade-package']
+  return ['upgrade-package', 'upgrade']
+}
+
+// Read-only sudo policy check runs inside the maintenance task before the
+// Worker is invoked. Root Agents skip it because the C++ Worker installs and
+// runs hooks directly. The helper and manager are chosen from the local node.
+function permissionCheck(rules) {
+  return [
+    'if [ "$(/usr/bin/id -u)" != "0" ]; then',
+    '  if [ -x /usr/bin/apt-get ] || [ -x /usr/bin/apt ]; then',
+    '    helper=' + APT_HELPER,
+    '  elif [ -x /usr/bin/dnf5 ] || [ -x /usr/bin/dnf ]; then',
+    '    helper=' + DNF_HELPER,
+    '  else',
+    '    echo ' + UNSUPPORTED,
+    '    exit 1',
+    '  fi',
+    '  [ -x /usr/bin/sudo ] || { echo ' + SUDO_MISSING + '; exit 1; }',
+    '  [ -x "$helper" ] || { echo ' + PERMISSION_REQUIRED + '; exit 1; }',
+    ...rules.map((rule) => '  [ "$(timeout -k 1 2 /usr/bin/sudo -n -k -l -u root -- "$helper" ' + rule +
+      ' </dev/null 2>/dev/null)" = "$helper ' + rule + '" ] || { echo ' + PERMISSION_REQUIRED + '; exit 1; }'),
+    'fi',
+  ]
+}
+
+// Only validated, closed arguments can reach the shell. Suppress helper output:
+// Komari persists the command result, and diagnostics may include repository
+// URLs. A final snapshot covers operations shorter than the sampling interval.
 function maintenanceCommand(run) {
   const request = run.maintenance
   if (!validRequest(request) || !runId(run.id)) throw new Error('Invalid maintenance command')
@@ -36,7 +75,7 @@ function maintenanceCommand(run) {
     '[ "$now" -ge ' + (expires - 360) + ' ] && [ "$now" -le ' + expires + ' ] || { echo APT_REQUEST_EXPIRED; exit 1; }',
     resolveWorker,
     '[ "$("$worker" --version 2>/dev/null)" = "' + version + '" ] || { echo WORKER_MISMATCH; exit 1; }',
-    '[ -x /opt/komari/patchkit/apt-maintenance ] || { echo APT_HELPER_UNAVAILABLE; exit 1; }',
+    ...permissionCheck(requiredRules(request.operation)),
     'PATCHKIT_TASK_ID=' + run.id + ' "$worker" ' + action + ' >/dev/null 2>&1',
     'rc=$?',
     '"$worker" status',
@@ -80,18 +119,18 @@ function validStoredMaintenance(run) {
   const e = run.entries[0]
   return object(e) && (e.status === 'skipped' || !!e.command_hash) &&
     (e.maintenance === undefined || (validStatus(e.maintenance) && matches(run, e, e.maintenance))) &&
-    (e.events === undefined || (Array.isArray(e.events) && e.events.length <= MAX_EVENTS && e.events.every(validEvent))) &&
+    (e.events === undefined || (Array.isArray(e.events) && e.events.length <= MAINTENANCE_MAX_EVENTS && e.events.every(validEvent))) &&
     (e.truncated === undefined || e.truncated === true)
 }
 
 function parseStatus(row) {
-  if (typeof row.result !== 'string' || row.result.length > 32768) return null
+  if (typeof row.result !== 'string' || row.result.length > MAINTENANCE_MAX_RESULT) return null
   let data
   try { data = decode(row.result) } catch (_) { return null }
   if (data.status === 'idle') return validStatus(data) ? { data, events: [] } : null
   const events = data.events
   delete data.events
-  if (!validStatus(data) || !Array.isArray(events) || !events.length || events.length > 32 ||
+  if (!validStatus(data) || !Array.isArray(events) || !events.length || events.length > MAINTENANCE_MAX_SAMPLE_EVENTS ||
       !events.every((v, i) => validEvent(v) && v.at >= (i ? events[i - 1].at : data.started_at) &&
         v.at <= data.updated_at)) return null
   const last = events[events.length - 1]
@@ -114,8 +153,8 @@ function record(e, snapshot) {
   if (events.length && !overlap && (log.length || events[0].stage !== 'starting')) e.truncated = true
   if (overlap === events.length && JSON.stringify(e.maintenance) === JSON.stringify(data)) return false
   e.events = log.concat(events.slice(overlap))
-  if (e.events.length > MAX_EVENTS) {
-    e.events = e.events.slice(-MAX_EVENTS)
+  if (e.events.length > MAINTENANCE_MAX_EVENTS) {
+    e.events = e.events.slice(-MAINTENANCE_MAX_EVENTS)
     e.truncated = true
   }
   e.maintenance = data
@@ -124,9 +163,13 @@ function record(e, snapshot) {
 
 function maintenanceResult(run, e, row) {
   const output = typeof row.result === 'string' ? row.result.trim() : ''
-  if (row.exit_code === -1 && output === 'Remote control is disabled.') return 'REMOTE_DISABLED'
-  if (row.exit_code === 1 && ['APT_HELPER_UNAVAILABLE', 'WORKER_MISMATCH', 'APT_REQUEST_EXPIRED'].includes(output))
-    return output
+  if (row.exit_code === -1 && output === REMOTE_DISABLED_TEXT) return 'REMOTE_DISABLED'
+  if (row.exit_code === 1) {
+    if (output === PERMISSION_REQUIRED) return 'PERMISSION_REQUIRED'
+    if (output === SUDO_MISSING) return 'SUDO_MISSING'
+    if (output === UNSUPPORTED) return 'APT_UNSUPPORTED'
+    if (['APT_HELPER_UNAVAILABLE', 'WORKER_MISMATCH', 'APT_REQUEST_EXPIRED'].includes(output)) return output
+  }
   const reading = run.maintenance.operation === 'status'
   const snapshot = parseStatus(row)
   if (!snapshot || (reading && row.exit_code !== 0)) return 'INVALID_RESULT'
@@ -152,18 +195,14 @@ function progressMonitor(server, now) {
       probe.next = now() + 3000
       if (!await online(e.uuid)) return null
       const response = await server.call('admin:exec', { clients: [e.uuid], command: STATUS, wait_seconds: 0 })
-      if (!response || !taskId(response.task_id) || ![response.clients, response.queued_clients]
-        .every((clients) => clients == null || Array.isArray(clients))) return null
-      const targets = (response.clients || []).concat(response.queued_clients || [])
-      if (targets.length !== 1 || targets[0] !== e.uuid) return null
+      if (!submittedTask(response, e.uuid)) return null
       probe.id = response.task_id
       probe.expires = now() + 20000
       probe.next = now() + 1000
       return null
     }
     const task = await server.call('admin:getTaskById', { task_id: probe.id })
-    if (!task || task.task_id !== probe.id || task.command !== STATUS || !Array.isArray(task.clients) ||
-        task.clients.length !== 1 || task.clients[0] !== e.uuid || !Array.isArray(task.results)) return null
+    if (!fetchedTask(task, e.uuid, probe.id) || task.command !== STATUS) return null
     const rows = task.results
     if (rows.length !== 1 || rows[0]?.client !== e.uuid || rows[0].exit_code == null ||
         typeof rows[0].finished_at !== 'string' || !Number.isFinite(Date.parse(rows[0].finished_at))) return null

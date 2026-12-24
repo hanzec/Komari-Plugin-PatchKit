@@ -2,7 +2,9 @@
 #include "protocol.hpp"
 
 #include <algorithm>
+#include <optional>
 #include <set>
+#include <string_view>
 #include <vector>
 
 #include <packagekit-glib2/packagekit.h>
@@ -10,26 +12,44 @@
 namespace patchkit {
 namespace {
 
-[[noreturn]] void fail(const GError* error, const char* fallback) {
+// Single mapping from PackageKit transaction errors to stable collector codes.
+// Direct PkResults errors and wrapped client errors both go through here.
+std::optional<std::string_view> pk_error_code(PkErrorEnum code) {
+    switch (code) {
+    case PK_ERROR_ENUM_NOT_AUTHORIZED: return error_code::not_authorized;
+    case PK_ERROR_ENUM_NOT_SUPPORTED: return error_code::query_unsupported;
+    default: return std::nullopt;
+    }
+}
+
+// Translate transport and client errors that carry a stable meaning. Anything
+// else falls back to the caller's context-specific code.
+std::optional<std::string_view> mapped_error(const GError* error) {
     // pk-client also wraps transaction errors as 0xff + PkErrorEnum.
+    for (const auto code : {PK_ERROR_ENUM_NOT_AUTHORIZED, PK_ERROR_ENUM_NOT_SUPPORTED}) {
+        if (g_error_matches(error, PK_CLIENT_ERROR, 0xff + code)) return pk_error_code(code);
+    }
     if (g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_ACCESS_DENIED) ||
         g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_AUTH_FAILED) ||
         g_error_matches(error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED) ||
-        g_error_matches(error, PK_CLIENT_ERROR, PK_CLIENT_ERROR_FAILED_AUTH) ||
-        g_error_matches(error, PK_CLIENT_ERROR, 0xff + PK_ERROR_ENUM_NOT_AUTHORIZED)) {
-        throw Failure("NOT_AUTHORIZED");
+        g_error_matches(error, PK_CLIENT_ERROR, PK_CLIENT_ERROR_FAILED_AUTH)) {
+        return error_code::not_authorized;
     }
-    if (g_error_matches(error, PK_CLIENT_ERROR, PK_CLIENT_ERROR_NOT_SUPPORTED) ||
-        g_error_matches(error, PK_CLIENT_ERROR, 0xff + PK_ERROR_ENUM_NOT_SUPPORTED)) {
-        throw Failure("QUERY_UNSUPPORTED");
+    if (g_error_matches(error, PK_CLIENT_ERROR, PK_CLIENT_ERROR_NOT_SUPPORTED)) {
+        return error_code::query_unsupported;
     }
     if (g_error_matches(error, PK_CLIENT_ERROR, PK_CLIENT_ERROR_CANNOT_START_DAEMON)) {
-        throw Failure("SERVICE_UNAVAILABLE");
+        return error_code::service_unavailable;
     }
     if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_TIMED_OUT) ||
         g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
-        throw Failure("TIMEOUT");
+        return error_code::timeout;
     }
+    return std::nullopt;
+}
+
+[[noreturn]] void fail(const GError* error, std::string_view fallback) {
+    if (const auto mapped = mapped_error(error)) throw Failure(*mapped);
     throw Failure(fallback);
 }
 
@@ -43,17 +63,17 @@ struct Service {
 Service connect(std::string& backend, GCancellable* cancel) {
     g_autoptr(GError) error = nullptr;
     g_autoptr(GDBusConnection) bus = g_bus_get_sync(G_BUS_TYPE_SYSTEM, cancel, &error);
-    if (!bus) fail(error, "BUS_UNAVAILABLE");
+    if (!bus) fail(error, error_code::bus_unavailable);
     g_autoptr(GVariant) reply = g_dbus_connection_call_sync(
         bus, PK_DBUS_SERVICE, PK_DBUS_PATH, "org.freedesktop.DBus.Properties", "GetAll",
         g_variant_new("(s)", PK_DBUS_INTERFACE), G_VARIANT_TYPE("(a{sv})"),
         G_DBUS_CALL_FLAGS_NONE, 10000, cancel, &error);
-    if (!reply) fail(error, "SERVICE_UNAVAILABLE");
+    if (!reply) fail(error, error_code::service_unavailable);
 
     g_autoptr(GVariant) props = g_variant_get_child_value(reply, 0);
     const gchar* name = nullptr;
     if (!g_variant_lookup(props, "BackendName", "&s", &name) || !supported_backend(name)) {
-        throw Failure("BACKEND_UNSUPPORTED");
+        throw Failure(error_code::backend_unsupported);
     }
     backend = name;
     guint64 roles;
@@ -62,27 +82,25 @@ Service connect(std::string& backend, GCancellable* cancel) {
         !g_variant_lookup(props, "VersionMajor", "u", &major) ||
         !g_variant_lookup(props, "VersionMinor", "u", &minor) ||
         !g_variant_lookup(props, "VersionMicro", "u", &micro)) {
-        throw Failure("SERVICE_UNAVAILABLE");
+        throw Failure(error_code::service_unavailable);
     }
     return {roles, std::to_string(major) + "." + std::to_string(minor) + "." + std::to_string(micro)};
 }
 
 template<typename Method, typename... Args>
 PkResults* transaction(PkClient* client, GCancellable* cancel, Method method, Args... args) {
-    if (g_cancellable_is_cancelled(cancel)) throw Failure("TIMEOUT");
+    if (g_cancellable_is_cancelled(cancel)) throw Failure(error_code::timeout);
     g_autoptr(GError) error = nullptr;
     g_autoptr(PkResults) result = method(client, args..., cancel, nullptr, nullptr, &error);
-    if (g_cancellable_is_cancelled(cancel)) throw Failure("TIMEOUT");
-    if (!result) fail(error, "TRANSACTION_FAILED");
+    if (g_cancellable_is_cancelled(cancel)) throw Failure(error_code::timeout);
+    if (!result) fail(error, error_code::transaction_failed);
     g_autoptr(PkError) code = pk_results_get_error_code(result);
     if (code) {
-        switch (pk_error_get_code(code)) {
-        case PK_ERROR_ENUM_NOT_AUTHORIZED: throw Failure("NOT_AUTHORIZED");
-        case PK_ERROR_ENUM_NOT_SUPPORTED: throw Failure("QUERY_UNSUPPORTED");
-        default: throw Failure("TRANSACTION_FAILED");
-        }
+        throw Failure(pk_error_code(pk_error_get_code(code)).value_or(error_code::transaction_failed));
     }
-    if (pk_results_get_exit_code(result) != PK_EXIT_ENUM_SUCCESS) throw Failure("TRANSACTION_FAILED");
+    if (pk_results_get_exit_code(result) != PK_EXIT_ENUM_SUCCESS) {
+        throw Failure(error_code::transaction_failed);
+    }
     return g_steal_pointer(&result);
 }
 
@@ -185,9 +203,9 @@ void restart_hints(Inventory& inventory, PkClient* client, GCancellable* cancel)
 } // namespace
 
 nlohmann::json collect(const std::string& action, std::string& backend, GCancellable* cancel) {
-    if (action != "doctor" && action != "scan") throw Failure("INVALID_ACTION");
+    if (action != "doctor" && action != "scan") throw Failure(error_code::invalid_action);
     const auto service = connect(backend, cancel);
-    if (!service.supports(PK_ROLE_ENUM_GET_UPDATES)) throw Failure("QUERY_UNSUPPORTED");
+    if (!service.supports(PK_ROLE_ENUM_GET_UPDATES)) throw Failure(error_code::query_unsupported);
     g_autoptr(PkClient) client = pk_client_new();
     pk_client_set_interactive(client, FALSE);
     pk_client_set_cache_age(client, G_MAXUINT);
@@ -204,19 +222,19 @@ nlohmann::json collect(const std::string& action, std::string& backend, GCancell
     }
 
     g_autoptr(GPtrArray) packages = pk_results_get_package_array(updates);
-    if (!packages) throw Failure("TRANSACTION_FAILED");
+    if (!packages) throw Failure(error_code::transaction_failed);
     Inventory inventory;
     for (guint i = 0; i < packages->len; ++i) {
         auto* package = PK_PACKAGE(g_ptr_array_index(packages, i));
         const auto* id = pk_package_get_id(package);
-        if (!id) throw Failure("PACKAGE_INVALID");
+        if (!id) throw Failure(error_code::package_invalid);
         inventory.candidate(id, pk_package_get_info(package) == PK_INFO_ENUM_SECURITY);
     }
     if (!inventory.rows().empty()) {
         installed_versions(inventory, client, service, cancel);
         if (detail) restart_hints(inventory, client, cancel);
     }
-    if (g_cancellable_is_cancelled(cancel)) throw Failure("TIMEOUT");
+    if (g_cancellable_is_cancelled(cancel)) throw Failure(error_code::timeout);
     return inventory.finish(g_file_test("/run/reboot-required", G_FILE_TEST_IS_REGULAR));
 }
 

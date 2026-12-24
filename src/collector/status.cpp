@@ -2,7 +2,6 @@
 
 #include <glib.h>
 
-#include <algorithm>
 #include <cerrno>
 #include <csignal>
 #include <fcntl.h>
@@ -13,17 +12,8 @@
 namespace patchkit {
 using nlohmann::json;
 
-bool valid_package(std::string_view name) {
-    const auto alnum = [](char c) { return ('a' <= c && c <= 'z') || ('0' <= c && c <= '9'); };
-    return name.size() >= 2 && name.size() <= 255 && alnum(name.front()) &&
-           (alnum(name.back()) || name.back() == '+') &&
-           std::all_of(name.begin(), name.end(), [alnum](char c) {
-               return alnum(c) || c == '.' || c == '+' || c == '-';
-           });
-}
-
 bool valid_task_id(std::string_view id) {
-    return id.size() == 16 && id.find_first_not_of("0123456789") == std::string_view::npos;
+    return id.size() == task_id_length && id.find_first_not_of("0123456789") == std::string_view::npos;
 }
 
 namespace {

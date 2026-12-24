@@ -5,10 +5,15 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const plugin = process.env.PATCHKIT_PLUGIN_DIR || path.resolve(__dirname, '../build/plugin')
-const { engine } = require(path.join(plugin, 'lib/engine'))
+const { engine, groupByActor } = require(path.join(plugin, 'lib/engine'))
+const { submittedTask, fetchedTask } = require(path.join(plugin, 'lib/identity'))
+const {
+  validRun, validEntry, validDeploymentLog, validSetupEntry, validEntryCommandHash,
+} = require(path.join(plugin, 'lib/store'))
+const catalog = require(path.join(plugin, 'lib/catalog'))
 const { routes } = require(path.join(plugin, 'lib/api'))
 const deployment = require(path.join(plugin, 'lib/deployment'))
-const { workerPrefix, workerCommand, setupCommands } = require(path.join(plugin, 'lib/download'))
+const { workerPrefix, workerCommand } = require(path.join(plugin, 'lib/download'))
 const { validVersion, workerStatus, workerResult } = require(path.join(plugin, 'lib/worker'))
 const { permissionCommand, resolveWorker } = require(path.join(plugin, 'lib/permissions'))
 const { serviceCommand, parseServices } = require(path.join(plugin, 'lib/services'))
@@ -31,6 +36,10 @@ const previousScan = require('../doc/examples/apt-v2.json')
 const currentScan = { ...previousScan, collector_version: deployment.version }
 const currentDoctor = { ...require('../doc/examples/doctor-v2.json'), collector_version: deployment.version }
 const upgrade = { nodes: [A], confirmed: true }
+const supportedCollectorVersions = [...new Set([
+  ...catalog.COLLECTOR_VERSIONS[1], ...catalog.COLLECTOR_VERSIONS[2],
+])]
+const outdatedCollectorVersions = supportedCollectorVersions.filter((version) => workerStatus(version) === 'outdated')
 const upgradeOK = 'PATCHKIT-UPGRADE/1 OK ' + deployment.digest
 const expectedCommand = (action, kib = 4096) => (action === 'doctor' ? permissionCommand : serviceCommand) + '\n' +
   resolveWorker + `\nPATCHKIT_MAX_OUTPUT_KIB=${kib} "$worker" ${action}`
@@ -64,7 +73,7 @@ function harness(t) {
         assert.equal(params.wait_seconds, 0)
         assert.equal(params.clients.length, 1)
         if (params.command.includes('PATCHKIT-UPGRADE/1')) {
-          assert.ok([defaultPrefix, mirror].some(prefix => ['0.1.0', '0.1.1', '0.1.2', '0.1.3', '0.1.4'].some(from =>
+          assert.ok([defaultPrefix, mirror].some(prefix => outdatedCollectorVersions.some(from =>
             params.command === workerCommand(prefix, from))))
         } else if (params.command.startsWith('export PATH=') && params.command.includes('PATCHKIT_TASK_ID=')) {
           assert.ok(params.command.includes(resolveWorker))
@@ -140,6 +149,7 @@ function harness(t) {
   }
   return {
     request,
+    hasRoute: (method, url) => Boolean(handlers[method + ' ' + prefix + url.replace(/^\/nodes\/[^/]+/, '/nodes/:uuid')]),
     reload,
     server,
     root,
@@ -189,6 +199,132 @@ function sampleApt(id, events, exit = null, action = 'upgrade-package') {
   }
 }
 
+test('actor grouping, Agent task ownership and split store validators keep their contracts', () => {
+  const other = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
+  const third = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'
+  assert.deepEqual([...groupByActor([{ id: A, actor: USER }, { id: B, actor: other }, { id: third, actor: USER }])], [
+    [USER, [A, third]], [other, [B]],
+  ])
+  assert.deepEqual([...groupByActor([]).entries()], [])
+  assert.deepEqual([...groupByActor([{ id: A, actor: USER }, { id: A, actor: USER }]).entries()], [[USER, [A, A]]])
+
+  const task = '00000000000000aa'
+  assert.deepEqual(submittedTask({ task_id: task, clients: [A] }, A), { clients: [A], queued: [] })
+  assert.deepEqual(submittedTask({ task_id: task, clients: null, queued_clients: [A] }, A), { clients: [], queued: [A] })
+  for (const invalid of [
+    null, [], {}, { task_id: 'short', clients: [A] }, { task_id: task },
+    { task_id: task, clients: [A], queued_clients: [A] },
+    { task_id: task, clients: [A, B] }, { task_id: task, clients: [B] },
+    { task_id: task, clients: 'x' }, { task_id: task, clients: [A], queued_clients: 'x' },
+  ]) assert.equal(submittedTask(invalid, A), null)
+  const fetched = {
+    task_id: task, clients: [A],
+    results: [{ client: A, exit_code: 0, finished_at: '2026-01-01T00:00:00.000Z', result: '' }],
+  }
+  assert.equal(fetchedTask(fetched, A, task), true)
+  for (const invalid of [
+    null, [], { ...fetched, task_id: '00000000000000bb' }, { ...fetched, clients: [B] },
+    { ...fetched, clients: [A, B] }, { ...fetched, clients: null }, { ...fetched, results: undefined },
+  ]) assert.equal(fetchedTask(invalid, A, task), false)
+
+  const id = '0000000000000001'
+  const hash = 'a'.repeat(64)
+  const legacyScan = {
+    id, action: 'scan', actor: USER, source: 'schedule', created: 1800000000000,
+    entries: [
+      { uuid: A, status: 'success', error: null, task_id: task, finished: 1800000001000, worker_version: '0.1.1' },
+      { uuid: B, status: 'pending', error: null, task_id: null, finished: null },
+    ],
+  }
+  // Older records predate output budgets, probe flags and command hashes.
+  assert.equal(validRun(legacyScan, id), true)
+  assert.equal(validEntry(legacyScan, legacyScan.entries[0]), true)
+  const legacyDeploy = {
+    id, action: 'deploy', actor: USER, source: 'manual', created: 1800000000000,
+    digest: hash, worker_target: deployment.version,
+    entries: [{ uuid: A, status: 'success', error: null, task_id: task, finished: 1800000001000 }],
+  }
+  assert.equal(validRun(legacyDeploy, id), true)
+  const deployRun = {
+    id, action: 'deploy', actor: USER, source: 'manual', created: 1800000000000,
+    digest: hash, worker_target: deployment.version, workerDownloadPrefix: defaultPrefix,
+    entries: [
+      { uuid: A, status: 'failed', error: 'DEPLOY_DOWNLOAD', task_id: task, finished: 1, agent_uid: 1002,
+        deployment_step: 'DOWNLOAD', deployment_log: ['[DOWNLOAD] failed'], command_hash: hash },
+      { uuid: B, status: 'skipped', error: null, task_id: task, finished: 1, setup_required: true,
+        command_hash: hash },
+    ],
+  }
+  assert.equal(validRun(deployRun, id), true)
+  const older = outdatedCollectorVersions[0]
+  const upgradeRun = {
+    id, action: 'upgrade', actor: USER, source: 'manual', created: 1800000000000,
+    digest: hash, worker_target: deployment.version, workerDownloadPrefix: defaultPrefix,
+    entries: [{ uuid: A, status: 'skipped', error: null, task_id: task, finished: 1,
+      setup_required: true, command_hash: hash, worker_from: older }],
+  }
+  assert.equal(validRun(upgradeRun, id), true)
+
+  const failed = (overrides) => ({ status: 'failed', deployment_log: ['[DOWNLOAD] failed'], ...overrides })
+  assert.equal(validDeploymentLog({ action: 'deploy' }, failed({})), true)
+  assert.equal(validDeploymentLog({ action: 'version' }, failed({})), true)
+  assert.equal(validDeploymentLog({ action: 'deploy' },
+    failed({ deployment_log: Array.from({ length: 12 }, (_, i) => 'line ' + i) })), true)
+  assert.equal(validDeploymentLog({ action: 'deploy' }, failed({ deployment_log: ['x'.repeat(240)] })), true)
+  for (const [run, entry] of [
+    [{ action: 'scan' }, failed({})],
+    [{ action: 'maintenance' }, failed({})],
+    [{ action: 'deploy' }, failed({ status: 'success' })],
+    [{ action: 'deploy' }, failed({ deployment_log: [] })],
+    [{ action: 'deploy' }, failed({ deployment_log: Array(13).fill('x') })],
+    [{ action: 'deploy' }, failed({ deployment_log: ['x'.repeat(241)] })],
+    [{ action: 'deploy' }, failed({ deployment_log: ['ok' + String.fromCharCode(10) + 'next'] })],
+    [{ action: 'deploy' }, failed({ deployment_log: ['ok' + String.fromCharCode(1)] })],
+    [{ action: 'deploy' }, failed({ deployment_log: [1] })],
+    [{ action: 'deploy' }, failed({ deployment_log: [''] })],
+  ]) assert.equal(validDeploymentLog(run, entry), false)
+
+  const setupRun = { action: 'deploy', worker_target: deployment.version, workerDownloadPrefix: defaultPrefix }
+  const setupEntry = (overrides = {}) => ({
+    setup_required: true, status: 'skipped', error: null, task_id: task, command_hash: hash, ...overrides,
+  })
+  assert.equal(validSetupEntry(setupRun, setupEntry()), true)
+  assert.equal(validSetupEntry({ ...setupRun, action: 'upgrade' }, setupEntry({ worker_from: older })), true)
+  for (const [run, entry] of [
+    [setupRun, setupEntry({ setup_required: false })],
+    [setupRun, setupEntry({ status: 'failed' })],
+    [setupRun, setupEntry({ error: 'DEPLOY_FAILED' })],
+    [setupRun, setupEntry({ task_id: null })],
+    [setupRun, setupEntry({ command_hash: '' })],
+    [{ ...setupRun, worker_target: 'v' + deployment.version }, setupEntry()],
+    [{ ...setupRun, workerDownloadPrefix: undefined }, setupEntry()],
+    [{ ...setupRun, action: 'scan' }, setupEntry()],
+    [{ ...setupRun, action: 'upgrade' }, setupEntry({ worker_from: deployment.version })],
+    [{ ...setupRun, action: 'upgrade' }, setupEntry({ worker_from: '0.1.01' })],
+  ]) assert.equal(validSetupEntry(run, entry), false)
+
+  const hashBase = { uuid: A, status: 'pending', error: null, task_id: null, finished: null, command_hash: hash }
+  assert.equal(validEntryCommandHash({ action: 'scan', checkServices: true }, hashBase), true)
+  assert.equal(validEntryCommandHash({ action: 'maintenance' }, hashBase), true)
+  assert.equal(validEntryCommandHash({ action: 'scan' }, hashBase), false)
+  assert.equal(validEntryCommandHash({ action: 'deploy' }, { ...hashBase, command_hash: 'A'.repeat(64) }), false)
+
+  for (const mutate of [
+    (run) => { run.entries[0].deployment_log = ['bad' + String.fromCharCode(10) + 'line'] },
+    (run) => { run.entries[0].deployment_log = Array(13).fill('x') },
+    (run) => { run.entries[1].error = 'DEPLOY_FAILED' },
+    (run) => { run.entries[1].command_hash = 'A'.repeat(64) },
+    (run) => { run.entries[0].agent_uid = 4294967295 },
+    (run) => { run.entries[0].deployment_step = 'UNKNOWN' },
+    (run) => { run.entries[0].command_hash = 'A'.repeat(64) },
+    (run) => { run.entries[0].worker_version = 'v' + deployment.version },
+  ]) {
+    const broken = JSON.parse(JSON.stringify(deployRun))
+    mutate(broken)
+    assert.equal(validRun(broken, id), false)
+  }
+})
+
 test('maintenance requires an explicit single-node request, current worker and restricted package syntax', async t => {
   const h = harness(t)
   const single = requestApt('upgrade-package', 'nginx')
@@ -216,6 +352,116 @@ test('maintenance requires an explicit single-node request, current worker and r
   assert.equal(h.tasks.length, 1)
   assert.equal(maintenance.validRequest(requestApt('upgrade-package', 'g++').maintenance), true)
   assert.throws(() => maintenance.maintenanceCommand({ id: expires.run_id, maintenance: requestApt('update', 'x').maintenance }))
+})
+
+test('maintenance commands check apt or dnf sudo rules before invoking the worker', () => {
+  const id = '0000000000000001'
+  const commandFor = (operation, pkg) => maintenance.maintenanceCommand({
+    id,
+    created: 1800000000000,
+    maintenance: { operation, confirmed: true, ...(pkg ? { package: pkg } : {}) },
+  })
+  const status = commandFor('status')
+  assert.equal(status, statusCmd)
+  assert.ok(!status.includes('/usr/bin/sudo'))
+  const rules = {
+    update: ['update'],
+    upgrade: ['upgrade', 'upgrade-package'],
+    'upgrade-package': ['upgrade-package', 'upgrade'],
+  }
+  for (const [operation, pkg] of [['update', null], ['upgrade', null], ['upgrade-package', 'nginx']]) {
+    const command = commandFor(operation, pkg)
+    const action = operation === 'upgrade-package' ? 'update nginx' : operation
+    assert.ok(command.startsWith('export PATH=/usr/sbin:/usr/bin:/sbin:/bin\n'))
+    assert.ok(command.includes('if [ "$(/usr/bin/id -u)" != "0" ]; then'))
+    assert.ok(command.includes('if [ -x /usr/bin/apt-get ] || [ -x /usr/bin/apt ]; then'))
+    assert.ok(command.includes('helper=/opt/komari/patchkit/apt-maintenance'))
+    assert.ok(command.includes('elif [ -x /usr/bin/dnf5 ] || [ -x /usr/bin/dnf ]; then'))
+    assert.ok(command.includes('helper=/opt/komari/patchkit/dnf-maintenance'))
+    assert.ok(command.includes('echo PATCHKIT_UNSUPPORTED'))
+    assert.ok(command.includes('/usr/bin/sudo'))
+    assert.ok(command.includes('[ -x /usr/bin/sudo ] || { echo PATCHKIT_SUDO_MISSING; exit 1; }'))
+    assert.ok(command.includes('[ -x "$helper" ] || { echo PATCHKIT_PERMISSION_REQUIRED; exit 1; }'))
+    for (const rule of rules[operation]) {
+      assert.ok(command.includes('/usr/bin/sudo -n -k -l -u root -- "$helper" ' + rule + ' </dev/null'))
+      assert.ok(command.includes('= "$helper ' + rule + '" ] || { echo PATCHKIT_PERMISSION_REQUIRED; exit 1; }'))
+    }
+    for (const rule of ['update', 'upgrade', 'upgrade-package'].filter((item) => !rules[operation].includes(item)))
+      assert.ok(!command.includes('-- "$helper" ' + rule + ' '))
+    assert.ok(command.includes('PATCHKIT_TASK_ID=' + id + ' "$worker" ' + action + ' >/dev/null 2>&1'))
+    assert.ok(command.indexOf('echo PATCHKIT_PERMISSION_REQUIRED') < command.indexOf('PATCHKIT_TASK_ID='))
+    assert.ok(command.endsWith('\n"$worker" status\nexit "$rc"'))
+  }
+})
+
+test('maintenance results map inline permission failures and keep legacy codes', () => {
+  const run = { id: '0000000000000001', maintenance: { operation: 'upgrade', confirmed: true } }
+  const result = (output, exit = 1) => maintenance.maintenanceResult(run, {}, { exit_code: exit, result: output + '\n' })
+  assert.equal(result('PATCHKIT_PERMISSION_REQUIRED'), 'PERMISSION_REQUIRED')
+  assert.equal(result('PATCHKIT_SUDO_MISSING'), 'SUDO_MISSING')
+  assert.equal(result('PATCHKIT_UNSUPPORTED'), 'APT_UNSUPPORTED')
+  assert.equal(result('APT_HELPER_UNAVAILABLE'), 'APT_HELPER_UNAVAILABLE')
+  assert.equal(result('WORKER_MISMATCH'), 'WORKER_MISMATCH')
+  assert.equal(result('APT_REQUEST_EXPIRED'), 'APT_REQUEST_EXPIRED')
+  assert.equal(result('PATCHKIT_PERMISSION_REQUIRED', 0), 'INVALID_RESULT')
+  assert.equal(result('Remote control is disabled.', -1), 'REMOTE_DISABLED')
+})
+
+test('maintenance permission failures surface as errors without overwriting snapshots', async t => {
+  const h = harness(t)
+  await currentWorker(h)
+  for (const [output, code] of [
+    ['PATCHKIT_PERMISSION_REQUIRED', 'PERMISSION_REQUIRED'],
+    ['PATCHKIT_SUDO_MISSING', 'SUDO_MISSING'],
+    ['PATCHKIT_UNSUPPORTED', 'APT_UNSUPPORTED'],
+  ]) {
+    const { run_id } = await h.request('/maintenance', requestApt('upgrade'))
+    await h.tick()
+    h.complete(h.tasks.at(-1), output + '\n', 1)
+    await h.tick(2000)
+    const row = h.svc.run(run_id)[0]
+    assert.equal(row.status, 'failed')
+    assert.equal(row.error, code)
+    assert.equal(row.maintenance, null)
+    assert.equal(row.snapshot_id, null)
+  }
+  assert.equal(h.tasks.length, 4)
+})
+
+test('DNF and DNF5 nodes support maintenance while an explicitly missing manager is blocked', async t => {
+  const h = harness(t)
+  await currentWorker(h)
+  for (const backend of ['dnf', 'dnf5']) {
+    await h.start()
+    h.complete(h.tasks.at(-1), { ...previousScan, backend, collector_version: deployment.version })
+    await h.tick(2500)
+    const { run_id } = await h.request('/maintenance', requestApt('update'))
+    const before = h.tasks.length
+    await h.tick()
+    assert.equal(h.tasks.length, before + 1)
+    const task = h.tasks.at(-1)
+    assert.ok(task.command.includes('apt-maintenance') && task.command.includes('dnf-maintenance'))
+    h.complete(task, JSON.stringify(sampleApt(run_id, [initial, finished], 0, 'update')))
+    await h.tick(2500)
+    assert.equal(h.svc.run(run_id)[0].status, 'success')
+  }
+  // Old probe data marked DNF as not_applicable; DNF maintenance is now allowed.
+  const legacyProbe = await h.start(checkPermissions)
+  h.complete(h.tasks.at(-1), 'PATCHKIT-PERMISSIONS/1 1000 not_applicable not_applicable\n')
+  await h.tick(2000)
+  const legacyDnf = await h.request('/maintenance', requestApt('update'))
+  await h.tick()
+  const legacyRow = h.svc.run(legacyDnf.run_id)[0]
+  assert.equal(legacyRow.status, 'waiting')
+  h.complete(h.tasks.at(-1), JSON.stringify(sampleApt(legacyDnf.run_id, [initial, finished], 0, 'update')))
+  await h.tick(2500)
+  // An explicit "no supported manager" probe result still blocks before dispatch.
+  const noManager = await h.start(checkPermissions)
+  h.complete(h.tasks.at(-1), 'PATCHKIT-PERMISSIONS/1 1000 no_apt no_apt\n')
+  await h.tick(2000)
+  const blocked = await h.request('/maintenance', requestApt('update'))
+  assert.equal(h.svc.run(blocked.run_id)[0].error, 'APT_UNSUPPORTED')
+  assert.equal(h.svc.run(legacyProbe)[0].permissions.error, null)
 })
 
 test('live Agent samples survive reload, merge into server logs, and never redispatch the upgrade', async t => {
@@ -509,7 +755,8 @@ test('Worker version detection is read-only, numeric and independent of PackageK
     assert.throws(() => workerCommand(defaultPrefix, invalid), /WORKER_CHANGED/)
   }
   for (const [answer, status] of [
-    ['0.1.1', 'outdated'], ['0.1.2', 'outdated'], ['0.1.3', 'outdated'], ['0.1.4', 'outdated'], [deployment.version, 'current'], ['0.1.10', 'newer'],
+    ...outdatedCollectorVersions.map((version) => [version, 'outdated']),
+    [deployment.version, 'current'], ['0.1.10', 'newer'],
   ]) {
     const id = await h.start({ nodes: [A], action: 'version' })
     const task = h.tasks.at(-1)
@@ -591,7 +838,8 @@ test('upgrades bind each original version and mirror across reload and keep the 
     const { run_id } = await h.request('/upgrades', { nodes: [A, B], confirmed: true })
     await h.tick()
     assert.equal(h.tasks[2].command, workerCommand(mirror, '0.1.2'))
-    assert.ok(h.tasks[2].command.includes("from='0.1.2'"))
+    assert.ok(h.tasks[2].command.includes("marker='PATCHKIT-UPGRADE/1'"))
+    assert.ok(h.tasks[2].command.includes("target='/opt/komari/patchkit-agent'"))
     assert.ok(h.tasks[2].command.includes(mirror + deployment.assetPath))
     h.config.workerDownloadPrefix = ''
     h.reload()
@@ -649,6 +897,23 @@ async function scheduleWorker(h, ids = [A]) {
   await h.request('/schedule', { nodes: ids, enabled: true })
   await h.tick(hour)
 }
+
+test('scheduled work is grouped into one batch per owning actor', async t => {
+  const h = harness(t)
+  const other = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
+  Object.assign(h.config, { intervalHours: 1, jitterMinutes: 0 })
+  await h.request('/nodes')
+  h.svc.setSchedule([A], true, USER)
+  h.svc.setSchedule([B], true, other)
+  await h.tick(hour)
+  const runs = fs.readdirSync(path.join(h.root, 'runs')).sort().map((name) =>
+    JSON.parse(fs.readFileSync(path.join(h.root, 'runs', name), 'utf8')).data)
+  assert.deepEqual(runs.map((run) => [run.actor, run.entries.map((e) => e.uuid)]), [
+    [USER, [A]], [other, [B]],
+  ])
+  assert.equal(h.tasks.length, 2)
+  assert.deepEqual(h.tasks.map((task) => task.clients[0]), [A, B])
+})
 
 test('automatic upgrades require opt-in both before and after a successful scheduled scan', async (t) => {
   const h = harness(t)
@@ -899,13 +1164,18 @@ test('queued and in-flight downloads pin the approved source across reloads',
     assert.equal(h.tasks[2].command, deployment.command)
   })
 
-test('only an explicit non-root deployment result requests manual setup', () => {
+test('legacy setup frames remain readable while new deployments report active steps', () => {
   const result = (action, result, exit_code) => workerResult({ action }, {}, { result, exit_code })
   for (const action of ['deploy', 'upgrade']) {
     const prefix = action === 'deploy' ? 'PATCHKIT-DEPLOY/1 ' : 'PATCHKIT-UPGRADE/1 '
+    // Old history and in-flight tasks may still carry the removed setup flow.
     assert.deepEqual(result(action, prefix + 'SETUP_REQUIRED\n', 0), { setup_required: true })
-    assert.deepEqual(result(action, prefix + 'DEPLOY_PERMISSION', 1), { error: 'DEPLOY_PERMISSION' })
     assert.deepEqual(result(action, prefix + 'SETUP_REQUIRED 1002', 0), { setup_required: true, agent_uid: 1002 })
+    assert.deepEqual(result(action, prefix + 'DEPLOY_PERMISSION', 1), { error: 'DEPLOY_PERMISSION' })
+    assert.deepEqual(result(action, prefix + 'DEPLOY_CHECKSUM 1002 CHECKSUM', 1),
+      { error: 'DEPLOY_CHECKSUM', agent_uid: 1002, deployment_step: 'CHECKSUM' })
+    assert.deepEqual(result(action, prefix + 'DEPLOY_PERMISSION 0 DIRECTORY', 1),
+      { error: 'DEPLOY_PERMISSION', agent_uid: 0, deployment_step: 'DIRECTORY' })
     assert.deepEqual(result(action, prefix + 'DEPLOY_CHECKSUM 0 HELPER_CHECKSUM', 1),
       { error: 'DEPLOY_CHECKSUM', agent_uid: 0, deployment_step: 'HELPER_CHECKSUM' })
     for (const [message, code] of [['SETUP_REQUIRED 0', 0], ['SETUP_REQUIRED 01', 0],
@@ -914,6 +1184,7 @@ test('only an explicit non-root deployment result requests manual setup', () => 
       assert.deepEqual(result(action, prefix + message, code), { error: 'DEPLOY_FAILED' })
     }
   }
+  assert.equal(require(path.join(plugin, 'lib/download')).setupCommands, undefined)
 })
 
 test('failed deployment diagnostics are bounded and old frames stay compatible', () => {
@@ -961,88 +1232,92 @@ test('failed deployment diagnostics are bounded and old frames stay compatible',
   assert.deepEqual(result('version', deployment.version + '\nPATCHKIT-LOG/1 extra', 0), { error: 'INVALID_RESULT' })
 })
 
-test('Privilege Helper is offline and independent of Agent downloads and upgrade parameters',
+test('deployment bootstrap downloads only the worker archive and has no legacy setup commands',
   { skip: !deployment.digest }, () => {
-    const file = fs.readFileSync(path.join(plugin, 'scripts/privilege-helper.sh'))
-    const sha = require('node:crypto').createHash('sha256').update(file).digest('hex')
-    assert.equal(sha, deployment.privilegeDigest)
-    assert.doesNotMatch(file.toString(), /https:|--from|--prefix|curl -|apt-get |sudoers|PATCHKIT-DEPLOY/)
-    assert.ok(deployment.command.includes(sha) && deployment.command.includes('privilege-helper.sh'))
-    assert.doesNotMatch(deployment.command, /setup-worker|worker-admin|--prefix /)
-    const { command, local_command } = setupCommands(defaultPrefix, 1002, true)
-    for (const cmd of [command, local_command]) {
-      assert.doesNotMatch(cmd, /[\r\n]|<<|--from|--prefix/)
-      assert.ok(cmd.length < 400)
-      assert.ok(cmd.includes(sha))
-      assert.ok(cmd.endsWith(' grant 1002)'))
-      assert.ok(cmd.includes('| sha256sum -c - && /bin/sh '))
+    const download = require(path.join(plugin, 'lib/download'))
+    assert.equal(download.setupCommands, undefined)
+    assert.equal(deployment.privilegeDigest, undefined)
+    assert.match(deployment.digest, /^[0-9a-f]{64}$/)
+    assert.ok(deployment.assetPath.endsWith('/patchkit-linux-amd64'))
+    for (const [command, mode] of [[deployment.command, 'DEPLOY'], [deployment.upgradeCommand, 'UPGRADE']]) {
+      assert.ok(command.includes(deployment.digest))
+      assert.ok(command.includes(defaultPrefix + deployment.assetPath))
+      assert.ok(command.includes("target='/opt/komari/patchkit-agent'"))
+      assert.ok(command.includes("marker='PATCHKIT-" + mode + "/1'"))
+      assert.ok(command.includes('--version'))
+      assert.ok(!command.includes('verify') && !command.includes('--worker-digest'))
+      assert.doesNotMatch(command,
+        /privilege-helper|--helper|HELPER_DOWNLOAD|HELPER_CHECKSUM|step=HELPER_|setup-worker|worker-admin|--prefix /)
     }
-    assert.ok(command.includes(defaultPrefix + '/v' + deployment.version + '/privilege-helper.sh'))
-    assert.ok(!local_command.includes('curl'))
-    assert.ok(setupCommands(defaultPrefix, 0).command.endsWith(' check 0)'))
-    assert.throws(() => setupCommands(defaultPrefix, 0, true), /DEPLOY_UNAVAILABLE/)
-    for (const prefix of ['', undefined, 'file:///tmp', "https://example.org/x' & id", 'https://host/../bad'])
-      assert.throws(() => setupCommands(prefix, 1002), /DEPLOY_UNAVAILABLE/)
-    for (const uid of [undefined, -1, 12.2, '0;id', '42', null, 4294967295])
-      assert.throws(() => setupCommands(defaultPrefix, uid), /DEPLOY_UNAVAILABLE/)
   })
 
-test('manual Worker setup is scoped, pinned across reloads, and never treats skipped work as installed',
+test('manifest and management page expose no legacy authorization flow', () => {
+  const manifest = require(path.join(plugin, 'komari-plugin.json'))
+  const prefixHelp = manifest.configuration.data.find((item) => item.key === 'workerDownloadPrefix').help
+  const autoHelp = manifest.configuration.data.find((item) => item.key === 'autoUpgradeWorker').help
+  assert.match(prefixHelp, /patchkit-linux-amd64/)
+  assert.doesNotMatch(prefixHelp, /privilege|helper/i)
+  assert.match(autoHelp, /\/opt\/komari\/patchkit-agent/)
+  assert.doesNotMatch(autoHelp, /privilege|目录待授权|回滚/)
+  for (const item of manifest.configuration.data) {
+    if (typeof item.help === 'string')
+      assert.doesNotMatch(item.help, /privilege-helper|Privilege Helper|目录待授权|自动回滚/)
+  }
+  assert.doesNotMatch(manifest.description + prefixHelp + autoHelp,
+    /privilege-helper|Privilege Helper|目录待授权|自动回滚|检测权限/)
+  assert.match(manifest.description, /\/usr\/bin\/sudo \/opt\/komari\/patchkit-agent deploy/)
+  assert.match(manifest.description, /APT\/DNF/)
+  const app = fs.readFileSync(path.join(plugin, 'pages/app.js'), 'utf8')
+  assert.doesNotMatch(app, /workerSetup|showWorkerSetup|needsSetup|hasSetupCommand|worker-setup|Privilege Helper|目录待授权/)
+  assert.match(app, /\/opt\/komari\/patchkit-agent/)
+  assert.ok(app.includes('/usr/bin/sudo /opt/komari/patchkit-agent deploy'))
+  assert.match(app, /PERMISSION_REQUIRED/)
+  assert.doesNotMatch(app,
+    /aptGrantCommand|aptGrantPanel|grantTargets|permissionTags|permissionDetails|permissionHelp|commandPreview|apt-grants/)
+  assert.match(app, /HELPER_DOWNLOAD:/, 'legacy deployment step labels stay available for old history')
+  const index = fs.readFileSync(path.join(plugin, 'pages/index.html'), 'utf8')
+  assert.doesNotMatch(index, /needsSetup|目录待授权|apt-grants|id="permissions"|permissionError|permissionWarning|uncheckedPermissions/)
+})
+
+test('legacy setup records stay readable across reload but expose no authorization endpoint',
   { skip: !deployment.digest }, async (t) => {
     const h = harness(t)
     h.config.workerDownloadPrefix = mirror
     await h.request('/nodes')
     const { run_id } = await h.request('/deployments', upgrade)
-    const lookup = (id = A, query = { run_id }, identity = principal) =>
-      h.request('/nodes/' + id + '/worker-setup', undefined, identity, {}, query)
     await h.tick()
-    assert.equal((await lookup()).status, 404)
     h.complete(h.tasks[0], 'PATCHKIT-DEPLOY/1 SETUP_REQUIRED 1002\n')
     await h.tick(2500)
     h.config.workerDownloadPrefix = defaultPrefix
     h.reload()
+    await h.request('/nodes')
     const row = h.svc.run(run_id)[0]
     assert.equal(row.status, 'skipped')
     assert.equal(row.setup_required, true)
     assert.equal(row.error, null)
+    assert.equal(row.agent_uid, 1002)
     assert.equal(row.worker_version, null)
     assert.equal(h.svc.describe(h.nodes[A]).worker.status, 'unknown')
     assert.equal(h.svc.describe(h.nodes[A]).last.setup_required, true)
     assert.equal(h.svc.history(A)[0].setup_required, true)
-    assert.equal((await lookup(A, { run_id }, { ...principal, roles: [] })).status, 403)
-    assert.equal((await lookup(USER)).status, 403)
-    assert.equal((await lookup(B)).status, 404)
-    assert.equal((await lookup(A, { run_id, command: 'id' })).status, 400)
-    assert.equal((await lookup(A, { run_id: '../' })).status, 400)
-    const setup = await lookup()
-    assert.equal(setup.status, 200)
-    assert.equal(setup.run_id, run_id)
-    assert.equal(setup.agent_uid, 1002)
-    assert.equal(row.agent_uid, 1002)
-    assert.equal(setup.command, setupCommands(mirror, 1002, true).command)
-    assert.equal(setup.local_command, setupCommands(mirror, 1002, true).local_command)
-    assert.ok(setup.command.includes(mirror))
-    assert.ok(setup.command.includes(deployment.privilegeDigest))
-    assert.ok(!setup.command.includes(defaultPrefix))
+    assert.equal(h.hasRoute('GET', '/nodes/' + A + '/worker-setup'), false)
+    assert.equal(h.hasRoute('GET', '/nodes/' + A + '/logs'), true)
     assert.equal(h.tasks.length, 1)
-    const original = deployment.command
-    try {
-      deployment.command += '\n# changed'
-      assert.equal((await lookup()).status, 409)
-    } finally {
-      deployment.command = original
-    }
     await h.request('/nodes')
     const second = await h.request('/deployments', upgrade)
     await h.tick()
-    h.complete(h.tasks[1], 'PATCHKIT-DEPLOY/1 DEPLOY_PERMISSION 0 DIRECTORY', 1)
+    h.complete(h.tasks[1], 'PATCHKIT-DEPLOY/1 DEPLOY_PERMISSION 1002 DIRECTORY\n', 1)
     await h.tick(2500)
-    assert.equal(h.svc.run(second.run_id)[0].status, 'failed')
-    assert.equal(h.svc.run(second.run_id)[0].deployment_step, 'DIRECTORY')
-    assert.equal((await lookup(A, { run_id: second.run_id })).command, setupCommands(defaultPrefix, 0).command)
+    const failed = h.svc.run(second.run_id)[0]
+    assert.equal(failed.status, 'failed')
+    assert.equal(failed.error, 'DEPLOY_PERMISSION')
+    assert.equal(failed.deployment_step, 'DIRECTORY')
+    assert.equal(failed.agent_uid, 1002)
+    assert.equal(failed.setup_required, undefined)
+    assert.equal(h.svc.describe(h.nodes[A]).worker.status, 'unknown')
   })
 
-test('manual upgrade setup preserves the installed version and pauses automated retries',
+test('legacy upgrade setup records preserve the installed version and auto-retry pause',
   { skip: !deployment.digest }, async (t) => {
     const h = harness(t)
     await h.start()
@@ -1058,9 +1333,8 @@ test('manual upgrade setup preserves the installed version and pauses automated 
     assert.equal(state.last.setup_required, true)
     assert.equal(state.worker.version, '0.1.4')
     assert.equal(state.worker.auto_blocked, true)
-    const { command } = await h.request('/nodes/' + A + '/worker-setup', undefined, principal, {}, { run_id })
-    assert.ok(!command.includes('--from'))
-    assert.equal(command, setupCommands(defaultPrefix, 1003, true).command)
+    assert.equal(h.svc.run(run_id)[0].agent_uid, 1003)
+    assert.equal(h.hasRoute('GET', '/nodes/' + A + '/worker-setup'), false)
     await h.start({ ...body, action: 'version' })
     h.complete(h.tasks.at(-1), deployment.version)
     await h.tick(2500)
@@ -1077,13 +1351,15 @@ test('deploy shares the node lock, survives reload and never creates a scan snap
     const task = h.tasks[0]
     assert.match(deployment.digest, /^[0-9a-f]{64}$/)
     assert.ok(task.command.includes(deployment.digest))
-    assert.ok(task.command.includes('/opt/komari/patchkit'))
+    assert.ok(task.command.includes('/opt/komari/patchkit-agent'))
+    assert.ok(task.command.includes('--version'))
     const busy = await h.request('/scans', body)
     assert.equal(h.svc.run(busy.run_id)[0].error, 'BUSY')
     h.reload()
-    h.complete(task, 'PATCHKIT-DEPLOY/1 OK ' + deployment.digest + '\n')
+    h.complete(task, 'PATCHKIT-DEPLOY/1 OK ' + deployment.digest + ' 1002\n')
     await h.tick(2500)
     assert.equal(h.svc.run(result.run_id)[0].status, 'success')
+    assert.equal(h.svc.run(result.run_id)[0].agent_uid, 1002)
     const node = h.svc.describe(h.nodes[A])
     assert.equal(node.doctor, null)
     assert.equal(node.latest, null)

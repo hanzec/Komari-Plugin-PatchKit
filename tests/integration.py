@@ -3,11 +3,11 @@
 Run after building dist/, from a machine with a local Docker daemon and access
 to the Ubuntu and Rocky repositories. No host paths, sockets or buses mounted.
 The release download and the older Worker's --version output are simulated.
-The new Worker and its post-upgrade diagnostic run against the container's
-actual system bus. The v0.1.0 Python reference is built temporarily for
-comparison. A transport check replays a large synthetic response. Two bare
-Ubuntu nodes exercise permission errors before an administrator installs
-the Worker for an unprivileged Agent using the plugin's setup command.
+The new Worker and its diagnostic and scan commands run against the
+container's actual system bus. The v0.1.0 Python reference is built
+temporarily for comparison. A transport check replays a large synthetic
+response. Two bare Ubuntu nodes exercise permission errors before an
+administrator prepares the Agent directory for an unprivileged Agent.
 """
 
 import argparse
@@ -33,50 +33,34 @@ ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist"
 PLUGIN = DIST / "komari-plugin-patchkit.zip"
 BINARY = DIST / "patchkit-linux-amd64"
-PRIVILEGE = DIST / "privilege-helper.sh"
-APT_POLICY = DIST / "patchkit-apt-policy.sh"
-PERMISSIONS = DIST / "patchkit-permissions.sh"
 SOURCE = Path(__file__).resolve().parent / "reference"
 VERSION = json.loads((ROOT / "src/plugin/komari-plugin.json").read_text(encoding="utf-8"))["version"]
 OUTPUT_KIB = 1024  # Deliberately different from the managed default.
 OUTPUT_ENV = f"PATCHKIT_MAX_OUTPUT_KIB={OUTPUT_KIB}"
 INSTALL_DIR = "/opt/komari/patchkit"
-REMOTE = INSTALL_DIR + "/patchkit"
+REMOTE = "/opt/komari/patchkit-agent"
 RELEASE_PREFIX = "https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download"
 MIRROR_PREFIX = "https://mirror.example.org/komari/patchkit"
 RELEASE_URL = f"{RELEASE_PREFIX}/v{VERSION}/{BINARY.name}"
 MIRROR_URL = f"{MIRROR_PREFIX}/v{VERSION}/{BINARY.name}"
-HELPER_URL = f"{MIRROR_PREFIX}/v{VERSION}/{PRIVILEGE.name}"
 # The real release does not exist yet during CI. Serve the staged binary only
 # for the exact production curl invocation, inside each disposable node.
 CURL_SHIM = r"""#!/bin/sh
 set -eu
-if [ "$#" = 8 ]; then
-    [ "$1 $2 $3 $4 $5 $6 $7" = '-qfSL --proto =https --max-time 90 @SETUP@ -o' ] || exit 2
-    [ -f "$8" ] && [ ! -L "$8" ] || exit 2
-    cp /run/privilege-helper.sh "$8"
-    exit 0
-fi
 [ "$#" -eq 11 ]
 [ "$1" = -q ] && [ "$2" = -fsSL ] || exit 2
 [ "$3" = --proto ] && [ "$4" = '=https' ] || exit 2
 [ "$5" = --proto-redir ] && [ "$6" = '=https' ] || exit 2
 [ "$7" = --max-time ] || exit 2
 [ "$9" = --output ]
-dir=/opt/komari/patchkit
-if [ "$(id -u)" != 0 ]; then dir=$dir/agents/$(id -u); fi
 [ -f "${10}" ] && [ ! -L "${10}" ] || exit 2
 case "$8:${10}:${11}" in
-    15:"$dir"/.privilege.????????:"@HELPER@"|15:"$dir"/.privilege.????????:"@SETUP@")
-        printf '%s\n' "${11}" >> /run/helper-downloads
-        cp /run/privilege-helper.sh "${10}" ;;
-    75:"$dir"/.patchkit.????????:"@URL@"|75:"$dir"/.patchkit.????????:"@MIRROR@")
+    75:/opt/komari/patchkit-agent.????????:"@URL@"|75:/opt/komari/patchkit-agent.????????:"@MIRROR@")
         printf '%s\n' "${11}" >> /run/patchkit-downloads
         cp /run/patchkit-release "${10}" ;;
     *) exit 2 ;;
 esac
-""".replace("@URL@", RELEASE_URL).replace("@MIRROR@", MIRROR_URL).replace("@SETUP@", HELPER_URL).replace(
-    "@HELPER@", f"{RELEASE_PREFIX}/v{VERSION}/{PRIVILEGE.name}")
+""".replace("@URL@", RELEASE_URL).replace("@MIRROR@", MIRROR_URL)
 REFERENCE = "/tmp/reference.pyz"
 NATIVE = "/run/patchkit-native"
 EMPTY_SOCKET = "/run/dbus/empty_bus_socket"
@@ -228,14 +212,14 @@ class Api:
         self.csrf = result["csrf"]
         return result
 
-    def run(self, action, ids, error=None, *, limit_kib=OUTPUT_KIB, setup_required=False):
+    def run(self, action, ids, error=None, *, limit_kib=OUTPUT_KIB):
         if action in ("deploy", "upgrade"):
             path = "deployments" if action == "deploy" else "upgrades"
             submission = self.request(PREFIX + path, {"nodes": ids, "confirmed": True}, status=202)
         else:
             submission = self.request(PREFIX + "scans", {"action": action, "nodes": ids}, status=202)
         run_id = submission["run_id"]
-        expected = "skipped" if setup_required else ("failed" if error else "success")
+        expected = "failed" if error else "success"
 
         def finished():
             entries = self.request(PREFIX + "runs/" + run_id)["entries"]
@@ -245,9 +229,7 @@ class Api:
             for row in entries:
                 check(row["action"] == action and row["run_id"] == run_id and row["task_id"],
                       f"Wrong task identity: {row}")
-                check(row["status"] == expected and row["error"] == error
-                      and (not setup_required or row.get("setup_required") is True),
-                      f"Unexpected {action} result: {row}")
+                check(row["status"] == expected and row["error"] == error, f"Unexpected {action} result: {row}")
             return entries
 
         entries = wait_for(f"Agent {action}", finished, timeout=240 if action == "upgrade" else 150)
@@ -258,18 +240,14 @@ class Api:
             task = self.request("admin/task/" + row["task_id"])["data"]
             if action == "deploy":
                 check("PATCHKIT_MAX_OUTPUT_KIB" not in task["command"], "Output limit leaked into deployment")
-                if setup_required:
-                    result, = task["results"]
-                    check(result["client"] == row["uuid"] and result["exit_code"] == 0
-                          and row.get("agent_uid") == 15151 and result["result"].strip() == "PATCHKIT-DEPLOY/1 SETUP_REQUIRED 15151",
-                          "Unprivileged Agent did not request administrator setup")
                 continue
             result, = task["results"]
             check(result["client"] == row["uuid"], "Wrong Agent result owner")
             if action in ("version", "upgrade"):
                 if action == "version":
                     check(task["command"].endswith('\n"$worker" --version') and
-                          "private=$base/agents/$uid" in task["command"], "Unexpected Worker version command")
+                          "worker=/opt/komari/patchkit-agent" in task["command"]
+                          and "agents/" not in task["command"], "Unexpected Worker version command")
                 else:
                     check(MIRROR_URL in task["command"], "Worker upgrade did not use the configured mirror")
                 check(result["exit_code"] == (1 if error else 0), f"Unexpected {action} exit code")
@@ -316,7 +294,7 @@ class Api:
 def verify_permissions(node, row, result):
     uid, update, upgrade = {
         ("apt", None): (0, "root", "root"),
-        ("dnf", None): (0, "not_applicable", "not_applicable"),
+        ("dnf", None): (0, "root", "root"),
         ("unprivileged", "SUDO_MISSING"): (15151, "no_sudo", "no_sudo"),
         ("unprivileged", "APT_PERMISSION_DENIED"): (15151, "allowed", "denied"),
         ("disabled", "REMOTE_DISABLED"): (None, "unknown", "unknown"),
@@ -337,13 +315,13 @@ def verify_permissions(node, row, result):
     return rest
 
 
-def stage_release(container, fixtures):
+def stage_release(container, fixtures, parent=True):
     docker("cp", fixtures / "curl", container + ":/usr/local/bin/curl")
     docker("cp", BINARY, container + ":/run/patchkit-release")
-    docker("cp", PRIVILEGE, container + ":/run/privilege-helper.sh")
-    docker("exec", container, "chmod", "644", "/run/privilege-helper.sh")
     docker("exec", container, "chmod", "755", "/usr/local/bin/curl")
     docker("exec", container, "chmod", "644", "/run/patchkit-release")
+    if parent:
+        docker("exec", container, "sh", "-ec", "mkdir -p /opt/komari && chmod 0755 /opt/komari")
     docker("exec", container, "test", "!", "-e", REMOTE)
 
 
@@ -358,32 +336,16 @@ def setup_node(container, command, fixtures):
     docker("exec", container, "chmod", "644", REFERENCE)
 
 
-def verify_install(container, digest, expected_urls):
+def verify_install(container, digest, expected_urls, owner="0:0"):
     downloads = docker("exec", container, "cat", "/run/patchkit-downloads").splitlines()
     check(downloads == expected_urls, f"{container}: unexpected worker downloads: {downloads}")
-    modes = docker("exec", container, "stat", "-c", "%u:%g:%a", INSTALL_DIR, REMOTE).splitlines()
-    check(modes == ["0:0:755", "0:0:755"], f"{container}: incorrect installation permissions: {modes}")
-    helpers = docker("exec", container, "cat", "/run/helper-downloads").splitlines()
-    check(helpers == [url.rsplit("/", 1)[0] + "/" + PRIVILEGE.name for url in expected_urls],
-          f"{container}: unexpected helper downloads: {helpers}")
-    helper = INSTALL_DIR + "/" + PRIVILEGE.name
-    check(docker("exec", container, "sha256sum", helper).split()[0] == hashlib.sha256(PRIVILEGE.read_bytes()).hexdigest()
-          and docker("exec", container, "stat", "-c", "%u:%g:%a", helper) == "0:0:644",
-          "Wrong Privilege Helper digest or mode")
-    files = ["patchkit", "privilege-helper.sh"]
-    if container.endswith("-apt"):
-        setup = f"apt-policy-v{VERSION}.sh"
-        files.append("scripts")
-        path = INSTALL_DIR + "/scripts"
-        check(docker("exec", container, "ls", "-A", path) == setup, "Unexpected scripts directory contents")
-        check(docker("exec", container, "stat", "-c", "%u:%g:%a", path, path + "/" + setup).splitlines()
-              == ["0:0:755", "0:0:644"],
-              "Missing or unsafe administrator setup script")
-        check(docker("exec", container, "sha256sum", path + "/" + setup).split()[0]
-              == hashlib.sha256(APT_POLICY.read_bytes()).hexdigest(), "Installed policy differs from release")
-    check(docker("exec", container, "ls", "-A", INSTALL_DIR).splitlines() == files, "Unexpected install leftovers")
+    mode = docker("exec", container, "stat", "-c", "%u:%g:%a", REMOTE).strip()
+    check(mode == owner + ":755", f"{container}: incorrect Worker permissions: {mode}")
     check(docker("exec", container, "sha256sum", REMOTE).split()[0] == digest,
           f"{container}: unexpected installed Worker digest")
+    docker("exec", container, "test", "!", "-e", INSTALL_DIR)
+    leftovers = docker("exec", container, "sh", "-c", "ls -d /opt/komari/patchkit-agent.* 2>/dev/null || :").strip()
+    check(leftovers == "", f"{container}: unexpected Worker leftovers: {leftovers}")
 
 
 def isolate_native(container):
@@ -480,11 +442,20 @@ def compare(container, action):
     return binary
 
 
-def verify(api, containers, digest):
+def verify(api, containers, digest, fixtures):
     ids = list(containers)
     wait_for("Agent connections", lambda: sorted(n["uuid"] for n in api.nodes()["nodes"] if n["online"])
              == sorted(ids))
     check(api.nodes()["workerDownloadUrl"] == RELEASE_URL, "Wrong default download preview")
+    old_version = "0.1.5"
+    old = fixtures / "older-worker"
+    old.write_bytes(f'#!/bin/sh\n[ "$1" = --version ] && echo {old_version}\n'.encode())
+    old_digest = hashlib.sha256(old.read_bytes()).hexdigest()
+
+    def install_old(container):
+        docker("cp", old, container + ":/run/older-worker")
+        docker("exec", container, "install", "-m", "0755", "/run/older-worker", REMOTE)
+
     api.run("deploy", ids)
     for container in containers.values():
         verify_install(container, digest, [RELEASE_URL])
@@ -494,11 +465,39 @@ def verify(api, containers, digest):
         "short": "patchkit", "data": dict(settings, workerDownloadPrefix=MIRROR_PREFIX + "/"),
     })
     check(api.nodes()["workerDownloadUrl"] == MIRROR_URL, "Wrong mirror download preview after reload")
+    # Start from an older Worker so the short install command must download the mirror copy.
+    for container in containers.values():
+        install_old(container)
     api.run("deploy", ids)
     for container in containers.values():
         verify_install(container, digest, [RELEASE_URL, MIRROR_URL])
+
+    # A corrupt mirror download fails at checksum without replacing the old Worker
+    # or leaving the temporary file next to /opt/komari/patchkit-agent.
+    for container in containers.values():
+        install_old(container)
         docker("exec", container, "sh", "-ec", "printf corrupt > /run/patchkit-release")
-    api.run("deploy", ids, error="DEPLOY_CHECKSUM")
+    failed, _ = api.run("deploy", ids, error="DEPLOY_CHECKSUM")
+    for container in containers.values():
+        check(docker("exec", container, "sha256sum", REMOTE).split()[0] == old_digest,
+              f"{container}: checksum failure replaced the old Worker")
+        check(docker("exec", container, "stat", "-c", "%u:%g:%a", REMOTE).strip() == "0:0:755",
+              f"{container}: checksum failure changed Worker mode")
+        leftovers = docker("exec", container, "sh", "-c",
+                           "ls -d /opt/komari/patchkit-agent.* 2>/dev/null || :").strip()
+        check(leftovers == "", f"{container}: checksum failure left temporary files: {leftovers}")
+        check(docker("exec", container, "cat", "/run/patchkit-downloads").splitlines()
+              == [RELEASE_URL, MIRROR_URL, MIRROR_URL],
+              f"{container}: unexpected downloads after checksum failure")
+        docker("cp", BINARY, container + ":" + REMOTE)
+        docker("exec", container, "chmod", "0755", REMOTE)
+        docker("cp", BINARY, container + ":/run/patchkit-release")
+        docker("exec", container, "chmod", "644", "/run/patchkit-release")
+    for uid in ids:
+        entry = next(row for row in api.request(PREFIX + f"runs/{failed}")["entries"] if row["uuid"] == uid)
+        check(entry.get("agent_uid") == 0 and entry.get("deployment_step") == "CHECKSUM"
+              and any("sha256 mismatch for patchkit-agent" in line for line in entry.get("deployment_log", [])),
+              f"Missing failed deploy details: {entry}")
     for container in containers.values():
         verify_install(container, digest, [RELEASE_URL, MIRROR_URL, MIRROR_URL])
         isolate_native(container)
@@ -554,7 +553,7 @@ def verify_upgrades(api, containers, digest, fixtures):
     downloads = [RELEASE_URL, MIRROR_URL, MIRROR_URL]
     for container in containers.values():
         # Restore the mirror after the checksum rejection test. Only the old
-        # program is a stub, so the replacement must run its own real doctor.
+        # program is a stub; the release download serves the new build.
         docker("exec", container, "cp", REMOTE, "/run/patchkit-release")
         docker("cp", old, container + ":/run/older-worker")
         docker("exec", container, "install", "-m", "0755", "/run/older-worker", REMOTE)
@@ -574,17 +573,20 @@ def verify_upgrades(api, containers, digest, fixtures):
     check(versions == dict.fromkeys(ids, old_version), "Agent did not detect the older Worker")
     verify_state(old_version, old_digest)
 
-    # Disconnect new clients without stopping the bus or PackageKit. Each
-    # successful rename is paired with a restore even if the other node fails.
-    socket = "/run/dbus/system_bus_socket"
-    with ExitStack() as restore:
-        for container in containers.values():
-            docker("exec", container, "mv", socket, socket + ".saved")
-            restore.callback(docker, "exec", container, "mv", socket + ".saved", socket)
-        rollback, frames = api.run("upgrade", ids, error="UPGRADE_ROLLED_BACK")
-        check(frames == dict.fromkeys(ids, "PATCHKIT-UPGRADE/1 UPGRADE_ROLLED_BACK 0 DOCTOR"), "Wrong rollback response")
+    # A corrupt upgrade download fails at checksum before replacing anything.
+    for container in containers.values():
+        docker("exec", container, "sh", "-ec", "printf corrupt > /run/patchkit-release")
+    failed, _ = api.run("upgrade", ids, error="DEPLOY_CHECKSUM")
     downloads.append(MIRROR_URL)
     verify_state(old_version, old_digest)
+    for uid in ids:
+        entry = next(row for row in api.request(PREFIX + f"runs/{failed}")["entries"] if row["uuid"] == uid)
+        check(entry["deployment_step"] == "CHECKSUM"
+              and any("sha256 mismatch" in line for line in entry.get("deployment_log", [])),
+              f"Missing failed upgrade checksum details: {entry}")
+    for container in containers.values():
+        docker("cp", BINARY, container + ":/run/patchkit-release")
+        docker("exec", container, "chmod", "644", "/run/patchkit-release")
 
     success, frames = api.run("upgrade", ids)
     check(frames == dict.fromkeys(ids, "PATCHKIT-UPGRADE/1 OK " + digest + " 0"), "Wrong upgrade response")
@@ -593,19 +595,21 @@ def verify_upgrades(api, containers, digest, fixtures):
     for uid in ids:
         history = api.request(PREFIX + f"nodes/{uid}/history")["entries"]
         check([(r["run_id"], r["action"], r["error"]) for r in history[:3]] == [
-            (success, "upgrade", None), (rollback, "upgrade", "UPGRADE_ROLLED_BACK"), (probe, "version", None)
+            (success, "upgrade", None), (failed, "upgrade", "DEPLOY_CHECKSUM"), (probe, "version", None)
         ], "Missing Worker version or upgrade history")
-        for row, installed in zip(history[:2], (VERSION, old_version)):
-            check(row["source"] == "manual" and row["worker_from"] == old_version
-                  and row["worker_target"] == VERSION and row["worker_version"] == installed,
-                  f"Incorrect upgrade history: {row}")
-    print("Both Workers rolled back intact without D-Bus, then upgraded and passed self-check", flush=True)
+        row = history[0]
+        check(row["source"] == "manual" and row["worker_from"] == old_version
+              and row["worker_target"] == VERSION and row["worker_version"] == VERSION,
+              f"Incorrect upgrade history: {row}")
+        check(history[1]["worker_version"] is None and history[1]["worker_from"] == old_version
+              and history[1]["deployment_step"] == "CHECKSUM",
+              f"Incorrect failed upgrade history: {history[1]}")
+    print("Both Workers preserved on checksum failure, then upgraded and reported the new version", flush=True)
 
 
 def verify_maintenance(api, uid, container):
     # PackageKit comparisons are complete. Restrict further APT operations to
     # the local fixture. No maintainer scripts, external sources or host mounts.
-    docker("exec", container, "sh", f"{INSTALL_DIR}/scripts/apt-policy-v{VERSION}.sh", "install-helper")
     docker("exec", container, "sh", "-ec", INITIAL + r"""
 printf 'DPkg::Pre-Invoke { "sleep 15"; };\n' > /etc/apt/apt.conf.d/98patchkithold
 """)
@@ -649,7 +653,46 @@ printf 'DPkg::Pre-Invoke { "sleep 15"; };\n' > /etc/apt/apt.conf.d/98patchkithol
     history = api.request(PREFIX + f"nodes/{uid}/history")["entries"]
     check(history[0] == final and "events" not in final["maintenance"], "Invalid task history")
     check(done(start("status"))["maintenance"] == final["maintenance"], "Last status changed")
-    print("Live APT status, plugin reload, offline package upgrade, history and logs passed", flush=True)
+    hook = docker("exec", container, "stat", "-c", "%u:%g:%a", INSTALL_DIR + "/apt-maintenance").strip()
+    check(hook == "0:0:755", f"Unexpected APT hook metadata: {hook}")
+    print("Live APT hook, status, plugin reload, offline package upgrade, history and logs passed", flush=True)
+
+
+def verify_dnf_maintenance(api, uid, container):
+    # The root Agent writes the embedded DNF hook on its first maintenance call.
+    def start(operation, **params):
+        body = {"nodes": [uid], "maintenance": dict(params, operation=operation, confirmed=True)}
+        return api.request(PREFIX + "maintenance", body, status=202)["run_id"]
+
+    def entry(run_id):
+        row, = api.request(PREFIX + "runs/" + run_id)["entries"]
+        check(row["uuid"] == uid and row["action"] == "maintenance", "Unexpected maintenance entry")
+        return row
+
+    def done(run_id):
+        wait_for("DNF maintenance completion", lambda: entry(run_id)["finished_at"], timeout=240)
+        row = entry(run_id)
+        check(row["status"] == "success", f"DNF maintenance failed: {row}")
+        return row
+
+    check(done(start("status"))["maintenance"] == {"status": "idle"}, "Expected idle DNF status")
+    run_id = start("update")
+    final = done(run_id)
+    check(final["maintenance"]["status"] == "success" and final["maintenance"]["exit_code"] == 0,
+          f"DNF metadata refresh failed: {final}")
+    check(final["maintenance"]["action"] == "update" and final["maintenance"]["package"] is None,
+          f"Unexpected DNF maintenance record: {final}")
+    hook = docker("exec", container, "stat", "-c", "%u:%g:%a", INSTALL_DIR + "/dnf-maintenance").strip()
+    check(hook == "0:0:755", f"Unexpected DNF hook metadata: {hook}")
+    run_dir = docker("exec", container, "stat", "-c", "%u:%g:%a", INSTALL_DIR + "/run").strip()
+    status = docker("exec", container, "stat", "-c", "%u:%g:%a", INSTALL_DIR + "/run/status").strip()
+    check(run_dir == "0:0:755" and status == "0:0:644", f"Unexpected DNF run metadata: {run_dir} {status}")
+    log = api.request(PREFIX + f"nodes/{uid}/logs?run_id={run_id}")
+    events = log["events"]
+    check(log["run_id"] == run_id and not log["truncated"] and events[0]["stage"] == "starting" and
+          events[-1]["stage"] == "finished", "Incomplete DNF execution log")
+    check(done(start("status"))["maintenance"] == final["maintenance"], "Last DNF status changed")
+    print("Root DNF hook installation, metadata refresh, status and logs passed", flush=True)
 
 
 def verify_large_response(api, uid, container, fixtures):
@@ -693,91 +736,152 @@ def verify_large_response(api, uid, container, fixtures):
     print(f"Agent preserved {len(wire)} bytes, oversize rejected after reload, snapshot retained", flush=True)
 
 
-def verify_privilege_helper(api, uid, container, digest, fixtures):
-    stage_release(container, fixtures)
-    private = INSTALL_DIR + "/agents/15151"
-    worker = private + "/patchkit"
+def verify_unified_agent(api, uid, container, digest, fixtures):
+    stage_release(container, fixtures, parent=False)
+    agent_uid = "15151"
+    gid = docker("exec", container, "id", "-g", "patchkitprobe").strip()
+    owner = f"{agent_uid}:{gid}"
 
-    def sudo_policy():
-        return docker("exec", container, "sh", "-ec", "sha256sum /etc/sudoers /etc/sudoers.d/*")
+    def downloads():
+        return docker("exec", container, "cat", "/run/patchkit-downloads").splitlines()
 
-    before = sudo_policy()
-    run_id, _ = api.run("deploy", [uid], setup_required=True)
-    setup = api.request(PREFIX + f"nodes/{uid}/worker-setup?run_id={run_id}")
-    command = setup["command"]
-    check(setup["run_id"] == run_id and setup["agent_uid"] == 15151 and HELPER_URL in command
-          and "\n" not in command and len(command) < 400 and command.endswith(" grant 15151)")
-          and BINARY.name not in command, "Expected one pinned directory grant")
-    docker("exec", container, "test", "!", "-e", INSTALL_DIR)
-    docker("exec", container, "test", "!", "-e", "/run/patchkit-downloads")
+    def reset_downloads():
+        docker("exec", container, "sh", "-ec", ": > /run/patchkit-downloads")
 
-    # Refuse a modified helper even when the administrator uses the local command.
-    docker("exec", container, "sh", "-ec", "echo 'touch /run/executed' > /run/privilege-helper.sh")
-    local = setup["local_command"]
-    check("curl" not in local and "\n" not in local, "Local grant unexpectedly downloads files")
-    for cmd in (command, local):
-        docker("exec", "-w", "/run", container, "/bin/sh", "-c", cmd, exit_code=1)
-    docker("exec", container, "test", "!", "-e", "/run/executed")
-    docker("cp", PRIVILEGE, container + ":/run/privilege-helper.sh")
-    log = docker("exec", container, "/bin/sh", "-c", command + " 2>&1")
-    for step in ("ACCOUNT", "PLATFORM", "TOOLS", "DBUS", "PACKAGEKIT", "DIRECTORY", "COMPLETE"):
-        check(f"[PatchKit][INFO][{step}]" in log, f"Missing helper step {step}: {log}")
-    check(docker("exec", container, "ls", "-A", private) == "", "Grant installed files")
+    def temp_leftovers():
+        return docker("exec", container, "sh", "-c",
+                      "ls -d /opt/komari/patchkit-agent.* 2>/dev/null || :").strip()
+
+    def maintenance(operation, **params):
+        body = {"nodes": [uid], "maintenance": dict(params, operation=operation, confirmed=True)}
+        return api.request(PREFIX + "maintenance", body, status=202)["run_id"]
+
+    def finished(run_id, timeout=240):
+        def probe():
+            row, = api.request(PREFIX + "runs/" + run_id)["entries"]
+            return row if row["finished_at"] else None
+        return wait_for("Maintenance completion", probe, timeout=timeout)
+
+    # The short install command needs an Agent-owned /opt/komari to create its
+    # temporary file next to /opt/komari/patchkit-agent.
+    failed, _ = api.run("deploy", [uid], error="DEPLOY_PERMISSION")
+    entry, = api.request(PREFIX + "runs/" + failed)["entries"]
+    check(entry.get("agent_uid") == 15151 and entry.get("deployment_step") == "INSTALL"
+          and any("cannot create temporary file" in line for line in entry.get("deployment_log", [])),
+          f"Unprivileged deploy did not report INSTALL: {entry}")
     docker("exec", container, "test", "!", "-e", REMOTE)
     docker("exec", container, "test", "!", "-e", "/run/patchkit-downloads")
-    docker("exec", container, "test", "!", "-e", "/run/helper-downloads")
-    docker("exec", container, "chmod", "0775", INSTALL_DIR)
-    log = docker("exec", "-w", "/run", container, "/bin/sh", "-c", local + " 2>&1", exit_code=1)
-    check("[ERROR][PATH_WRITABLE]" in log and INSTALL_DIR in log and "0775" in log,
-          "Missing offending directory or permissions")
-    docker("exec", container, "chmod", "0755", INSTALL_DIR)
-    docker("exec", "-w", "/run", container, "/bin/sh", "-c", local)
+
+    # An administrator prepares the Agent directory for the unprivileged account.
     docker("exec", container, "sh", "-ec",
-           "touch /run/patchkit-downloads /run/helper-downloads; "
-           "chown patchkitprobe /run/patchkit-downloads /run/helper-downloads; "
-           "chmod 0644 /run/privilege-helper.sh; echo corrupt > /run/privilege-helper.sh")
+           f"install -d -o patchkitprobe -g {gid} -m 0755 /opt/komari; "
+           "touch /run/patchkit-downloads; chown patchkitprobe /run/patchkit-downloads; chmod 0644 /run/patchkit-downloads")
+
+    # A corrupt download fails at checksum without creating the Worker or temp files.
+    docker("exec", container, "sh", "-ec", "printf corrupt > /run/patchkit-release")
     failed, _ = api.run("deploy", [uid], error="DEPLOY_CHECKSUM")
     entry, = api.request(PREFIX + "runs/" + failed)["entries"]
-    check(entry["deployment_step"] == "HELPER_CHECKSUM", "Agent did not identify the failed step")
-    check(entry.get("deployment_log") and any("sha256 mismatch" in line for line in entry["deployment_log"]),
-          f"Missing bounded deployment log: {entry}")
-    check(docker("exec", container, "ls", "-A", private) == "", "Corrupt helper was installed")
+    check(entry.get("agent_uid") == 15151 and entry.get("deployment_step") == "CHECKSUM"
+          and any("sha256 mismatch for patchkit-agent" in line for line in entry.get("deployment_log", [])),
+          f"Missing unprivileged checksum failure details: {entry}")
+    check(downloads() == [MIRROR_URL], f"Unexpected failed unprivileged downloads: {downloads()}")
+    docker("exec", container, "test", "!", "-e", REMOTE)
+    check(temp_leftovers() == "", f"Checksum failure left temporary files: {temp_leftovers()}")
 
-    # Only a fresh confirmed plugin task may download and install the Worker.
-    docker("cp", PRIVILEGE, container + ":/run/privilege-helper.sh")
-    docker("exec", container, "chmod", "0644", "/run/privilege-helper.sh")
+    # A verified download installs /opt/komari/patchkit-agent as the Agent user.
+    docker("cp", BINARY, container + ":/run/patchkit-release")
+    docker("exec", container, "chmod", "644", "/run/patchkit-release")
+    reset_downloads()
     success, _ = api.run("deploy", [uid])
     entry, = api.request(PREFIX + "runs/" + success)["entries"]
     check(entry["agent_uid"] == 15151 and entry["worker_version"] == VERSION, "Wrong deploying account")
-    check(docker("exec", container, "cat", "/run/patchkit-downloads") == MIRROR_URL, "Wrong Worker URL")
-    check(docker("exec", container, "cat", "/run/helper-downloads").splitlines() == [HELPER_URL] * 2,
-          "Wrong Privilege Helper URL")
-    check(docker("exec", container, "sha256sum", worker).split()[0] == digest, "Wrong private Worker")
-    check(docker("exec", container, "sha256sum", private + "/" + PRIVILEGE.name).split()[0] ==
-          hashlib.sha256(PRIVILEGE.read_bytes()).hexdigest(), "Wrong private Privilege Helper")
-    docker("exec", "--user", "patchkitprobe", container, "sh", "-ec",
-           f"test ! -w {INSTALL_DIR} && test -x {worker} && test ! -e {REMOTE}")
-    check(sudo_policy() == before, "Privilege Helper or plugin changed sudo policy")
+    check(downloads() == [MIRROR_URL], f"Unexpected deploy downloads: {downloads()}")
+    verify_install(container, digest, [MIRROR_URL], owner=owner)
     _, versions = api.run("version", [uid])
-    check(versions[uid] == VERSION, "Unprivileged Agent could not detect its private Worker")
+    check(versions[uid] == VERSION, "Unprivileged Agent could not detect the unified Worker")
     worker_state = next(n["worker"] for n in api.nodes()["nodes"] if n["uuid"] == uid)
     check(worker_state["version"] == VERSION and worker_state["status"] == "current", "Worker state not updated")
-    print("Privilege Helper prepared only directories; non-root Agent deployed verified files", flush=True)
 
-    # Simulate moving from the root-owned v0.1.5 release on a node without
-    # D-Bus. A failed private upgrade must restore selection of the shared file.
-    docker("exec", container, "mv", worker, "/run/saved-private-worker")
+    # A matching Worker short-circuits without downloading or changing the binary.
+    reset_downloads()
+    again, _ = api.run("deploy", [uid])
+    entry, = api.request(PREFIX + "runs/" + again)["entries"]
+    check(entry["worker_version"] == VERSION and downloads() == [],
+          f"Matching Worker was downloaded again: {downloads()}")
+    check(temp_leftovers() == "", f"Idempotent deploy left temporary files: {temp_leftovers()}")
+
+    # Until root deploy installs hooks and sudoers, maintenance reports missing permission.
+    denied = maintenance("update")
+    row = finished(denied)
+    check(row["status"] == "failed" and row["error"] == "PERMISSION_REQUIRED",
+          f"Missing hooks did not report PERMISSION_REQUIRED: {row}")
+
+    # Failed upgrade checksum keeps the Agent-owned old Worker; retry upgrades in place.
     docker("cp", fixtures / "older-worker", container + ":/run/older-worker")
-    docker("exec", container, "install", "-m", "0755", "/run/older-worker", REMOTE)
+    docker("exec", container, "install", "-o", "patchkitprobe", "-g", gid, "-m", "0755", "/run/older-worker", REMOTE)
     _, versions = api.run("version", [uid])
-    check(versions[uid] == "0.1.5", "Shared Worker fallback was not detected")
-    _, frames = api.run("upgrade", [uid], error="UPGRADE_ROLLED_BACK")
-    check(frames[uid] == "PATCHKIT-UPGRADE/1 UPGRADE_ROLLED_BACK 15151 DOCTOR", "Wrong private rollback")
-    docker("exec", container, "test", "!", "-e", worker)
-    docker("exec", container, "cmp", REMOTE, "/run/older-worker")
+    check(versions[uid] == "0.1.5", "Agent did not detect the old unified Worker")
+    reset_downloads()
+    docker("exec", container, "sh", "-ec", "printf corrupt > /run/patchkit-release")
+    failed, _ = api.run("upgrade", [uid], error="DEPLOY_CHECKSUM")
+    entry, = api.request(PREFIX + "runs/" + failed)["entries"]
+    check(entry.get("agent_uid") == 15151 and entry.get("deployment_step") == "CHECKSUM"
+          and any("sha256 mismatch for patchkit-agent" in line for line in entry.get("deployment_log", [])),
+          f"Missing unprivileged upgrade checksum details: {entry}")
+    check(downloads() == [MIRROR_URL], f"Unexpected failed upgrade downloads: {downloads()}")
+    check(docker("exec", container, "sha256sum", REMOTE).split()[0]
+          == hashlib.sha256((fixtures / "older-worker").read_bytes()).hexdigest(),
+          "Failed upgrade replaced the old Worker")
+    check(temp_leftovers() == "", f"Failed upgrade left temporary files: {temp_leftovers()}")
     _, versions = api.run("version", [uid])
-    check(versions[uid] == "0.1.5", "Rollback lost shared Worker selection")
-    print("Failed private upgrade restored shared Worker selection without changing it", flush=True)
+    check(versions[uid] == "0.1.5", "Failed upgrade replaced the old Worker version")
+    docker("cp", BINARY, container + ":/run/patchkit-release")
+    docker("exec", container, "chmod", "644", "/run/patchkit-release")
+    reset_downloads()
+    _, frames = api.run("upgrade", [uid])
+    check(frames[uid] == "PATCHKIT-UPGRADE/1 OK " + digest + " 15151", "Wrong unprivileged upgrade response")
+    check(downloads() == [MIRROR_URL], f"Unexpected upgrade downloads: {downloads()}")
+    verify_install(container, digest, [MIRROR_URL], owner=owner)
+    _, versions = api.run("version", [uid])
+    check(versions[uid] == VERSION, "Upgrade did not install the unified Worker")
+
+    # Root deploy installs root-owned hooks and sudoers for the Agent account.
+    deployed = docker("exec", container, REMOTE, "deploy")
+    check("installed apt maintenance hook: /opt/komari/patchkit/apt-maintenance" in deployed
+          and "/etc/sudoers.d/komari-patchkit-patchkitprobe-apt" in deployed,
+          f"Root deploy did not install the APT hook: {deployed}")
+    for path, mode in ((INSTALL_DIR, "0:0:755"), (INSTALL_DIR + "/run", "0:0:755"),
+                       (INSTALL_DIR + "/apt-maintenance", "0:0:755"),
+                       ("/etc/sudoers.d/komari-patchkit-patchkitprobe-apt", "0:0:440")):
+        actual = docker("exec", container, "stat", "-c", "%u:%g:%a", path).strip()
+        check(actual == mode, f"Unexpected hook metadata for {path}: {actual}")
+    rules = docker("exec", container, "cat", "/etc/sudoers.d/komari-patchkit-patchkitprobe-apt").splitlines()
+    expected_rules = [f"patchkitprobe ALL=(root) NOPASSWD: NOSETENV: {INSTALL_DIR}/apt-maintenance {action}"
+                      for action in ("update", "upgrade", "upgrade-package")]
+    check(rules == expected_rules, f"Unexpected sudoers rules: {rules}")
+    docker("exec", container, "visudo", "-c")
+    check(docker("exec", container, "stat", "-c", "%u:%g:%a", "/opt/komari").strip() == owner + ":755",
+          "Root deploy changed the Agent-owned parent directory")
+    check(docker("exec", container, "stat", "-c", "%u:%g:%a", REMOTE).strip() == owner + ":755",
+          "Root deploy changed the Agent-owned Worker")
+
+    # The unprivileged Agent can now read status and run the hook through sudo.
+    row = finished(maintenance("status"))
+    check(row["status"] == "success" and row["maintenance"] == {"status": "idle"},
+          f"Expected idle unified status: {row}")
+    run_id = maintenance("update")
+    row = finished(run_id)
+    check(row["status"] == "success" and row["maintenance"]["status"] == "success"
+          and row["maintenance"]["exit_code"] == 0 and row["maintenance"]["action"] == "update"
+          and row["maintenance"]["package"] is None, f"Unprivileged APT update failed: {row}")
+    for path, mode in ((INSTALL_DIR + "/run/status", "0:0:644"), (INSTALL_DIR + "/run/lock", "0:0:600")):
+        actual = docker("exec", container, "stat", "-c", "%u:%g:%a", path).strip()
+        check(actual == mode, f"Unexpected run metadata for {path}: {actual}")
+    log = api.request(PREFIX + f"nodes/{uid}/logs?run_id={run_id}")
+    events = log["events"]
+    check(log["run_id"] == run_id and not log["truncated"] and events[0]["stage"] == "starting" and
+          events[-1]["stage"] == "finished", "Incomplete unprivileged execution log")
+    print("Unprivileged Agent installed the unified Worker and used root-deployed hooks without privilege helper", flush=True)
 
 
 def main():
@@ -785,7 +889,7 @@ def main():
     parser.add_argument("--server", required=True, type=Path, help="Komari 1.7.0 Linux amd64 executable")
     parser.add_argument("--agent", required=True, type=Path, help="Komari Agent 1.7.0 Linux amd64 executable")
     args = parser.parse_args()
-    for path in (args.server, args.agent, PLUGIN, BINARY, PRIVILEGE, APT_POLICY, PERMISSIONS, SOURCE / "__main__.py"):
+    for path in (args.server, args.agent, PLUGIN, BINARY, SOURCE / "__main__.py"):
         check(path.is_file(), f"Missing {path}")
     digest = static_digest(BINARY)
     network = "patchkit-test-" + secrets.token_hex(6)
@@ -829,10 +933,12 @@ def main():
             return registration["uuid"]
 
         containers = {start_agent(name, node): node for name, node in nodes.items()}
-        verify(api, containers, digest)
+        verify(api, containers, digest, fixtures)
         verify_upgrades(api, containers, digest, fixtures)
         apt_id = next(uid for uid, node in containers.items() if node == nodes["apt"])
+        dnf_id = next(uid for uid, node in containers.items() if node == nodes["dnf"])
         verify_maintenance(api, apt_id, nodes["apt"])
+        verify_dnf_maintenance(api, dnf_id, nodes["dnf"])
         verify_large_response(api, apt_id, nodes["apt"], fixtures)
 
         # Keep the original two-node inventory intact through the upgrade and transport tests.
@@ -846,11 +952,6 @@ def main():
         })
         api.run("permissions", [disabled], error="REMOTE_DISABLED")
         api.run("permissions", [limited], error="SUDO_MISSING")
-        docker("cp", PERMISSIONS, bare + ":/run/permissions.sh")
-        docker("exec", bare, "chmod", "0644", "/run/permissions.sh")
-        log = docker("exec", "--user", "patchkitprobe", bare, "sh", "-c", "sh /run/permissions.sh 2>&1", exit_code=1)
-        check("[ERROR][SUDO_MISSING]" in log and "PATCHKIT-PERMISSIONS/1 15151 no_sudo no_sudo" in log,
-              "Standalone probe did not explain missing sudo")
         print("Agents without a Worker distinguished disabled remote execution from missing sudo", flush=True)
         # Disposable Ubuntu fixture only. Allow listing policy without a password,
         # but keep authentication mandatory for actually running the command.
@@ -865,7 +966,7 @@ def main():
         docker("exec", bare, "visudo", "-c")
         api.run("permissions", [limited], error="APT_PERMISSION_DENIED")
         print("Agent distinguished allowed apt update from denied apt upgrade under real sudo policy", flush=True)
-        verify_privilege_helper(api, limited, bare, digest, fixtures)
+        verify_unified_agent(api, limited, bare, digest, fixtures)
     print("PASS: Ubuntu 24.04 + Rocky Linux 9, temporary containers and network removed")
 
 

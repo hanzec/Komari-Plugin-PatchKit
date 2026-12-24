@@ -141,6 +141,7 @@ export interface RunEntry {
   worker_from: string | null
   worker_target: string | null
   worker_version: string | null
+  /** Legacy records from the removed directory-authorization flow. */
   setup_required?: true
   agent_uid?: number
   deployment_step?: string
@@ -196,7 +197,6 @@ export interface Endpoints {
   '/upgrades': Endpoint<'POST', { nodes: string[]; confirmed: true }, { run_id: string }>
   '/maintenance': Endpoint<'POST', { nodes: string[]; maintenance: MaintenanceRequest }, { run_id: string }>
   '/nodes/:uuid/logs': Endpoint<'GET', { uuid: string; run_id: string }, MaintenanceLogs>
-  '/nodes/:uuid/worker-setup': Endpoint<'GET', { uuid: string; run_id: string }, { run_id: string; command: string; local_command: string; agent_uid: number }>
   '/schedule': Endpoint<'POST', { nodes: string[]; enabled: boolean }, { ok: true }>
   '/runs/:id': Endpoint<'GET', { id: string }, { run_id: string; entries: RunEntry[] }>
   '/nodes/:uuid/history': Endpoint<'GET', { uuid: string }, { entries: RunEntry[] }>

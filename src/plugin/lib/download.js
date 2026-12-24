@@ -1,10 +1,11 @@
 'use strict'
 
 const deployment = require('./deployment')
-const { workerStatus, validAgentUid } = require('./worker')
+const { workerStatus } = require('./worker')
 
-// The Agent runs the command as root and Komari records it in task history.
-// Accept an HTTPS directory, never shell syntax, credentials or query strings.
+// The Agent runs the command as its effective user and Komari records it in
+// task history. Accept an HTTPS directory, never shell syntax, credentials or
+// query strings.
 function workerPrefix(value) {
   if (value === undefined) return deployment.defaultPrefix
   if (typeof value !== 'string' || value.length > 2048 || /[\x00-\x1f\x7f]/.test(value)) return null
@@ -41,21 +42,4 @@ function workerCommand(prefix, from) {
   return command.replace(deployment.defaultPrefix, prefix)
 }
 
-// Privilege Helper never downloads or deploys the Worker. Verify a private
-// copy, including when the source file is in an Agent-writable directory.
-function setupCommands(prefix, uid, grant = false) {
-  if (typeof grant !== 'boolean' || (grant && uid === 0) || !validAgentUid(uid) || !prefix || !validStoredPrefix(prefix) || !/^[a-f0-9]{64}$/.test(deployment.privilegeDigest))
-    throw new Error('DEPLOY_UNAVAILABLE')
-  const file = 'privilege-helper.sh'
-  const url = prefix + '/v' + deployment.version + '/' + file
-  const action = grant ? 'grant' : 'check'
-  const verified = source => '(f=$(mktemp /tmp/patchkit.XXXXXXXX) && trap \'rm -f "$f"\' EXIT && ' +
-    source + ' && echo "' + deployment.privilegeDigest + '  $f" | sha256sum -c - && /bin/sh "$f" ' + action + ' ' + uid + ')'
-  return {
-    agent_uid: uid,
-    command: verified('curl -qfSL --proto =https --max-time 90 "' + url + '" -o "$f"'),
-    local_command: verified('cat ./' + file + ' > "$f"'),
-  }
-}
-
-module.exports = { workerPrefix, validStoredPrefix, workerCommand, setupCommands }
+module.exports = { workerPrefix, validStoredPrefix, workerCommand }

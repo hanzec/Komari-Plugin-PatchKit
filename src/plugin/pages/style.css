@@ -220,7 +220,7 @@ code { font: 12.5px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberat
 #refresh.is-loading .refreshIcon { animation: spin 0.8s linear infinite }
 
 /* ── Controls ── */
-button, select, input[type=search], .grantUser {
+button, select, input[type=search], .packageInput {
   background: var(--card);
   color: var(--text);
   border: 1px solid var(--edge);
@@ -480,7 +480,6 @@ select.is-active {
 .seg-bad { background: var(--red-dot) }
 .seg-warn { background: var(--amber-dot) }
 .seg-neutral { background: var(--muted) }
-.seg-setup { background: var(--blue-dot) }
 .seg-run { background: var(--blue-dot); opacity: .7 }
 
 /* ── Main Panel ── */
@@ -984,56 +983,7 @@ dialog::backdrop {
   border: 1px solid var(--edge);
   border-radius: var(--r-sm);
 }
-.permissionDetails {
-  display: grid;
-  gap: 8px;
-  padding-top: 10px;
-  border-top: 1px solid var(--line);
-}
-.permissionDetails .line { gap: 6px }
-.permissionDetails .capCard { padding: 8px 10px }
-.permissionDetails .notice { margin: 0; padding: 7px 10px }
-.eventCard .permissionDetails { margin-top: 10px }
-
-.workerSetup {
-  padding: 10px 12px;
-  background: var(--blue-bg);
-  border: 1px solid var(--blue-edge);
-  border-radius: var(--r-md);
-  color: var(--text-2);
-  font-size: 13px;
-}
-.workerSetup > span { flex: 1 1 260px }
-.workerSetupInfo, .eventCard .workerSetup { margin-top: 12px }
-.workerSetupInfo code { margin: 6px 0; font-weight: 600 }
-label.workerSetupInfo { flex-wrap: nowrap; cursor: pointer; margin-bottom: 12px }
-
-.aptGrant {
-  padding: 0 12px;
-  border: 1px solid var(--line);
-  border-radius: var(--r-md);
-  background: var(--subtle);
-  color: var(--text-2);
-  font-size: 13px;
-}
-.aptGrant summary {
-  padding-block: 11px;
-  cursor: pointer;
-  color: var(--blue);
-  font-weight: 600;
-}
-.aptGrant summary .meta { margin-left: 8px }
-.grantContent, .grantPreview { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px }
-.grantContent { padding-bottom: 12px }
-.grantContent .notice { margin: 0 }
-.grantTargets {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 12px;
-  max-height: 100px;
-  overflow: auto;
-}
-.grantUsage {
+.deployUsage {
   display: grid;
   grid-template-columns: max-content 1fr;
   gap: 6px 18px;
@@ -1043,40 +993,19 @@ label.workerSetupInfo { flex-wrap: nowrap; cursor: pointer; margin-bottom: 12px 
   border: 1px solid var(--line);
   border-radius: var(--r-md);
 }
-.grantUsage dd { margin: 0; color: var(--muted) }
-.grantUser { width: min(100%, 350px) }
-.grantUser[aria-invalid=true] { border-color: var(--red-dot) }
-.grantFormats label {
-  flex: 1;
-  padding: 9px 12px;
-  cursor: pointer;
-  font-weight: 600;
-  gap: 7px;
-  border: 1px solid var(--edge);
-  border-radius: var(--r-md);
-  background: var(--card);
-}
-.grantFormats label:has(:checked) {
-  color: var(--blue);
-  background: var(--blue-bg);
-  border-color: var(--blue-dot);
-}
-.grantFormats input { margin: 0; cursor: pointer; accent-color: var(--brand) }
-.grantControls { gap: 4px 16px }
-.grantControls label { cursor: pointer; gap: 6px; min-height: 40px }
-.grantControls button { margin-left: auto }
-.grantPreview [role=status]:empty { display: none }
-.grantCommand {
-  width: 100%;
-  resize: vertical;
-  overflow: auto;
-  white-space: pre-wrap;
+.deployUsage dd { margin: 0; color: var(--muted) }
+.packageInput { width: min(100%, 350px) }
+.packageInput[aria-invalid=true] { border-color: var(--red-dot) }
+.rootDeployGuide { display: grid; gap: 8px; margin: 0; padding: 10px 12px }
+.rootDeployCommand {
+  margin: 0;
   padding: 10px;
   border-radius: var(--r-md);
   border: 1px solid var(--edge);
   background: var(--card);
   color: var(--text);
   font: 12.5px/1.55 ui-monospace, SFMono-Regular, Consolas, monospace;
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
@@ -1605,8 +1534,8 @@ label.workerSetupInfo { flex-wrap: nowrap; cursor: pointer; margin-bottom: 12px 
   .packages td::before { content: attr(data-label); grid-row: 1; grid-column: 1; margin: 0; padding-top: 2px }
   .packages td > * { grid-column: 2; justify-self: start }
   .verChip { white-space: normal; overflow-wrap: anywhere }
-  button, select, input[type=search], .grantUser { min-height: 42px }
-  input[type=search], .grantUser { font-size: 16px }
+  button, select, input[type=search], .packageInput { min-height: 42px }
+  input[type=search], .packageInput { font-size: 16px }
   .drawerFoot button { flex: 1 }
 }
 
@@ -1616,15 +1545,11 @@ label.workerSetupInfo { flex-wrap: nowrap; cursor: pointer; margin-bottom: 12px 
   .aptLogLine { grid-template-columns: auto 1fr; gap: 4px 12px }
   .aptLogLine code { grid-column: 1 / -1 }
   .aptLogLine code:empty { display: none }
-  .grantControls, .grantFormats, .grantIdentity { display: grid; grid-template-columns: minmax(0, 1fr) }
-  .grantControls select, .grantControls button, .grantUser { width: 100%; margin: 0; max-width: none }
-  .grantCommand[rows="2"] { min-height: 116px }
-  .grantCommand[rows="5"] { min-height: 180px }
 }
 
 @media (max-width: 520px) {
-  .grantUsage { grid-template-columns: minmax(0, 1fr); gap: 2px }
-  .grantUsage dd:not(:last-child) { margin-bottom: 6px }
+  .deployUsage { grid-template-columns: minmax(0, 1fr); gap: 2px }
+  .deployUsage dd:not(:last-child) { margin-bottom: 6px }
   .actionGroup button svg { display: none }
   .actionGroup button { font-size: 13px }
   #nodes tbody tr:not(.skelRow) {

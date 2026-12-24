@@ -15,73 +15,9 @@ const enabled = (uid, apt_update, apt_upgrade = apt_update) => ({ uid, remote: '
 const unavailable = { uid: null, remote: 'unknown', apt_update: 'unknown', apt_upgrade: 'unknown' }
 const prefix = 'PATCHKIT-PERMISSIONS/1 '
 
-test('APT setup emits only selected operations on the versioned policy for a local non-root account', () => {
-  const { version } = require(path.join(plugin, 'komari-plugin.json'))
-  const generate = require('node:vm').runInNewContext(
-    fs.readFileSync(path.join(plugin, 'pages/apt-grants.js'), 'utf8') + '\naptGrantCommand')
-  const policy = `/usr/bin/sudo /bin/sh /opt/komari/patchkit/scripts/apt-policy-v${version}.sh `
-  const both = { user: 'komari-agent', update: true, upgrade: true, revoke: false }
-  assert.equal(generate(both), policy + 'komari-agent grant update upgrade')
-  assert.equal(generate({ ...both, upgrade: false }), policy + 'komari-agent grant update')
-  assert.equal(generate({ ...both, update: false, revoke: true }), policy + 'komari-agent revoke upgrade')
-  assert.equal(generate({ installOnly: true }), policy + 'install-helper')
-  const digest = require('node:crypto').createHash('sha256')
-    .update(fs.readFileSync(path.join(plugin, 'scripts/patchkit-apt-policy.sh'))).digest('hex')
-  const local = generate({ ...both, releaseFile: true })
-  assert.ok(!local.includes('\n') && local.includes('./patchkit-apt-policy.sh'))
-  assert.ok(local.includes(digest + '  $f" | sha256sum -c - && /usr/bin/sudo /bin/sh "$f" komari-agent grant update upgrade)'))
-  assert.ok(generate({ installOnly: true, releaseFile: true }).endsWith('"$f" install-helper)'))
-  const standalone = generate({ installOnly: true, standalone: true })
-  assert.ok(standalone.startsWith("/usr/bin/sudo /bin/sh -s -- install-helper <<'PATCHKIT_POLICY'\n#!/bin/sh\n"))
-  assert.ok(standalone.includes('PatchKit helper installed. No sudoers entry added.'))
-  assert.ok(standalone.endsWith('\nPATCHKIT_POLICY'))
-  for (const user of ['root', '0', '', '-agent', 'a\nb', 'a b', 'a;id', 'a'.repeat(33)])
-    assert.throws(() => generate({ ...both, user }))
-  for (const invalid of [{ update: false, upgrade: false }, { revoke: 'false' }, { installOnly: 1 }, { standalone: 1 },
-    { releaseFile: 1 }, { releaseFile: true, standalone: true }])
-    assert.throws(() => generate({ ...both, ...invalid }))
-})
-
-test('APT release command verifies a private copy before passing it to sudo', {
-  skip: process.platform !== 'linux',
-}, t => {
-  const generate = require('node:vm').runInNewContext(
-    fs.readFileSync(path.join(plugin, 'pages/apt-grants.js'), 'utf8') + '\naptGrantCommand')
-  const cwd = fs.mkdtempSync('/tmp/patchkit-grant-')
-  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }))
-  const file = 'patchkit-apt-policy.sh'
-  fs.copyFileSync(path.join(plugin, 'scripts', file), path.join(cwd, file))
-  const command = generate({ installOnly: true, releaseFile: true }).replace('/usr/bin/sudo', 'mock_sudo')
-  assert.ok(!command.includes('/usr/bin/sudo'))
-  const run = () => spawnSync('/bin/sh', ['-c',
-    'mock_sudo() { test "$1" = /bin/sh && test "$3" = install-helper && cmp "$2" ./patchkit-apt-policy.sh && echo verified; }; ' +
-    command], { cwd, encoding: 'utf8', timeout: 5000 })
-  const ok = run()
-  assert.equal(ok.status, 0)
-  assert.match(ok.stdout, /verified/)
-  fs.appendFileSync(path.join(cwd, file), '# changed')
-  const bad = run()
-  assert.notEqual(bad.status, 0)
-  assert.doesNotMatch(bad.stdout, /verified/)
-})
-
-test('APT setup rejects invalid input before changing files and keeps diagnostics off stdout', {
-  skip: process.platform !== 'linux',
-}, () => {
-  const generate = require('node:vm').runInNewContext(
-    fs.readFileSync(path.join(plugin, 'pages/apt-grants.js'), 'utf8') + '\naptGrantCommand')
-  const script = generate({ installOnly: true, standalone: true }).split('\n').slice(1, -1).join('\n')
-  const result = spawnSync('/bin/sh', ['-s', '--', 'invalid;secret', 'grant', 'update'], {
-    input: script + '\n', encoding: 'utf8', timeout: 5000,
-  })
-  assert.equal(result.status, 1)
-  assert.equal(result.stdout, '')
-  assert.match(result.stderr, /\[PatchKit\]\[INFO\]\[ADMIN\]/)
-  assert.match(result.stderr, process.getuid() === 0 ? /\[ERROR\]\[INVALID_ACCOUNT\]/ : /\[ERROR\]\[ADMIN_REQUIRED\]/)
-  assert.doesNotMatch(result.stderr, /secret/)
-})
-
-test('permission results retain separate policy decisions and effective UID', () => {
+test('permission results retain separate package-manager decisions and effective UID', () => {
+  // DNF/DNF5 probes reuse the apt_update/apt_upgrade fields. not_applicable
+  // stays accepted for records written before DNF maintenance was supported.
   for (const permissions of [
     enabled(0, 'root'), enabled(0, 'no_apt'), enabled(0, 'not_applicable'),
     enabled(1000, 'no_sudo'), enabled(1000, 'no_apt'), enabled(1000, 'not_applicable'),
@@ -144,7 +80,7 @@ test('permission parser rejects unexpected output, statuses and impossible combi
   ]) assert.equal(validPermissions(value), false)
 })
 
-test('POSIX probe distinguishes helper and direct apt policies without executing either command', {
+test('POSIX probe distinguishes apt and dnf helper or direct policies without executing them', {
   skip: process.platform !== 'linux',
 }, t => {
   const bin = fs.mkdtempSync('/tmp/patchkit-permissions-')
@@ -153,6 +89,7 @@ test('POSIX probe distinguishes helper and direct apt policies without executing
   const relocate = source => source.replace('PATH=/usr/bin:/bin:/usr/sbin:/sbin', 'PATH=' + bin)
     .replaceAll('/usr/bin/', bin + '/')
     .replace('/opt/komari/patchkit/apt-maintenance', bin + '/apt-maintenance')
+    .replace('/opt/komari/patchkit/dnf-maintenance', bin + '/dnf-maintenance')
   const script = relocate(permissionCommand)
   const standalone = relocate(fs.readFileSync(path.join(plugin, 'scripts/patchkit-permissions.sh'), 'utf8'))
   assert.ok(script.includes('PATH=' + bin))
@@ -196,9 +133,7 @@ test('POSIX probe distinguishes helper and direct apt policies without executing
   install('id', '[ "$*" = "-u" ] || exit 2; echo "$ID"')
   probe(enabled(1000, 'no_apt'))
   install('dnf', neverRun)
-  probe(enabled(0, 'not_applicable'))
-  probe(enabled(1000, 'not_applicable'))
-  install('apt', neverRun)
+  probe(enabled(0, 'root'))
   probe(enabled(1000, 'no_sudo'))
   install('timeout', '[ "$1 $2 $3" = "-k 1 2" ] || exit 2; shift 3; exec "$@"')
   install('sudo', `
@@ -206,11 +141,11 @@ test('POSIX probe distinguishes helper and direct apt policies without executing
     [ "$#" = 8 ] && [ "$*" = "-n -k -l -u root -- $7 $8" ] || exit 2
     if read -r unexpected; then exit 2; fi
     case "$7 $8" in
-      "$BIN/apt update") state=$UPDATE ;;
-      "$BIN/apt upgrade") state=$UPGRADE ;;
-      "$BIN/apt-maintenance update") state=$HELPER_UPDATE ;;
-      "$BIN/apt-maintenance upgrade") state=$HELPER_UPGRADE ;;
-      "$BIN/apt-maintenance upgrade-package") state=$HELPER_SINGLE ;;
+      "$BIN/apt update"|"$BIN/apt-get update"|"$BIN/dnf makecache"|"$BIN/dnf5 makecache") state=$UPDATE ;;
+      "$BIN/apt upgrade"|"$BIN/apt-get upgrade"|"$BIN/dnf upgrade"|"$BIN/dnf5 upgrade") state=$UPGRADE ;;
+      "$BIN/apt-maintenance update"|"$BIN/dnf-maintenance update") state=$HELPER_UPDATE ;;
+      "$BIN/apt-maintenance upgrade"|"$BIN/dnf-maintenance upgrade") state=$HELPER_UPGRADE ;;
+      "$BIN/apt-maintenance upgrade-package"|"$BIN/dnf-maintenance upgrade-package") state=$HELPER_SINGLE ;;
       *) exit 2 ;;
     esac
     case "$state" in
@@ -222,17 +157,40 @@ test('POSIX probe distinguishes helper and direct apt policies without executing
       direct) echo "$BIN/apt $8" ;;
       *) exit 2 ;;
     esac`)
+  const dnfCalls = 'dnf-maintenance update\ndnf-maintenance upgrade\ndnf-maintenance upgrade-package\n'
+  const managed = { HELPER_UPDATE: 'allowed', HELPER_UPGRADE: 'allowed', HELPER_SINGLE: 'allowed' }
+  install('dnf-maintenance', neverRun)
   probe(enabled(0, 'root'))
+  probe(enabled(1000, 'managed'), dnfCalls, managed)
+  probe(enabled(1000, 'allowed', 'allowed'), dnfCalls + 'dnf makecache\ndnf upgrade\n', {
+    HELPER_UPDATE: 'denied', HELPER_UPGRADE: 'denied', HELPER_SINGLE: 'denied',
+    UPDATE: 'allowed', UPGRADE: 'allowed',
+  })
+  probe(enabled(1000, 'managed', 'allowed'), dnfCalls + 'dnf upgrade\n', {
+    HELPER_UPDATE: 'allowed', HELPER_UPGRADE: 'denied', HELPER_SINGLE: 'denied', UPGRADE: 'allowed',
+  })
+  probe(enabled(1000, 'denied', 'denied'), dnfCalls + 'dnf makecache\ndnf upgrade\n', {
+    HELPER_UPDATE: 'denied', HELPER_UPGRADE: 'denied', HELPER_SINGLE: 'denied',
+    UPDATE: 'denied', UPGRADE: 'denied',
+  })
+  probe(enabled(1000, 'unknown'), dnfCalls + 'dnf makecache\ndnf upgrade\n', {
+    HELPER_UPDATE: 'password', HELPER_UPGRADE: 'allowed', HELPER_SINGLE: 'timeout',
+    UPDATE: 'timeout', UPGRADE: 'malformed',
+  })
+  install('dnf5', neverRun)
+  fs.chmodSync(path.join(bin, 'dnf-maintenance'), 0o600)
+  probe(enabled(1000, 'allowed', 'allowed'), 'dnf5 makecache\ndnf5 upgrade\n', {
+    UPDATE: 'allowed', UPGRADE: 'allowed',
+  })
+
+  install('apt', neverRun)
   const calls = 'apt update\napt upgrade\n'
+  probe(enabled(0, 'root'))
   probe(enabled(1000, 'allowed', 'denied'), calls, { UPDATE: 'allowed', UPGRADE: 'denied' })
   probe(enabled(1000, 'unknown', 'allowed'), calls, { UPDATE: 'password', UPGRADE: 'allowed' })
   probe(enabled(1000, 'unknown'), calls, { UPDATE: 'timeout', UPGRADE: 'malformed' })
-  probe(enabled(1000, 'unknown'), calls)
-
   install('apt-maintenance', neverRun)
-  probe(enabled(0, 'root'))
   const helperCalls = 'apt-maintenance update\napt-maintenance upgrade\napt-maintenance upgrade-package\n'
-  const managed = { HELPER_UPDATE: 'allowed', HELPER_UPGRADE: 'allowed', HELPER_SINGLE: 'allowed' }
   probe(enabled(1000, 'managed'), helperCalls, managed)
   probe(enabled(1000, 'allowed', 'managed'), helperCalls + 'apt update\n', {
     ...managed, HELPER_UPDATE: 'direct', UPDATE: 'allowed',
@@ -248,5 +206,5 @@ test('POSIX probe distinguishes helper and direct apt policies without executing
     UPDATE: 'allowed', UPGRADE: 'allowed',
   })
   fs.chmodSync(path.join(bin, 'apt-maintenance'), 0o600)
-  probe(enabled(1000, 'allowed'), calls, { ...managed, UPDATE: 'allowed', UPGRADE: 'allowed' })
+  probe(enabled(1000, 'allowed', 'allowed'), calls, { ...managed, UPDATE: 'allowed', UPGRADE: 'allowed' })
 })

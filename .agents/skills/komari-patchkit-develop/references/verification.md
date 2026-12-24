@@ -29,7 +29,7 @@ cmake -DPATCHKIT_COVERAGE=ON -P cmake/Build.cmake
 
 ## 远程安装与发布
 
-1. 比对插件清单、`release.json`、Worker 的 `--version` 和 `SHA256SUMS`。查验 ZIP 内 `lib/deployment.js` 的摘要是否等于实际文件的 SHA-256。完整构建时，检查 `patchkit-permissions.sh`、`privilege-helper.sh` 和 `patchkit-apt-policy.sh` 都列入发布清单，与 ZIP 的 `scripts/` 下同名文件逐字节一致。只改下载源也不能混用不同构建的二进制。
+1. 比对插件清单、`release.json`、Worker 的 `--version` 和 `SHA256SUMS`。查验 ZIP 内 `lib/deployment.js` 的摘要是否等于实际文件的 SHA-256。发布清单只包含插件 ZIP、采集器、PackageKit 源码、第三方声明、`release.json` 和校验清单；旧版 `apt-policy`/`privilege-helper` 不应再出现。只改下载源也不能混用不同构建的二进制。
 2. 需要联调时使用工作流中指定并校验过的原版 Komari Server 和 Agent。按[集成测试说明](../../../../README.md#远程扫描集成测试)运行 `tests/integration.py`。它会创建临时 Docker 节点，访问发行版软件源并模拟附件下载。若任务关注证书或重定向，另用隔离的 HTTPS 镜像验证真实 curl，并说明区别。
-3. 变更[节点脚本](../../../../doc/deployment.md#独立脚本和日志)时，在隔离节点上检查标准输出、标准错误和退出码。核对步骤日志、失败原因和回滚结果。用 `python -B tests/privilege_helper.py` 检查离线授权、目录边界与幂等性。APT 授权与撤销再运行 `python -B tests/apt_maintenance.py`。
+3. 变更维护 hooks 时，在隔离节点上检查 APT/DNF 的 update/upgrade/upgrade-package、状态快照路径 `/opt/komari/patchkit/run/status`、安全边界和失败帧；运行 `python -B tests/apt_maintenance.py` 与 mock root deploy harness。root `deploy` 只写 hooks 和 sudoers，不再安装采集器。
 4. 仅在发布任务中核对目标标签、提交、对应工作流和附件。覆盖率报告单独上传。版本标签推送会触发 GitHub Release，已有同名版本时先核实状态，避免覆盖历史版本。
