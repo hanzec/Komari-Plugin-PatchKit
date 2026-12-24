@@ -42,7 +42,8 @@ function validRun(run, id) {
           (e.status === 'success' || e.status === 'failed' || (e.setup_required && e.agent_uid > 0)))) &&
         (e.deployment_step === undefined || (e.status === 'failed' && e.agent_uid !== undefined &&
           validDeploymentStep(e.deployment_step))) &&
-        (e.deployment_log === undefined || (e.status === 'failed' && (run.action === 'deploy' || run.action === 'upgrade') &&
+        (e.deployment_log === undefined || (e.status === 'failed' &&
+          (run.action === 'deploy' || run.action === 'upgrade' || run.action === 'version') &&
           Array.isArray(e.deployment_log) && e.deployment_log.length > 0 && e.deployment_log.length <= MAX_LOG_LINES &&
           e.deployment_log.every((line) => typeof line === 'string' && line.length > 0 &&
             line.length <= MAX_LOG_LINE && /^[\x20-\x7e]+$/.test(line)))) &&

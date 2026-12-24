@@ -929,6 +929,20 @@ test('failed deployment diagnostics are bounded and old frames stay compatible',
     error: 'DEPLOY_DOWNLOAD', agent_uid: 1002, deployment_step: 'DOWNLOAD',
     deployment_log: ['[DOWNLOAD] curl failed (exit 22): returned error 404'],
   })
+  assert.deepEqual(result('deploy', frame + '\nunknown line', 1), {
+    error: 'DEPLOY_DOWNLOAD', agent_uid: 1002, deployment_step: 'DOWNLOAD',
+    deployment_log: ['unknown line'],
+  })
+  assert.deepEqual(result('deploy', frame + '\nPATCHKIT-LOG/1 bad\u0001char', 1), {
+    error: 'DEPLOY_DOWNLOAD', agent_uid: 1002, deployment_step: 'DOWNLOAD',
+    deployment_log: ['bad?char'],
+  })
+  assert.deepEqual(result('deploy', 'sh: 1: /opt/komari/patchkit/patchkit: not found\n', 127), {
+    error: 'DEPLOY_FAILED', deployment_log: ['sh: 1: /opt/komari/patchkit/patchkit: not found'],
+  })
+  assert.deepEqual(result('version', 'worker not runnable: missing library\n', 126), {
+    error: 'START_FAILED', deployment_log: ['worker not runnable: missing library'],
+  })
   assert.deepEqual(
     result('upgrade', 'PATCHKIT-UPGRADE/1 UPGRADE_ROLLED_BACK 1000 DOCTOR\nPATCHKIT-LOG/1 [DOCTOR] failed\n', 1),
     {
@@ -937,18 +951,13 @@ test('failed deployment diagnostics are bounded and old frames stay compatible',
     }
   )
   const tooMany = Array.from({ length: 13 }, (_, i) => 'PATCHKIT-LOG/1 line ' + i).join('\n')
-  for (const output of [
-    frame + '\nunknown line',
-    frame + '\nPATCHKIT-LOG/1 ',
-    frame + '\nPATCHKIT-LOG/1 bad\u0001char',
-    frame + '\n' + tooMany,
-    frame + '\nPATCHKIT-LOG/1 ' + 'x'.repeat(241),
-    frame + '\nPATCHKIT-LOG/1 ' + 'x'.repeat(5000),
-    deploy + 'OK ' + deployment.digest + '\nPATCHKIT-LOG/1 success log',
-  ]) {
-    const exit = output.includes('\nPATCHKIT-LOG/1 success log') ? 0 : 1
-    assert.deepEqual(result('deploy', output, exit), { error: 'DEPLOY_FAILED' })
-  }
+  assert.equal(result('deploy', frame + '\n' + tooMany, 1).deployment_log.length, 12)
+  assert.equal(result('deploy', frame + '\nPATCHKIT-LOG/1 ' + 'x'.repeat(300), 1).deployment_log[0].length, 240)
+  assert.deepEqual(result('deploy', frame + '\nPATCHKIT-LOG/1 ', 1), {
+    error: 'DEPLOY_DOWNLOAD', agent_uid: 1002, deployment_step: 'DOWNLOAD',
+  })
+  assert.deepEqual(result('deploy', deploy + 'OK ' + deployment.digest + '\nPATCHKIT-LOG/1 success log', 0),
+    { error: 'DEPLOY_FAILED' })
   assert.deepEqual(result('version', deployment.version + '\nPATCHKIT-LOG/1 extra', 0), { error: 'INVALID_RESULT' })
 })
 
@@ -1106,6 +1115,25 @@ test('failed deployment diagnostics survive reload and stay with the batch',
     await h.request('/nodes')
     assert.deepEqual(h.svc.run(run_id)[0].deployment_log, expected)
     assert.deepEqual(h.svc.history(A)[0].deployment_log, expected)
+  })
+
+test('diagnosed deployment failures preserve the last confirmed Worker version',
+  { skip: !deployment.digest }, async (t) => {
+    const h = harness(t)
+    await h.start()
+    h.complete(h.tasks[0], oldScan)
+    await h.tick(2000)
+    const { run_id } = await h.request('/upgrades', upgrade)
+    await h.tick()
+    h.complete(h.tasks.at(-1),
+      'PATCHKIT-UPGRADE/1 DEPLOY_FAILED 1000 DOCTOR\nPATCHKIT-LOG/1 [DOCTOR] doctor failed\n', 1)
+    await h.tick(2000)
+    const row = h.svc.run(run_id)[0]
+    assert.equal(row.error, 'DEPLOY_FAILED')
+    assert.deepEqual(row.deployment_log, ['[DOCTOR] doctor failed'])
+    const worker = h.svc.describe(h.nodes[A]).worker
+    assert.equal(worker.version, '0.1.1')
+    assert.equal(worker.auto_blocked, true)
   })
 
 test('admin session, CSRF, origin, node scope, body allowlist and field redaction', async (t) => {

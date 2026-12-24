@@ -205,9 +205,15 @@ function engine(server, root, clock) {
   function recordWorker(run, e) {
     if (e.status === 'skipped' && !e.setup_required) return
     const uncertain = e.status === 'timeout' || e.status === 'unknown'
+    // A script failure with bounded diagnostics did not necessarily replace or
+    // remove the existing binary; keep its last confirmed version instead of
+    // resetting the node to "unknown" and asking for a reinstall.
+    const diagnosed = Array.isArray(e.deployment_log) && e.deployment_log.length > 0
+    const versionFailed = run.action === 'version' && e.status === 'failed' && e.error !== 'REMOTE_DISABLED'
     const lost = e.error === 'WORKER_CHANGED' || e.error === 'UPGRADE_ROLLBACK_FAILED' ||
-      e.error === 'START_FAILED' || (run.action === 'version' && e.status === 'failed' && e.error !== 'REMOTE_DISABLED') ||
-      (writesWorker(run.action) && (uncertain || ['DEPLOY_FAILED', 'TASK_MISMATCH', 'DUPLICATE_RESULT', 'INVALID_RESULT'].includes(e.error)))
+      (!diagnosed && (e.error === 'START_FAILED' || versionFailed)) ||
+      (writesWorker(run.action) && (uncertain ||
+        (!diagnosed && ['DEPLOY_FAILED', 'TASK_MISMATCH', 'DUPLICATE_RESULT', 'INVALID_RESULT'].includes(e.error))))
     if (!e.worker_version && !lost && run.action !== 'upgrade') return
     const data = { ...worker(e.uuid) }
     if (e.worker_version || lost) {

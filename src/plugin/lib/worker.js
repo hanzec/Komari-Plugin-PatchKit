@@ -33,39 +33,42 @@ function validDeploymentStep(step) {
 const LOG_PREFIX = 'PATCHKIT-LOG/1 '
 const MAX_LOG_LINES = 12
 const MAX_LOG_LINE = 240
-const MAX_RESULT = 4096
+const MAX_RESULT = 16384
 
 function parseDeploymentLog(lines) {
-  if (!lines.length) return []
-  if (lines.length > MAX_LOG_LINES) return null
   const log = []
   for (const line of lines) {
-    if (!line.startsWith(LOG_PREFIX)) return null
-    const text = line.slice(LOG_PREFIX.length)
-    if (!text || text.length > MAX_LOG_LINE || !/^[\x20-\x7e]+$/.test(text)) return null
-    log.push(text)
+    if (log.length >= MAX_LOG_LINES) break
+    const text = (line.startsWith(LOG_PREFIX) ? line.slice(LOG_PREFIX.length) : line)
+      .replace(/[\t\r]/g, ' ').replace(/[^\x20-\x7e]/g, '?').trim().slice(0, MAX_LOG_LINE)
+    if (text) log.push(text)
   }
   return log
 }
 
 function workerResult(run, e, row) {
-  const raw = typeof row.result === 'string' && row.result.length <= MAX_RESULT
-    ? row.result.replace(/\r\n/g, '\n').replace(/\n$/, '') : ''
+  const result = typeof row.result === 'string' ? row.result.slice(0, MAX_RESULT) : ''
+  const raw = result.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/\n+$/, '')
   const lines = raw ? raw.split('\n') : []
   const output = lines.shift() || ''
   if (row.exit_code === -1 && output === 'Remote control is disabled.' && !lines.length)
     return { error: 'REMOTE_DISABLED' }
   if (run.action === 'version') {
-    if (row.exit_code !== 0) return { error: 'START_FAILED' }
+    const log = parseDeploymentLog(raw ? [output, ...lines] : [])
+    if (row.exit_code !== 0) return { error: 'START_FAILED', ...(log.length ? { deployment_log: log } : {}) }
     if (lines.length) return { error: 'INVALID_RESULT' }
     return validVersion(output) ? { version: output } : { error: 'INVALID_RESULT' }
   }
   const upgrade = run.action === 'upgrade'
   const marker = upgrade ? 'PATCHKIT-UPGRADE/1 ' : 'PATCHKIT-DEPLOY/1 '
   const invalid = { error: 'DEPLOY_FAILED' }
-  if (!output.startsWith(marker)) return invalid
+  // Preserve the actual script or shell error when the protocol frame is absent.
+  if (!output.startsWith(marker)) {
+    if (/^PATCHKIT[-/]/.test(output)) return invalid
+    const log = parseDeploymentLog(raw ? [output, ...lines] : [])
+    return log.length ? { error: 'DEPLOY_FAILED', deployment_log: log } : invalid
+  }
   const log = parseDeploymentLog(lines)
-  if (!log) return invalid
   const details = log.length ? { deployment_log: log } : {}
   const fields = output.slice(marker.length).split(' ')
   const status = fields.shift()
@@ -94,7 +97,7 @@ function workerResult(run, e, row) {
     if (/^(?:DEPLOY_(?:UNSUPPORTED|PERMISSION|DOWNLOAD|CHECKSUM|FAILED)|WORKER_CHANGED|UPGRADE_ROLLBACK_FAILED)$/.test(status))
       return { error: status, ...meta, ...details }
   }
-  return invalid
+  return log.length ? { ...invalid, deployment_log: log } : invalid
 }
 
 module.exports = {

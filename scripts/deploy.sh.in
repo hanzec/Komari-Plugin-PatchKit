@@ -16,6 +16,7 @@ policy_tmp=
 policy_added=
 scripts_added=
 backup=
+diag_tmp=
 migrating=
 migrated=
 code=DEPLOY_FAILED
@@ -74,6 +75,7 @@ abort() {
         [ -z "$file" ] || rm -f -- "$file"
     done
     [ -z "$scripts_added" ] || rmdir -- "$scripts_added"
+    [ -z "$diag_tmp" ] || [ "$diag_tmp" = /dev/null ] || rm -f -- "$diag_tmp"
     if [ -n "$uid" ]; then
         printf '%s %s %s %s\n' "$marker" "$code" "$uid" "$step"
     else
@@ -174,11 +176,15 @@ check_current() {
             fi
             return
         fi
-        if current=$(timeout -k 1 5 "$current_path" --version 2>&1); then
+        if [ -z "$diag_tmp" ]; then
+            diag_tmp=$(mktemp "${TMPDIR:-/tmp}/patchkit-deploy.XXXXXXXX" 2>/dev/null) || diag_tmp=/dev/null
+        fi
+        if current=$(timeout -k 1 5 "$current_path" --version 2>"$diag_tmp"); then
             :
         else
             status=$?
-            addlog "version probe failed for $current_path (exit $status): $current"
+            detail=$(cat "$diag_tmp" 2>/dev/null) || detail=
+            addlog "version probe failed for $current_path (exit $status): $detail"
             fail WORKER_CHANGED
         fi
         expected=${from:-@VERSION@}
@@ -229,10 +235,17 @@ step=CHECKSUM
 check_sha "$tmp" '@DIGEST@' DEPLOY_CHECKSUM
 step=VERSION
 run "chmod collector" DEPLOY_PERMISSION chmod 0755 "$tmp"
-candidate=$(timeout -k 1 5 "$tmp" --version 2>&1) || {
-    addlog "candidate --version failed: $candidate"
+if [ -z "$diag_tmp" ]; then
+    diag_tmp=$(mktemp "${TMPDIR:-/tmp}/patchkit-deploy.XXXXXXXX" 2>/dev/null) || diag_tmp=/dev/null
+fi
+if candidate=$(timeout -k 1 5 "$tmp" --version 2>"$diag_tmp"); then
+    :
+else
+    status=$?
+    detail=$(cat "$diag_tmp" 2>/dev/null) || detail=
+    addlog "candidate --version failed (exit $status): $detail"
     fail DEPLOY_FAILED
-}
+fi
 [ "$candidate" = '@VERSION@' ] || {
     addlog "candidate version '$candidate' does not match '@VERSION@'"
     fail DEPLOY_FAILED
@@ -288,11 +301,15 @@ tmp=
 if [ -n "$from" ]; then
     migrated=$migrating
     step=DOCTOR
-    if report=$(timeout -k 2 95 "$target" doctor 2>&1); then
+    if [ -z "$diag_tmp" ]; then
+        diag_tmp=$(mktemp "${TMPDIR:-/tmp}/patchkit-deploy.XXXXXXXX" 2>/dev/null) || diag_tmp=/dev/null
+    fi
+    if report=$(timeout -k 2 95 "$target" doctor 2>"$diag_tmp"); then
         :
     else
         status=$?
-        addlog "post-upgrade doctor failed (exit $status): $report"
+        detail=$(cat "$diag_tmp" 2>/dev/null) || detail=
+        addlog "post-upgrade doctor failed (exit $status): $report $detail"
         fail DEPLOY_FAILED
     fi
     case "$report" in
@@ -310,5 +327,6 @@ if [ -n "$from" ]; then
     step=CLEANUP
     [ -z "$backup" ] || run "remove backup $backup" DEPLOY_FAILED rm -- "$backup"
 fi
+[ -z "$diag_tmp" ] || [ "$diag_tmp" = /dev/null ] || rm -f -- "$diag_tmp"
 trap - EXIT HUP INT TERM
 printf '%s OK @DIGEST@ %s\n' "$marker" "$uid"
