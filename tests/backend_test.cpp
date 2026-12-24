@@ -5,6 +5,7 @@
 #include <packagekit-glib2/packagekit.h>
 
 #include <string>
+#include <iterator>
 #include <vector>
 
 namespace {
@@ -290,10 +291,75 @@ TEST_F(Backend, FallsBackToInstalledPackageListAndHonorsArchitectureAndInfo) {
     ASSERT_EQ(rows.size(), 2u);
     EXPECT_EQ(rows.at(0).at("installed"), nlohmann::json::array({"1"}));
     EXPECT_EQ(rows.at(0).at("security"), false);
+    EXPECT_EQ(rows.at(0).at("evidence"), "packagekit.info.normal");
     EXPECT_TRUE(rows.at(1).at("installed").empty());
     EXPECT_EQ(rows.at(1).at("security"), true);
+    EXPECT_EQ(rows.at(1).at("evidence"), "packagekit.info.security");
     EXPECT_EQ(result.at("counts").at("security_marked"), 1);
     EXPECT_EQ(package_calls, 1u);
+}
+
+TEST_F(Backend, ReportsActualPackageKitInfoEnumsAsEvidence) {
+    struct Case {
+        PkInfoEnum info;
+        const char* evidence;
+        bool security;
+    };
+    const Case cases[] = {
+        {PK_INFO_ENUM_SECURITY, "packagekit.info.security", true},
+        {PK_INFO_ENUM_IMPORTANT, "packagekit.info.important", false},
+        {PK_INFO_ENUM_CRITICAL, "packagekit.info.critical", false},
+        {PK_INFO_ENUM_BUGFIX, "packagekit.info.bugfix", false},
+        {PK_INFO_ENUM_ENHANCEMENT, "packagekit.info.enhancement", false},
+        {PK_INFO_ENUM_NORMAL, "packagekit.info.normal", false},
+        {PK_INFO_ENUM_LOW, "packagekit.info.low", false},
+        {PK_INFO_ENUM_UNKNOWN, "packagekit.info.unknown", false},
+        {PK_INFO_ENUM_INSTALLED, "packagekit.info.unknown", false},
+    };
+    for (std::size_t i = 0; i < std::size(cases); ++i) {
+        add(updates, "pkg" + std::to_string(i) + ";2;amd64;repo", cases[i].info);
+    }
+    const auto result = patchkit::collect("scan", backend, cancel);
+    const auto& rows = result.at("packages");
+    ASSERT_EQ(rows.size(), std::size(cases));
+    for (std::size_t i = 0; i < std::size(cases); ++i) {
+        SCOPED_TRACE(cases[i].evidence);
+        EXPECT_EQ(rows.at(i).at("security"), cases[i].security);
+        EXPECT_EQ(rows.at(i).at("evidence"), cases[i].evidence);
+    }
+    EXPECT_EQ(result.at("counts").at("security_marked"), 1);
+    EXPECT_EQ(result.at("counts").at("unclassified"), static_cast<int>(std::size(cases) - 1));
+    EXPECT_EQ(update_calls, 1u);
+}
+
+TEST_F(Backend, MergesDuplicateIdsWithStickySecurityEvidence) {
+    add(updates, "merge;2;amd64;repo", PK_INFO_ENUM_UNKNOWN);
+    add(updates, "merge;2;amd64;repo", PK_INFO_ENUM_SECURITY);
+    add(updates, "merge;2;amd64;repo", PK_INFO_ENUM_BUGFIX);
+    add(updates, "first;2;amd64;repo", PK_INFO_ENUM_BUGFIX);
+    add(updates, "first;2;amd64;repo", PK_INFO_ENUM_NORMAL);
+    add(updates, "stay;2;amd64;repo", PK_INFO_ENUM_SECURITY);
+    add(updates, "stay;2;amd64;repo", PK_INFO_ENUM_IMPORTANT);
+    const auto result = patchkit::collect("scan", backend, cancel);
+    const auto& rows = result.at("packages");
+    ASSERT_EQ(rows.size(), 3u);
+    EXPECT_EQ(rows.at(0).at("security"), true);
+    EXPECT_EQ(rows.at(0).at("evidence"), "packagekit.info.security");
+    EXPECT_EQ(rows.at(1).at("security"), false);
+    EXPECT_EQ(rows.at(1).at("evidence"), "packagekit.info.bugfix");
+    EXPECT_EQ(rows.at(2).at("security"), true);
+    EXPECT_EQ(rows.at(2).at("evidence"), "packagekit.info.security");
+    EXPECT_EQ(result.at("counts").at("security_marked"), 2);
+    EXPECT_EQ(result.at("counts").at("unclassified"), 1);
+}
+
+TEST_F(Backend, TreatsNullPackageKitInfoAsUnknownEvidence) {
+    add(updates, "invalid-info;2;amd64;repo", static_cast<PkInfoEnum>(PK_INFO_ENUM_LAST));
+    const auto result = patchkit::collect("scan", backend, cancel);
+    const auto& rows = result.at("packages");
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows.at(0).at("security"), false);
+    EXPECT_EQ(rows.at(0).at("evidence"), "packagekit.info.unknown");
 }
 
 TEST_F(Backend, BatchesUniqueNamesAndKeepsCandidatesWhenSecondLookupFails) {

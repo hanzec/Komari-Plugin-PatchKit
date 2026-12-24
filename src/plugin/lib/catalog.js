@@ -7,7 +7,7 @@
 // PATCHKIT/2 marker and the envelope schema still have to agree.
 const COLLECTOR_VERSIONS = Object.freeze({
   1: Object.freeze(['0.1.0', '0.1.1', '0.1.2']),
-  2: Object.freeze(['0.1.2', '0.1.3', '0.1.4', '0.1.5', '0.1.6', '0.1.7', '0.1.8', '0.1.9']),
+  2: Object.freeze(['0.1.2', '0.1.3', '0.1.4', '0.1.5', '0.1.6', '0.1.7', '0.1.8', '0.1.9', '0.1.10']),
 })
 
 // PackageKit backends reported by a successful scan or doctor probe.
@@ -16,6 +16,21 @@ const BACKENDS = Object.freeze(['apt', 'aptcc', 'dnf', 'dnf5'])
 // Restart hints a schema 2 scan may carry for each update.
 const RESTART_HINTS = Object.freeze([
   null, 'none', 'application', 'session', 'system', 'security-session', 'security-system',
+])
+
+// PackageKit InfoEnum values reported as the classification basis for an
+// update. The legacy unmarked value remains for old compact frames that omit
+// evidence and for stored snapshots written before evidence was reported.
+const CLASSIFICATION_EVIDENCE = Object.freeze([
+  'packagekit.info.security',
+  'packagekit.info.important',
+  'packagekit.info.critical',
+  'packagekit.info.bugfix',
+  'packagekit.info.enhancement',
+  'packagekit.info.normal',
+  'packagekit.info.low',
+  'packagekit.info.unknown',
+  'packagekit.info.unmarked',
 ])
 
 // Error codes the collector protocol may return.
@@ -78,6 +93,7 @@ module.exports = Object.freeze({
   COLLECTOR_VERSIONS,
   BACKENDS,
   RESTART_HINTS,
+  CLASSIFICATION_EVIDENCE,
   ERROR_CODES,
   DEPLOYMENT_STEPS,
   ACTIVE_DEPLOYMENT_STEPS,

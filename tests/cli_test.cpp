@@ -51,7 +51,7 @@ json query(const std::string& action, std::string& backend, GCancellable* cancel
     patchkit::Inventory inventory;
     const int count = scenario == "large" ? 1200 : 1;
     for (int i = 0; i < count; ++i)
-        inventory.candidate("pkg-" + std::to_string(i) + ";2;amd64;updates", true);
+        inventory.candidate("pkg-" + std::to_string(i) + ";2;amd64;updates", "security");
     return inventory.finish(false);
 }
 

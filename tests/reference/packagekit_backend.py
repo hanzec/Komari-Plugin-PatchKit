@@ -159,7 +159,21 @@ class Backend:
         packages = result.get_package_array()
         if packages is None:
             raise Failure("TRANSACTION_FAILED")
-        rows = candidates((p.get_id(), p.get_info() == self.pk.InfoEnum.SECURITY) for p in packages)
+        info_names = {}
+        for name, nick in (
+                ("SECURITY", "security"), ("IMPORTANT", "important"), ("CRITICAL", "critical"),
+                ("BUGFIX", "bugfix"), ("ENHANCEMENT", "enhancement"), ("NORMAL", "normal"),
+                ("LOW", "low"), ("UNKNOWN", "unknown")):
+            if hasattr(self.pk.InfoEnum, name):
+                info_names[int(getattr(self.pk.InfoEnum, name))] = nick
+
+        def evidence_info(info):
+            try:
+                return info_names.get(int(info), "unknown")
+            except (TypeError, ValueError):
+                return "unknown"
+
+        rows = candidates((p.get_id(), evidence_info(p.get_info())) for p in packages)
         installed = list(self._installed(rows)) if rows else []
 
         # Some APT backends download changelogs during GetUpdateDetail. Limit

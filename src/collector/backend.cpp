@@ -228,7 +228,8 @@ nlohmann::json collect(const std::string& action, std::string& backend, GCancell
         auto* package = PK_PACKAGE(g_ptr_array_index(packages, i));
         const auto* id = pk_package_get_id(package);
         if (!id) throw Failure(error_code::package_invalid);
-        inventory.candidate(id, pk_package_get_info(package) == PK_INFO_ENUM_SECURITY);
+        const gchar* info = pk_info_enum_to_string(pk_package_get_info(package));
+        inventory.candidate(id, info ? info : "");
     }
     if (!inventory.rows().empty()) {
         installed_versions(inventory, client, service, cancel);

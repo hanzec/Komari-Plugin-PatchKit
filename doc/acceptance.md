@@ -1,15 +1,22 @@
 # PatchKit 验收记录
 
-当前版本为 v0.1.9。以下为本次本地与隔离容器验证结果；完整双发行版集成测试需要在有真实 Komari Server / Agent 和发行版仓库网络的环境运行。
+当前版本为 v0.1.10。以下为本次本地与隔离容器验证结果。
 
 ## 采集器与插件
 
-- 原生协议测试：23 项通过；后端测试：14 项通过；命令行测试：38 项通过（Docker Alpine 基线镜像中编译运行）。
-- 插件 CTest：通过。带 deployment digest 的 Node 测试：78 项，76 通过、2 项 Linux-only 跳过、0 失败；覆盖短下载协议、DNF 维护命令、维护权限内联检查、`PERMISSION_REQUIRED`/`SUDO_MISSING` 映射、root `deploy` 命令展示及旧历史记录兼容。
-- 权限探针与维护 hooks 离线测试：`python -B tests/apt_maintenance.py` 全部通过，覆盖 APT/DNF helper 的 update/upgrade/upgrade-package、状态快照、锁、安全边界、权限探针和 worker-path。
+- 全静态构建 CTest：91 项通过（含原生协议、后端、命令行、hooks/状态、插件与 CLI 包装测试）；其中原生协议测试 25 项、后端测试 17 项、命令行测试 47 项。
+- 采集器覆盖率：行 94.9%（765/806）、分支 90.8%（1219/1342）、函数 97.3%（71/73），均通过 90% 门槛。
+- 插件 CTest：通过。带 deployment digest 的 Node 测试：88 项，86 通过、2 项 Linux-only 跳过、0 失败；覆盖默认定时扫描与停用持久化、扫描失败自动诊断一次、版本回报与默认自动升级、分类依据实装与旧紧凑帧兼容、节点详情操作位置、管理后台来源留空回退等。
+- Python 参考实现测试：9 项通过；APT/DNF 维护 hooks 离线测试（`python -B tests/apt_maintenance.py`）全部通过。
+- 全静态产物：`patchkit-linux-amd64 --version` 输出 `0.1.10`；ZIP 内 `lib/deployment.js` 摘要与发布二进制 SHA-256 一致；`dist/SHA256SUMS` 校验通过。
 
-## 容器端到端
+## 双发行版集成测试
 
-- 短下载安装（非 root 账号，`/opt/komari` 可写）：首次下载后 `/opt/komari/patchkit-agent` 归该账号所有、`0755`，无临时文件残留；同版本再次执行直接返回 OK 且不下载；校验失败返回 `DEPLOY_CHECKSUM` 并保留旧二进制；模拟较低版本升级到目标版本成功。
-- root `deploy`：自动检测 apt/dnf，写入 root 所有的 `/opt/komari/patchkit/apt-maintenance`、`dnf-maintenance`、`run/`，并生成 `/etc/sudoers.d/komari-patchkit-<账号>-apt|dnf`（`0440`）；每项仅三条 `NOPASSWD` helper 规则；不修改 Agent 所有的 `/opt/komari` 和 `/opt/komari/patchkit-agent`；非 root 执行 `deploy` 被拒绝。
-- 未在本机执行完整 `tests/integration.py`（需要真实 Komari Server/Agent、Docker 网络和完整 release 构建），也未连接真实 APT/DNF 仓库执行联网升级；相关流程由 mock/隔离测试覆盖。
+已在本机运行完整 `tests/integration.py`（真实 Komari Server / Agent 1.7.0、Ubuntu 24.04 与 Rocky Linux 9 一次性容器与真实发行版仓库，PASS）：
+
+- 默认源与镜像安装、校验失败保留旧采集器；两节点原生采集器、v0.1.0 Python 参考实现和 Agent 的 doctor/scan 结果一致，包含实际 PackageKit InfoEnum 分类依据与精简 v2 包记录。
+- 升级校验失败保留原 Worker，随后升级成功并回报新版本；root Agent 权限警告、doctor/scan 快照与历史完整。
+- APT/DNF 维护 hooks、状态、权限、离线包升级、插件重载与日志通过；超大回包在重载降低上限后被拒绝且保留成功快照；无 Worker 的 Agent 能区分远程执行禁用与缺少 sudo；非特权 Agent 使用统一 Worker 路径和 root 部署的 hooks 通过。
+- 测试中的 release 下载与旧 Worker 版本号由脚本模拟；其它采集器、Agent、维护 hooks 和操作流程均在一次性容器中实际执行。测试结束后临时容器与网络已移除。
+
+未连接真实生产主机，也未在 GitHub 发布前下载正式 Release 附件；标签推送后由 GitHub Actions 构建、测试并发布附件。

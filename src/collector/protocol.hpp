@@ -66,10 +66,11 @@ public:
     struct Candidate {
         std::string id, name, arch;
         bool security;
+        const char* evidence;
         std::optional<std::string> restart;
     };
 
-    void candidate(const std::string& id, bool security);
+    void candidate(const std::string& id, std::string_view info);
     void installed(const std::string& name, const std::string& arch, const std::string& version);
     void restart(const std::string& id, const std::string& value);
 

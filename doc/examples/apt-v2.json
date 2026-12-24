@@ -1,6 +1,6 @@
 {
   "schema": 2,
-  "collector_version": "0.1.2",
+  "collector_version": "0.1.10",
   "action": "scan",
   "status": "ok",
   "backend": "apt",
@@ -21,13 +21,15 @@
         "1.2.3"
       ],
       "security": true,
-      "restart": "session"
+      "restart": "session",
+      "evidence": "packagekit.info.security"
     },
     {
       "id": "demo-common;2:1.0~rc2-1;all;example-updates",
       "installed": [],
       "security": false,
-      "restart": null
+      "restart": null,
+      "evidence": "packagekit.info.normal"
     }
   ],
   "error": null

@@ -28,7 +28,8 @@ function validCommandHash(value) {
 function validAction(run) {
   if (run.action === 'maintenance') return validStoredMaintenance(run)
   if (run.action === 'scan') return true
-  if (['doctor', 'version', 'permissions'].includes(run.action)) return run.source === 'manual'
+  if (run.action === 'doctor') return run.source === 'manual' || run.source === 'auto'
+  if (['version', 'permissions'].includes(run.action)) return run.source === 'manual'
   if (!SHA256_PATTERN.test(run.digest) || !validStoredPrefix(run.workerDownloadPrefix)) return false
   if (run.action === 'deploy') return run.source === 'manual'
   return run.action === 'upgrade' && validVersion(run.worker_target) && run.workerDownloadPrefix !== undefined
@@ -109,7 +110,7 @@ function validRun(run, id) {
     (run.checkPermissions === undefined || (run.action === 'doctor' && run.checkPermissions === true)) &&
     (run.checkServices === undefined || (run.action === 'scan' && run.checkServices === true && run.maxOutputKiB !== undefined)) &&
     (run.worker_target === undefined || validVersion(run.worker_target)) &&
-    ['manual', 'schedule'].includes(run.source) &&
+    ['manual', 'schedule', 'auto'].includes(run.source) &&
     (run.maxOutputKiB === undefined ||
       (Number.isInteger(run.maxOutputKiB) && run.maxOutputKiB >= MIN_OUTPUT_KIB && run.maxOutputKiB <= MAX_OUTPUT_KIB)) &&
     Number.isFinite(run.created) &&
@@ -226,6 +227,11 @@ function store(root, now) {
       ) || {}
     )
   }
+  function scheduleDisabled() {
+    return (
+      read('schedule-disabled.json', (data) => Array.isArray(data) && data.every(uuid)) || []
+    )
+  }
   return {
     runs,
     save,
@@ -238,6 +244,8 @@ function store(root, now) {
     pruneAudit,
     schedules,
     saveSchedules: (data) => write('schedule.json', data),
+    scheduleDisabled,
+    saveScheduleDisabled: (data) => write('schedule-disabled.json', data),
   }
 }
 

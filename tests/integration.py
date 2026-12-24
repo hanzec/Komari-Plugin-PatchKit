@@ -182,16 +182,16 @@ class Api:
             item.get("key") == "workerDownloadPrefix" and item["type"] == "string"
             and item["default"] == RELEASE_PREFIX for item in form["data"]
         ), "Missing managed worker download prefix or wrong default")
-        check(defaults["autoUpgradeWorker"] is False and self.nodes()["policy"]["autoUpgradeWorker"] is False
+        check(defaults["autoUpgradeWorker"] is True and self.nodes()["policy"]["autoUpgradeWorker"] is True
               and any(item.get("key") == "autoUpgradeWorker" and item["type"] == "switch"
-                      and item["default"] is False for item in form["data"]),
-              "Automatic Worker upgrades must be opt-in")
+                      and item["default"] is True for item in form["data"]),
+              "Automatic Worker upgrades must be on by default")
         check(defaults["maxOutputKiB"] == 4096 and any(
             item.get("key") == "maxOutputKiB" and item["type"] == "number" and item["default"] == 4096
             for item in form["data"]
         ), "Missing managed collector output limit or wrong default")
         for saved in (dict(defaults, intervalHours=2, jitterMinutes=0, concurrency=1,
-                           maxOutputKiB=64, autoUpgradeWorker=True),
+                           maxOutputKiB=64, autoUpgradeWorker=False),
                       dict(defaults, maxOutputKiB=8192),
                       dict(defaults, maxOutputKiB=OUTPUT_KIB)):
             self.request("admin/plugin/configuration", {"short": "patchkit", "data": saved})
@@ -399,16 +399,18 @@ def local(container, action, *command, schema=2, error=None):
 def expand_packages(rows):
     expanded = []
     for row in rows:
-        check(set(row) == {"id", "installed", "security", "restart"}, "Unexpected v2 package fields")
+        check(set(row) == {"id", "installed", "security", "restart", "evidence"},
+              "Unexpected v2 package fields")
         check(type(row["security"]) is bool and isinstance(row["installed"], list)
               and all(isinstance(v, str) for v in row["installed"])
-              and (row["restart"] is None or isinstance(row["restart"], str)), "Wrong v2 package types")
+              and (row["restart"] is None or isinstance(row["restart"], str))
+              and isinstance(row["evidence"], str), "Wrong v2 package types")
         name, candidate, arch, _ = row["id"].split(";")
         expanded.append({
             "id": row["id"], "name": name, "candidate": candidate, "arch": arch,
             "installed": row["installed"], "restart": row["restart"],
             "classification": "security" if row["security"] else "unknown",
-            "evidence": "packagekit.info.security" if row["security"] else "packagekit.info.unmarked",
+            "evidence": row["evidence"],
         })
     return expanded
 

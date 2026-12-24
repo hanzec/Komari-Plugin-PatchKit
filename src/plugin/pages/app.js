@@ -138,8 +138,8 @@ const aptNames = {
   'upgrade-package': '升级指定软件包',
 }
 const aptStages = { starting: '准备中', downloading: '下载', installing: '安装', configuring: '配置', finished: '已结束' }
-const afterDeploy = '请勾选安装成功的节点，运行「节点自检」。'
-const autoUpgradeScope = '仅定时扫描成功的节点会自动升级旧版采集器。'
+const afterDeploy = '定时扫描默认开启；扫描失败时会自动运行一次节点自检排查原因。'
+const autoUpgradeScope = '定时扫描返回的采集器版本低于当前服务端目标时，会自动升级旧版采集器。'
 const remoteDisabled = (e) => e?.error === 'REMOTE_DISABLED' || e?.permissions?.remote === 'disabled'
 const validAgentUid = uid => Number.isInteger(uid) && uid >= 0 && uid < 4294967295
 const workerPath = '/opt/komari/patchkit-agent'
@@ -195,6 +195,9 @@ const ICONS = {
   shield: [['path', { d: 'M12 2 3.5 5v6q0 7 8.5 11 8.5-4 8.5-11V5ZM12 7v5M12 16v.1' }]],
   spinner: [['path', { d: 'M21 12a9 9 0 1 1-6.2-8.56' }]],
   restart: [['path', { d: 'M21 4v6h-6M21 10a9 9 0 1 0 2 5.6' }]],
+  version: [['circle', { cx: '10', cy: '10', r: '7' }], ['path', { d: 'm15 15 6 6M7 10l2 2 4-4' }]],
+  install: [['path', { d: 'M12 3v12M7 10l5 5 5-5M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4' }]],
+  upgrade: [['path', { d: 'm5 10 7-7 7 7M12 3v13M4 20h16' }]],
 }
 
 function svgIcon(name, cls = '') {
@@ -248,6 +251,11 @@ function button(label, handler, cls = '', disabled = false) {
   b.type = 'button'
   b.disabled = disabled
   b.onclick = handler
+  return b
+}
+function iconButton(label, icon, handler, cls = '', disabled = false) {
+  const b = button(label, handler, cls, disabled)
+  b.prepend(svgIcon(icon))
   return b
 }
 function nodeById(uuid) {
@@ -372,11 +380,8 @@ function updateSelection() {
   $('toolbar').classList.toggle('has-selection', count > 0 && !posting)
   $('selection').textContent = posting ? '正在提交…' : count ? '已选 ' + count + ' 台' : '请先勾选节点'
   $('clear').hidden = !count || posting
-  for (const id of ['scan', 'doctor', 'schedule', 'version']) $(id).disabled = !count || posting || !csrf
+  for (const id of ['scan', 'doctor', 'schedule']) $(id).disabled = !count || posting || !csrf
   const chosen = visible.filter((n) => selected.has(n.uuid))
-  const unavailable = posting || !csrf || !workerUpgradeAvailable
-  $('deploy').disabled = unavailable || !chosen.some(installable)
-  $('upgrade').disabled = unavailable || !chosen.some(filters.outdated)
   $('all').disabled = !visible.length || posting || !csrf
   const checked = chosen.length
   $('all').checked = checked > 0 && checked === visible.length
@@ -817,12 +822,12 @@ function showDeployment(action, chosen = inventory.filter((n) => selected.has(n.
         'notice warn',
         el('span', 'noticeIcon', svgIcon('alert')),
         upgrading
-          ? '只升级旧版本。升级仅校验并原子替换采集器，不自动执行自检；升级后请运行「节点自检」。'
+          ? '只升级旧版本。升级仅校验并原子替换采集器；升级后自动纳入定时扫描，扫描失败时会自动运行一次节点自检排查原因。'
           : '仅安装采集器；节点已是目标版本时会直接跳过下载。已有旧版本时，请先检测版本并使用「升级采集器」。'
       ),
       el('p', 'meta deployLead', upgrading
         ? '升级不会修改 Komari Agent 或系统软件包。'
-        : '查询更新需要节点提供系统 D-Bus 和 PackageKit 服务。安装后请运行「节点自检」。'),
+        : '查询更新需要节点提供系统 D-Bus 和 PackageKit 服务。安装后自动加入定时扫描，扫描失败时会自动运行一次节点自检排查原因。'),
       ...(skipped ? [el('p', 'notice blue', '已排除 ' + skipped + ' 台' +
         (upgrading ? '未标记为待升级的节点。' : '已知版本与目标不同的节点。'))] : []),
       el('h3', 'deployTitle', '目标节点 · ' + targets.length + ' 台'),
@@ -858,7 +863,7 @@ function showSchedule() {
   drawer(
     '定时扫描',
     [
-      el('p', 'deployLead', '仅修改以下 ' + nodes.length + ' 台节点。每 ' + policy.intervalHours + ' 小时检查一次' + delay + '。'),
+      el('p', 'deployLead', '定时扫描默认开启：已确认采集器版本的节点会自动加入，无需手动启用。仅修改以下 ' + nodes.length + ' 台节点。每 ' + policy.intervalHours + ' 小时检查一次' + delay + '。停用后保持关闭，可在此重新启用。'),
       ...(autoUpgrade ? [el('p', 'notice warn', '已开启采集器自动升级。' + autoUpgradeScope)] : []),
       list,
     ],
@@ -1096,7 +1101,7 @@ function restartServices(report, historical = false) {
 function events(entries, history) {
   const list = el('div', 'events')
   for (const e of entries) {
-    const source = e.source === 'manual' ? '手动' : e.action === 'upgrade' ? '自动' : '定时'
+    const source = e.source === 'manual' ? '手动' : e.source === 'auto' ? '自动检查' : e.action === 'upgrade' ? '自动' : '定时'
     const name = history
       ? source + (aptNames[e.operation] || actionNames[e.action])
       : nodeById(e.uuid)?.name || e.uuid
@@ -1153,7 +1158,7 @@ function showBatch() {
   $('body').dataset.run = batch.id
 }
 function capabilities(d) {
-  if (!d) return el('p', 'meta', '暂无成功自检记录。请在节点清单中勾选节点并执行自检。')
+  if (!d) return el('p', 'meta', '暂无成功自检记录。扫描失败后会自动运行一次节点自检排查原因，也可手动执行自检。')
   const grid = el('div', 'capGrid')
   const labels = {
     query: '查询更新',
@@ -1203,6 +1208,13 @@ function restartBadge(value) {
   if (!entry) return el('span', 'meta', '未知')
   return el('span', entry[0], entry[1])
 }
+function classificationBasis(evidence) {
+  if (evidence === 'packagekit.info.unmarked') return '后端未标记'
+  const prefix = 'packagekit.info.'
+  const value = typeof evidence === 'string' && evidence.startsWith(prefix)
+    ? evidence.slice(prefix.length) : 'unknown'
+  return 'PackageKit InfoEnum: ' + value
+}
 function packageTable(rows) {
   const labels = ['软件包 / 架构', '已安装版本', '候选版本', '分类依据', '更新后重启建议']
   const body = el('tbody', '')
@@ -1221,10 +1233,8 @@ function packageTable(rows) {
       cell(...(p.installed.length ? p.installed : ['未知']).map((v) => verChip(v, 'verChip'))),
       cell(verChip(p.candidate, 'verChip candidate')),
       cell(
-        marked
-          ? el('span', 'miniTag purple', svgIcon('shield'), '安全更新')
-          : el('span', 'miniTag', '未知'),
-        meta(marked ? 'InfoEnum.SECURITY' : '后端未标记')
+        ...(marked ? [el('span', 'miniTag purple', svgIcon('shield'), '安全更新')] : []),
+        meta(classificationBasis(p.evidence))
       ),
       cell(restartBadge(p.restart))
     )
@@ -1245,10 +1255,38 @@ function showNode(n, preferred) {
   const tabs = el('div', 'line tabs')
   tabs.setAttribute('role', 'tablist')
   const area = el('div', '')
+  const locked = posting || !csrf
+  const versionButton = iconButton(
+    '检测版本', 'version', () => submit('version', { nodes: [n.uuid] }), '', locked
+  )
+  versionButton.title = '读取本节点的采集器版本'
+  const installButton = iconButton(
+    '安装采集器', 'install', () => showDeployment('deploy', [n]), 'deployBtn',
+    locked || !workerUpgradeAvailable || !installable(n)
+  )
+  installButton.title = !workerUpgradeAvailable
+    ? (workerDownloadUrl ? errors.DEPLOY_UNAVAILABLE : errors.DEPLOY_INVALID_PREFIX)
+    : installable(n)
+      ? '确认后由 Agent 自动下载并安装本节点的采集器，支持同版本重装'
+      : '仅首次安装或同版本重装可用；待升级节点请使用升级采集器，高于目标版本不降级'
+  installButton.setAttribute('aria-haspopup', 'dialog')
+  installButton.setAttribute('aria-controls', 'drawer')
+  const upgradeButton = iconButton(
+    '升级采集器', 'upgrade', () => showDeployment('upgrade', [n]), 'deployBtn',
+    locked || !workerUpgradeAvailable || !filters.outdated(n)
+  )
+  upgradeButton.title = !workerUpgradeAvailable
+    ? (workerDownloadUrl ? errors.DEPLOY_UNAVAILABLE : errors.DEPLOY_INVALID_PREFIX)
+    : filters.outdated(n)
+      ? '只升级待升级节点。版本未知时请先检测版本。'
+      : '仅待升级节点可升级；版本未知时请先检测版本'
+  upgradeButton.setAttribute('aria-haspopup', 'dialog')
+  upgradeButton.setAttribute('aria-controls', 'drawer')
+  const workerActions = el('div', 'line nodeWorkerActions', versionButton, installButton, upgradeButton)
   const status = el(
     'div',
     'nodeSummary',
-    el('div', 'meta nodeMetaLine', n.uuid + (n.scheduled ? ' · 下次扫描 ' + date(n.next_at) : ' · 未启用定时扫描')),
+    el('div', 'meta nodeMetaLine', n.uuid + (n.scheduled ? ' · 下次扫描 ' + date(n.next_at) : ' · 未加入定时扫描')),
     el(
       'div',
       'line',
@@ -1274,11 +1312,11 @@ function showNode(n, preferred) {
         'div',
         'notice good',
         el('span', 'noticeIcon', svgIcon('checkCircle')),
-        el('span', '', '采集器已安装。请在节点清单中勾选本节点并运行「节点自检」。')
+        el('span', '', '采集器已安装并自动加入定时扫描；扫描失败时会自动运行一次节点自检排查原因。')
       )
     )
   }
-  drawer(n.name, [status, tabs, area], {
+  drawer(n.name, [status, workerActions, tabs, area], {
     subtitle: [onlineText(n.online), n.group].filter(Boolean).join(' · '),
   })
   openedNode = n
@@ -1446,9 +1484,6 @@ $('clear').onclick = () => {
 }
 $('scan').onclick = () => submit('scan')
 $('doctor').onclick = () => submit('doctor')
-$('version').onclick = () => submit('version')
-$('deploy').onclick = () => showDeployment('deploy')
-$('upgrade').onclick = () => showDeployment('upgrade')
 $('schedule').onclick = showSchedule
 $('results').onclick = showBatch
 $('dismiss').onclick = () => {

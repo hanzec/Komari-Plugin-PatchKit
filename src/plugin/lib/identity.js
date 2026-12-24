@@ -65,12 +65,16 @@ function protection() {
     const h = req.headers
     // Komari exposes HTTP headers, but Go keeps Request.Host separately.
     // Never use a caller-supplied X-Forwarded-Host as an origin allowlist.
+    // With no configured admin origin, the browser's Origin is the site URL;
+    // a present Fetch Metadata value must still be same-origin and a Referer,
+    // when sent, must belong to the same origin.
     const site = h['sec-fetch-site']
+    const siteOrigin = origin || h.origin
     if (
       typeof h.origin !== 'string' ||
       !/^https?:\/\/[a-z0-9.\[\]:-]+$/i.test(h.origin) ||
       (site && site !== 'same-origin') ||
-      (origin ? h.origin !== origin : site !== 'same-origin') ||
+      h.origin !== siteOrigin ||
       (h.referer && (typeof h.referer !== 'string' || !h.referer.startsWith(h.origin + '/')))
     ) {
       fail(403, 'CSRF')

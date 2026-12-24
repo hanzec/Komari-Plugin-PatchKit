@@ -21,9 +21,9 @@ class NormalizationTests(unittest.TestCase):
     def test_exact_identity_architecture_and_multiple_installed_versions(self):
         key = "kernel;2:6.2-3.el9;x86_64;updates"
         rows = candidates([
-            (key, False), (key, True), (key, False),
-            (key.replace("updates", "another"), False),
-            (key.replace("x86_64", "aarch64"), False),
+            (key, "normal"), (key, "security"), (key, "normal"),
+            (key.replace("updates", "another"), "bugfix"),
+            (key.replace("x86_64", "aarch64"), "unknown"),
         ])
         installed = [("kernel", "x86_64", v) for v in ("5.9", "5.10", "5.10")]
         data = inventory(rows, installed, {key: "security-system"}, False)
@@ -32,6 +32,7 @@ class NormalizationTests(unittest.TestCase):
         self.assertEqual(rows[0]["candidate"], "2:6.2-3.el9")
         self.assertEqual(rows[0]["classification"], "security")
         self.assertEqual(rows[0]["evidence"], "packagekit.info.security")
+        self.assertEqual(rows[1]["evidence"], "packagekit.info.bugfix")
         self.assertEqual(rows[0]["restart"], "security-system")
         self.assertIsNone(data["reboot_required"])
         self.assertIsNone(data["metadata_refreshed_at"])
@@ -42,10 +43,11 @@ class NormalizationTests(unittest.TestCase):
     def test_bad_or_sensitive_id_is_not_echoed(self):
         for key in (None, "", "pkg;3;;", "x;2;arch;https://u:secret@host", "x;2;arch;repo\n"):
             with self.subTest(key=key), self.assertRaisesRegex(Failure, "^PACKAGE_INVALID$"):
-                candidates([(key, False)])
+                candidates([(key, "unknown")])
 
     def test_truncation_limits_full_frame_and_keeps_counts(self):
-        rows = candidates((f"test-{i};1:3.0~rc;i386;deb/main", i % 2 == 0) for i in range(2000))
+        rows = candidates((f"test-{i};1:3.0~rc;i386;deb/main",
+                           "security" if i % 2 == 0 else "normal") for i in range(2000))
         data = inventory(rows, [], {}, True)
         wire = encode(result("scan", "apt", **data))
         self.assertLessEqual(len(wire), MAX_BYTES)

@@ -47,12 +47,24 @@ export interface Counts {
 
 export type RestartHint = 'none' | 'application' | 'session' | 'system' | 'security-session' | 'security-system' | null
 
+export type ClassificationEvidence =
+  | 'packagekit.info.security'
+  | 'packagekit.info.important'
+  | 'packagekit.info.critical'
+  | 'packagekit.info.bugfix'
+  | 'packagekit.info.enhancement'
+  | 'packagekit.info.normal'
+  | 'packagekit.info.low'
+  | 'packagekit.info.unknown'
+  | 'packagekit.info.unmarked'
+
 // PATCHKIT/2 on the wire. PackageRow below is the expanded HTTP and storage form.
 export interface CompactPackage {
   id: string
   installed: string[]
   security: boolean
   restart: RestartHint
+  evidence?: ClassificationEvidence
 }
 
 export type PackageRow = {
@@ -64,7 +76,7 @@ export type PackageRow = {
   restart?: RestartHint
 } & (
   | { classification: 'security'; evidence: 'packagekit.info.security' }
-  | { classification: 'unknown'; evidence: 'packagekit.info.unmarked' }
+  | { classification: 'unknown'; evidence: Exclude<ClassificationEvidence, 'packagekit.info.security'> }
 )
 
 interface SnapshotSummary {
@@ -128,7 +140,7 @@ export interface ServiceRestartReport {
 export interface RunEntry {
   uuid: string
   run_id: string
-  source: 'manual' | 'schedule'
+  source: 'manual' | 'schedule' | 'auto'
   action: Action
   status: RunStatus
   error: string | null

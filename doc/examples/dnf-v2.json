@@ -1,6 +1,6 @@
 {
   "schema": 2,
-  "collector_version": "0.1.2",
+  "collector_version": "0.1.10",
   "action": "scan",
   "status": "ok",
   "backend": "dnf",
@@ -22,7 +22,8 @@
         "1:5.14.0-2.el9"
       ],
       "security": false,
-      "restart": "system"
+      "restart": "system",
+      "evidence": "packagekit.info.normal"
     }
   ],
   "error": null

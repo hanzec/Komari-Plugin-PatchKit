@@ -54,8 +54,8 @@ void expect_example(const std::string& name, const std::string& wire) {
 TEST(ProtocolExampleTest, AptScan) {
     Inventory inventory;
     const std::string id = "demo-lib;1.2.4;amd64;example-security";
-    inventory.candidate(id, true);
-    inventory.candidate("demo-common;2:1.0~rc2-1;all;example-updates", false);
+    inventory.candidate(id, "security");
+    inventory.candidate("demo-common;2:1.0~rc2-1;all;example-updates", "normal");
     inventory.installed("demo-lib", "amd64", "1.2.3");
     inventory.restart(id, "session");
     expect_example("apt", frame("scan", "apt", inventory.finish(false)));
@@ -64,7 +64,7 @@ TEST(ProtocolExampleTest, AptScan) {
 TEST(ProtocolExampleTest, DnfScan) {
     Inventory inventory;
     const std::string id = "kernel-core;1:5.14.0-3.el9;x86_64;baseos";
-    inventory.candidate(id, false);
+    inventory.candidate(id, "normal");
     inventory.installed("kernel-core", "x86_64", "1:5.14.0-1.el9");
     inventory.installed("kernel-core", "x86_64", "1:5.14.0-2.el9");
     inventory.restart(id, "system");
@@ -87,11 +87,11 @@ TEST(ProtocolExampleTest, BusUnavailable) {
 TEST(InventoryTest, UsesFullIdForSecurityAndRestartButNameAndArchitectureForVersions) {
     Inventory inventory;
     const std::string id = "kernel;2:6.2-3.el9;x86_64;updates";
-    inventory.candidate(id, false);
-    inventory.candidate(id, true);
-    inventory.candidate(id, false);
-    inventory.candidate("kernel;2:6.2-3.el9;x86_64;another", false);
-    inventory.candidate("kernel;2:6.2-3.el9;aarch64;updates", false);
+    inventory.candidate(id, "normal");
+    inventory.candidate(id, "security");
+    inventory.candidate(id, "normal");
+    inventory.candidate("kernel;2:6.2-3.el9;x86_64;another", "bugfix");
+    inventory.candidate("kernel;2:6.2-3.el9;aarch64;updates", "enhancement");
     ASSERT_EQ(inventory.rows().size(), 3u);
     for (auto version : {"5.9", "5.10", "5.9", "invalid\n", ""}) {
         inventory.installed("kernel", "x86_64", version);
@@ -110,34 +110,101 @@ TEST(InventoryTest, UsesFullIdForSecurityAndRestartButNameAndArchitectureForVers
     ASSERT_EQ(rows.size(), 3u);
     EXPECT_EQ(rows.at(0), (json{
         {"id", id}, {"installed", {"5.9", "5.10"}}, {"security", true}, {"restart", "security-system"},
+        {"evidence", "packagekit.info.security"},
     }));
     EXPECT_EQ(rows.at(1).at("installed"), rows.at(0).at("installed"));
     EXPECT_TRUE(rows.at(1).at("restart").is_null());
+    EXPECT_EQ(rows.at(1).at("evidence"), "packagekit.info.bugfix");
     EXPECT_EQ(rows.at(2), (json{
         {"id", "kernel;2:6.2-3.el9;aarch64;updates"}, {"installed", json::array()},
-        {"security", false}, {"restart", nullptr},
+        {"security", false}, {"restart", nullptr}, {"evidence", "packagekit.info.enhancement"},
     }));
 }
 
 TEST(InventoryTest, FinishClearsAllStateBeforeReusingAnId) {
     Inventory inventory;
     const std::string id = "app;2;amd64;";
-    inventory.candidate(id, true);
+    inventory.candidate(id, "security");
     inventory.installed("app", "amd64", "1");
     inventory.restart(id, "system");
     inventory.finish(true);
     EXPECT_TRUE(inventory.rows().empty());
-    inventory.candidate(id, false);
+    inventory.candidate(id, "normal");
     Inventory fresh;
-    fresh.candidate(id, false);
+    fresh.candidate(id, "normal");
     EXPECT_EQ(inventory.finish(false), fresh.finish(false));
+}
+
+TEST(InventoryTest, ReportsActualInfoEnumAsEvidence) {
+    struct Case {
+        const char* info;
+        const char* evidence;
+        bool security;
+    };
+    const Case cases[] = {
+        {"security", "packagekit.info.security", true},
+        {"important", "packagekit.info.important", false},
+        {"critical", "packagekit.info.critical", false},
+        {"bugfix", "packagekit.info.bugfix", false},
+        {"enhancement", "packagekit.info.enhancement", false},
+        {"normal", "packagekit.info.normal", false},
+        {"low", "packagekit.info.low", false},
+        {"unknown", "packagekit.info.unknown", false},
+        {"", "packagekit.info.unknown", false},
+        {"unmarked", "packagekit.info.unknown", false},
+        {"installed", "packagekit.info.unknown", false},
+        {"Security", "packagekit.info.unknown", false},
+        {"normal;extra", "packagekit.info.unknown", false},
+        {"normal ", "packagekit.info.unknown", false},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.info);
+        Inventory inventory;
+        inventory.candidate("pkg;1;amd64;repo", c.info);
+        ASSERT_EQ(inventory.rows().size(), 1u);
+        EXPECT_STREQ(inventory.rows().at(0).evidence, c.evidence);
+        const auto row = inventory.finish(false).at("packages").at(0);
+        EXPECT_EQ(row.at("security"), c.security);
+        EXPECT_EQ(row.at("evidence"), c.evidence);
+    }
+}
+
+TEST(InventoryTest, DuplicateIdsKeepSecurityEvidenceStickyAndPreserveOtherFirstEvidence) {
+    Inventory inventory;
+    inventory.candidate("merge;1;amd64;repo", "unknown");
+    inventory.candidate("merge;1;amd64;repo", "security");
+    inventory.candidate("merge;1;amd64;repo", "bugfix");
+    inventory.candidate("first;1;amd64;repo", "bugfix");
+    inventory.candidate("first;1;amd64;repo", "normal");
+    inventory.candidate("first;1;amd64;repo", "security");
+    inventory.candidate("stay;1;amd64;repo", "security");
+    inventory.candidate("stay;1;amd64;repo", "important");
+    inventory.candidate("plain;1;amd64;repo", "normal");
+    inventory.candidate("plain;1;amd64;repo", "bugfix");
+
+    const auto data = inventory.finish(false);
+    EXPECT_EQ(data.at("counts"), (json{{"updates", 4}, {"security_marked", 3}, {"unclassified", 1}}));
+    const auto& rows = data.at("packages");
+    ASSERT_EQ(rows.size(), 4u);
+    EXPECT_EQ(rows.at(0), (json{{"id", "merge;1;amd64;repo"}, {"installed", json::array()},
+                                {"security", true}, {"restart", nullptr},
+                                {"evidence", "packagekit.info.security"}}));
+    EXPECT_EQ(rows.at(1), (json{{"id", "first;1;amd64;repo"}, {"installed", json::array()},
+                                {"security", true}, {"restart", nullptr},
+                                {"evidence", "packagekit.info.security"}}));
+    EXPECT_EQ(rows.at(2), (json{{"id", "stay;1;amd64;repo"}, {"installed", json::array()},
+                                {"security", true}, {"restart", nullptr},
+                                {"evidence", "packagekit.info.security"}}));
+    EXPECT_EQ(rows.at(3), (json{{"id", "plain;1;amd64;repo"}, {"installed", json::array()},
+                                {"security", false}, {"restart", nullptr},
+                                {"evidence", "packagekit.info.normal"}}));
 }
 
 TEST(InventoryTest, PreservesSupportedRestartHints) {
     for (const auto* hint : {"none", "application", "session", "system", "security-session", "security-system"}) {
         SCOPED_TRACE(hint);
         Inventory inventory;
-        inventory.candidate("pkg;1;arch;", false);
+        inventory.candidate("pkg;1;arch;", "normal");
         inventory.restart("pkg;1;arch;", hint);
         const auto result = inventory.finish(false);
         EXPECT_EQ(result.at("packages").at(0).at("restart"), hint);
@@ -155,17 +222,17 @@ TEST(InventoryTest, RejectsMalformedIdsWithoutKeepingPartialRows) {
     };
     for (const auto& id : invalid) {
         SCOPED_TRACE(id);
-        expect_failure("PACKAGE_INVALID", [&] { inventory.candidate(id, false); });
+        expect_failure("PACKAGE_INVALID", [&] { inventory.candidate(id, "normal"); });
     }
     EXPECT_TRUE(inventory.rows().empty());
 }
 
 TEST(InventoryTest, AcceptsVersionPunctuationEmptyRepositoriesAndMaximumFieldLengths) {
     Inventory inventory;
-    inventory.candidate("libc++;1:3.0~rc1^1%2;i386;deb/main", false);
-    inventory.candidate("pkg;1;arch;", false);
+    inventory.candidate("libc++;1:3.0~rc1^1%2;i386;deb/main", "normal");
+    inventory.candidate("pkg;1;arch;", "normal");
     const std::string field(512, 'x');
-    inventory.candidate(field + ";" + field + ";" + field + ";" + field, false);
+    inventory.candidate(field + ";" + field + ";" + field + ";" + field, "normal");
     EXPECT_EQ(inventory.rows().size(), 3u);
 }
 
@@ -285,7 +352,8 @@ TEST(ProtocolTest, RejectsOversizedEnvelopesEvenWithoutPackageRows) {
 TEST(ProtocolTest, TruncationPreservesTotalsRebootEvidenceAndWholeRowsInOrder) {
     Inventory inventory;
     for (int i = 0; i < 2000; ++i) {
-        inventory.candidate("test-" + std::to_string(i) + ";1:3.0~rc;i386;deb/main", i % 2 == 0);
+        inventory.candidate("test-" + std::to_string(i) + ";1:3.0~rc;i386;deb/main",
+                            i % 2 == 0 ? "security" : "normal");
     }
     const auto scan = inventory.finish(true);
     const auto full = frame("scan", "apt", scan);
@@ -329,7 +397,7 @@ class OutputLimitTest : public testing::TestWithParam<std::size_t> {};
 TEST_P(OutputLimitTest, AcceptsExactWireBudgetAndDropsEntireRowOneByteOver) {
     const auto limit_kib = GetParam();
     Inventory inventory;
-    inventory.candidate("app;2;amd64;", true);
+    inventory.candidate("app;2;amd64;", "security");
     inventory.installed("app", "amd64", "1");
     auto scan = inventory.finish(false);
     auto& versions = scan.at("packages").at(0).at("installed");
@@ -361,7 +429,8 @@ TEST_P(OutputLimitTest, AcceptsExactWireBudgetAndDropsEntireRowOneByteOver) {
         versions.at(0) = "1";
         scan.at("counts") = {{"updates", 2}, {"security_marked", 1}, {"unclassified", 1}};
         scan.at("packages").push_back({{"id", "other;2;amd64;"}, {"installed", json::array()},
-                                       {"security", false}, {"restart", nullptr}});
+                                       {"security", false}, {"restart", nullptr},
+                                       {"evidence", "packagekit.info.normal"}});
         const auto partial = decode(encode(), limit_kib);
         EXPECT_EQ(partial.at("truncated"), true);
         EXPECT_EQ(partial.at("counts"), scan.at("counts"));

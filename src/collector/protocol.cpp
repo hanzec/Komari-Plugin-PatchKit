@@ -55,6 +55,29 @@ std::string timestamp() {
     return buffer;
 }
 
+constexpr struct {
+    std::string_view info;
+    const char* evidence;
+} info_evidence[] = {
+    {"security", "packagekit.info.security"},
+    {"important", "packagekit.info.important"},
+    {"critical", "packagekit.info.critical"},
+    {"bugfix", "packagekit.info.bugfix"},
+    {"enhancement", "packagekit.info.enhancement"},
+    {"normal", "packagekit.info.normal"},
+    {"low", "packagekit.info.low"},
+    {"unknown", "packagekit.info.unknown"},
+};
+
+// Unknown or unsupported InfoEnum strings fall back to the stable unknown
+// evidence value; only the exact "security" value marks a security update.
+const char* evidence_for_info(std::string_view info) {
+    for (const auto& entry : info_evidence) {
+        if (info == entry.info) return entry.evidence;
+    }
+    return "packagekit.info.unknown";
+}
+
 std::string encode(const std::string& action, const std::string& backend, json payload,
                    const Failure* failure, std::size_t limit_kib) {
     if (!valid_output_kib(limit_kib)) throw Failure(error_code::invalid_action);
@@ -131,19 +154,24 @@ bool valid_package(std::string_view name) {
            });
 }
 
-void Inventory::candidate(const std::string& id, bool security) {
+void Inventory::candidate(const std::string& id, std::string_view info) {
     std::string_view remaining(id);
     const auto name = take_field(remaining);
     take_field(remaining); // Validate the version, which remains in the full ID.
     const auto arch = take_field(remaining);
     if (!valid_field(remaining, true)) throw Failure(error_code::package_invalid);
 
-    // Only identical full IDs are duplicates. Security evidence is sticky.
+    // Only identical full IDs are duplicates. Security evidence is sticky; a
+    // later security result replaces earlier unknown/non-security evidence.
+    const bool security = info == "security";
+    const char* evidence = evidence_for_info(info);
     const auto [entry, inserted] = index_.emplace(id, rows_.size());
     if (inserted) {
-        rows_.push_back({id, name, arch, security, std::nullopt});
+        rows_.push_back({id, name, arch, security, evidence, std::nullopt});
     } else if (security) {
-        rows_.at(entry->second).security = true;
+        auto& row = rows_.at(entry->second);
+        row.security = true;
+        row.evidence = evidence;
     }
 }
 
@@ -175,6 +203,7 @@ json Inventory::finish(bool reboot_flag) {
             {"installed", versions == versions_.end() ? json::array() : json(versions->second)},
             {"security", row.security},
             {"restart", row.restart ? json(*row.restart) : json(nullptr)},
+            {"evidence", row.evidence},
         });
         if (row.security) ++marked;
     }

@@ -119,20 +119,6 @@
           <button type="button" id="outdated" aria-pressed="false" aria-controls="nodes" disabled>待升级 —</button>
           <span class="meta" id="autoUpgrade"></span>
         </div>
-        <div class="actionGroup push">
-          <button type="button" id="version" title="读取所选节点的采集器版本" disabled>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6M7 10l2 2 4-4"/></svg>
-            检测版本
-          </button>
-          <button type="button" id="deploy" class="deployBtn" title="确认后由 Agent 自动下载并安装采集器，支持同版本重装" aria-haspopup="dialog" aria-controls="drawer" disabled>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12M7 10l5 5 5-5M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4"/></svg>
-            安装采集器
-          </button>
-          <button type="button" id="upgrade" class="deployBtn" title="只升级已选的待升级节点。版本未知时请先检测版本。" aria-haspopup="dialog" aria-controls="drawer" disabled>
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 10 7-7 7 7M12 3v13M4 20h16"/></svg>
-            升级采集器
-          </button>
-        </div>
         <p class="meta" id="workerHint" hidden></p>
       </div>
       <div class="line filters">

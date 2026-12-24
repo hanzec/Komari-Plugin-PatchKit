@@ -1,6 +1,6 @@
 # PatchKit v1 内部接口
 
-本文描述 v0.1.9。此版本由插件通过 Agent 短命令把采集器下载到 `/opt/komari/patchkit-agent`，维护 hooks 和运行数据位于 `/opt/komari/patchkit/`；支持 APT 与 DNF 软件包维护。部署失败时回包附带的有界日志保存为条目 `deployment_log`。
+本文描述 v0.1.10。此版本由插件通过 Agent 短命令把采集器下载到 `/opt/komari/patchkit-agent`，维护 hooks 和运行数据位于 `/opt/komari/patchkit/`；支持 APT 与 DNF 软件包维护。部署失败时回包附带的有界日志保存为条目 `deployment_log`。
 
 同源前缀为 `/api/patchkit/v1`。所有请求都要求 Komari 用户会话、admin 角色、用户 UUID 和实时节点范围。1.7.0 用户管理员拥有全局节点权限。访客返回 401，非管理员、Agent、API Key 或越界访问返回 403。服务端仅从当前清单投影 UUID、名称、分组及在线状态，已被移除的节点不会出现在接口中。
 
@@ -17,9 +17,9 @@
 | GET | `/runs/:id` | 返回 `run_id`、范围内的 `entries`，含动作、来源、任务 ID、时间、状态、错误码及失败部署的 `deployment_log` |
 | POST | `/maintenance` | 单节点操作，见[软件包维护任务进度查询](#软件包维护任务进度查询)。HTTP 202 返回 `run_id` |
 | GET | `/nodes/:uuid/logs` | 必填 `run_id`，返回 `{run_id,events,truncated}`，仅支持该节点的维护批次 |
-| POST | `/schedule` | `{"nodes":["<uuid>"],"enabled":true}` 启用，false 停用，返回 `{"ok":true}`，只影响指定节点 |
+| POST | `/schedule` | `{"nodes":["<uuid>"],"enabled":true}` 启用，false 停用，返回 `{"ok":true}`，只影响指定节点。定时扫描默认开启；已确认采集器版本的节点自动加入，`enabled:false` 作为显式停用持久保存 |
 
-POST 必须使用 `application/json`，头 `X-PatchKit-CSRF` 使用当前用户从 /nodes 获得的令牌。令牌有效期一小时，重载后失效。校验浏览器 Origin 和 Fetch Metadata，核对可用的 Referer。每次接收 1–100 个不重复的规范小写 UUID（维护接口限 1 个），宿主限制请求体 8192 字节。错误以 `{"error":"CODE"}` 返回，宿主提前拒绝的请求可能使用其他格式。没有 plans、apply 等路由。
+POST 必须使用 `application/json`，头 `X-PatchKit-CSRF` 使用当前用户从 /nodes 获得的令牌。令牌有效期一小时，重载后失效。校验浏览器 Origin 和 Fetch Metadata，核对可用的 Referer；管理后台来源留空时自动以请求 Origin 作为站点 URL（显式配置后严格匹配该来源），存在 `Sec-Fetch-Site` 时仍要求 `same-origin`。每次接收 1–100 个不重复的规范小写 UUID（维护接口限 1 个），宿主限制请求体 8192 字节。错误以 `{"error":"CODE"}` 返回，宿主提前拒绝的请求可能使用其他格式。没有 plans、apply 等路由。
 
 ## 执行权限检测
 
@@ -120,7 +120,7 @@ APT 助手从状态文件描述符提取阶段/进度，DNF 助手按阶段发�
 
 ## 安装采集器
 
-管理员在补丁管理页勾选节点、点击「安装采集器」并核对目标，再点「确认安装」后，前端提交 `POST /api/patchkit/v1/deployments`。安装和升级接口拒绝查询参数，请求体只能包含节点列表和布尔值 `confirmed: true`。浏览器不能提交版本、下载地址、SHA-256、安装路径、命令或 `action`。安装只允许首次部署或同版本重装；已有采集器时须走升级流程。
+管理员在补丁管理页点开节点行，在详情中的采集器操作里点击「安装采集器」并核对目标，再点「确认安装」后，前端提交 `POST /api/patchkit/v1/deployments`。安装和升级接口拒绝查询参数，请求体只能包含节点列表和布尔值 `confirmed: true`。浏览器不能提交版本、下载地址、SHA-256、安装路径、命令或 `action`。安装只允许首次部署或同版本重装；已有采集器时须走升级流程。
 
 插件从 Komari 原生设置读取 `workerDownloadPrefix`，留空使用本项目 GitHub Releases。服务端校验并去掉前缀末尾斜杠，追加 `/v{版本号}/patchkit-linux-amd64`，通过 `GET /nodes` 顶层的 `workerDownloadUrl` 返回完整地址。前缀无效时此字段为 `null`，安装请求返回 HTTP 503 和 `DEPLOY_INVALID_PREFIX`，不影响自检和扫描。格式及示例见[配置下载镜像](deployment.md#配置下载镜像)。
 
@@ -141,18 +141,18 @@ musl 全静态构建会将配套采集器的 SHA-256 写入插件。单独编译
 
 
 
-提交成功仅表示已创建批次。通过 `GET /api/patchkit/v1/runs/:id` 查看各节点结果。安装任务成功时退出码为 0，回包为 `PATCHKIT-DEPLOY/1 OK <sha256> <UID>`，校验值须与该批次一致。安装不生成查询快照，完成后需另外发起 `doctor` 验证 PackageKit。`deploy` 是插件任务动作，与 root 维护 hook 命令 `patchkit-agent deploy` 不同；采集器的 PackageKit 查询命令为 `doctor` 和 `scan`，`status` 另用独立的 JSON 格式。
+提交成功仅表示已创建批次。通过 `GET /api/patchkit/v1/runs/:id` 查看各节点结果。安装任务成功时退出码为 0，回包为 `PATCHKIT-DEPLOY/1 OK <sha256> <UID>`，校验值须与该批次一致。安装不生成查询快照，也不会额外运行 `doctor`；安装成功后节点自动加入默认定时扫描，后续扫描失败时才自动运行一次节点自检排查原因。`deploy` 是插件任务动作，与 root 维护 hook 命令 `patchkit-agent deploy` 不同；采集器的 PackageKit 查询命令为 `doctor` 和 `scan`，`status` 另用独立的 JSON 格式。
 
 ## 版本检测与升级
 
-`workerTargetVersion` 取自当前插件配套的采集器版本。`workerUpgradeAvailable` 表示插件有配套构建摘要和有效下载前缀，无法保证镜像已上线。节点的 `worker` 包含最近确认的 `version`、检测时间 `checked_at`、相对目标的 `status` 及当前目标的自动升级暂停标记 `auto_blocked`。版本和时间允许为 `null`。版本按三段十进制数比较，状态为 `unknown`、`outdated`、`current` 或 `newer`。
+`workerTargetVersion` 取自当前插件配套的采集器版本。`workerUpgradeAvailable` 表示插件有配套构建摘要和有效下载前缀，无法保证镜像已上线。节点的 `worker` 包含最近确认的 `version`、检测时间 `checked_at`、相对目标的 `status` 及当前目标的自动升级暂停标记 `auto_blocked`。版本和时间允许为 `null`。版本按三段十进制数比较，状态为 `unknown`、`outdated`、`current` 或 `newer`。成功的定时扫描会把回包中的 `collector_version` 写入该次任务的 `worker_version` 和节点的 `worker.version`，作为当前采集器版本。
 
 - `version` 按上述路径规则选择采集器并执行 `--version`（采集器也提供 `version` 子命令并输出同一版本行），只接受退出码 0 和一行规范版本号。成功的扫描、自检、安装、升级也会更新版本记录。新插件首次读取旧数据时参考最近的成功查询。刷新列表不下发远程命令。
 - `upgrade` 只处理低于目标的已知版本。未知、已匹配、高于目标的节点分别跳过并记录 `WORKER_UNKNOWN`、`WORKER_CURRENT`、`WORKER_NEWER`。Agent 在下载前和替换前两次核对原版本，检测到变化时返回 `WORKER_CHANGED`。服务端不会向用户输入的版本发起下载。
 - 升级使用同一条短命令：已在目标版本则直接返回 `PATCHKIT-UPGRADE/1 OK <sha256> <UID>` 跳过下载，否则下载、校验、核对版本后原子替换 `/opt/komari/patchkit-agent`。不自动运行 `doctor`、不创建备份、不回滚；环境、摘要或版本检查失败返回 `PATCHKIT-UPGRADE/1 <错误码> <UID> <步骤>` 且不改动原二进制。
-- 任务和历史中的 `worker_from`、`worker_target`、`worker_version` 分别记录原版本、计划目标和此次操作确认的实际版本，无法确认时为 `null`。升级不生成查询快照；请在升级成功后单独运行「节点自检」。
-- `policy.autoUpgradeWorker` 默认关闭。只有显式开启期间提交并成功完成的定时扫描才可能触发 `source="schedule"` 的独立升级批次。节点需仍在定时列表中、在线且版本落后。手动扫描不触发升级。关闭开关或停用节点定时扫描会跳过尚未下发的自动升级，已派发的远程任务继续核对结果。
-- `nodes/<uuid>/worker.json` 单独保存最近版本状态及暂停目标。升级失败、超时或下发状态不明后，同一目标不会自动重试。后续手动升级成功或检测确认已达到或超过目标时解除暂停。版本记录独立于历史保留期。
+- 任务和历史中的 `worker_from`、`worker_target`、`worker_version` 分别记录原版本、计划目标和此次操作确认的实际版本，无法确认时为 `null`。升级不生成查询快照，也不自动运行 `doctor`；升级后继续按默认定时扫描调度，只有上次扫描失败时才自动运行一次节点自检查找原因，也可手动运行自检。
+- `policy.autoUpgradeWorker` 默认开启（配置缺省时为 true，仅显式 false 关闭）。成功的定时扫描返回 `collector_version`，服务端以该次扫描回包的实际版本为准（而不是只依赖节点上次检测的版本）；若该版本与当前服务端目标版本不同且低于目标、节点在线、仍在定时列表中且未暂停自动升级，服务端自动创建一个 `source="schedule"` 的 `upgrade` 批次。返回当前版本不触发，高于目标不降级。关闭开关或停用节点定时扫描或暂停自动升级会跳过尚未下发的自动升级，已派发的远程任务继续核对结果。
+- `nodes/<uuid>/worker.json` 单独保存最近版本状态及暂停目标。升级失败、超时或下发状态不明后，同一目标不会自动重试；可在节点详情中手动升级。后续手动升级成功或检测确认已达到或超过目标时解除暂停。版本记录独立于历史保留期。
 
 ## 任务与持久化
 
@@ -160,19 +160,21 @@ musl 全静态构建会将配套采集器的 SHA-256 写入插件。单独编译
 
 批次 ID 和扫描快照 ID 是服务端生成的 16 位十进制字符串。节点内按服务端提交顺序比较新旧。状态从 pending 进入 sending、waiting，最终状态为 success、failed、skipped、unknown 或 timeout。每次下发前保存 sending。有任务 ID 的等待项重载后继续轮询，发送中失去 ID 标为 unknown，不自动重发。数据文件以 `{version:1,data:...}` 封装，在单实例事件循环上同步写入同目录临时文件再重命名。读取损坏文件时保留带 `.corrupt-时间戳` 的副本并输出插件日志。
 
+`source` 为 `manual`（管理员发起）、`schedule`（定时扫描/自动升级）或 `auto`（扫描失败后的自动诊断自检）。当某节点最新一次扫描为 `failed` 且错误属于可诊断范围时，服务端自动创建一个 `doctor` 批次（`source="auto"`，actor 沿用失败扫描的 actor），每个失败扫描最多一次；已有更新时间更晚的 `doctor` 批次（手动或自动）后不再触发，自动自检失败不会再次自检。`START_FAILED`、`REMOTE_DISABLED`、`TIMEOUT`、`TASK_MISMATCH`、`OUTPUT_TOO_LARGE`、`DUPLICATE_RESULT`、`DISPATCH_UNKNOWN`、`WORKER_*`、`SCHEDULE_DISABLED` 等失败不触发；节点离线时在恢复在线后再创建一次。成功扫描、安装和升级不触发额外自检。
+
 ## 采集器协议
 
-采集器执行 `doctor` 或 `scan` 时，在标准输出写入协议头、一个空格、单行 UTF-8 JSON 和一个 LF，成功退出 0，失败退出非零值。协议头的版本号必须与 JSON 的 `schema` 相同。v0.1.9 插件接受以下组合。
+采集器执行 `doctor` 或 `scan` 时，在标准输出写入协议头、一个空格、单行 UTF-8 JSON 和一个 LF，成功退出 0，失败退出非零值。协议头的版本号必须与 JSON 的 `schema` 相同。v0.1.10 插件接受以下组合。
 
 | 协议头 | `schema` | `collector_version` | 包记录 |
 | --- | ---: | --- | --- |
-| `PATCHKIT/2` | 2 | `0.1.9` | 精简字段 |
+| `PATCHKIT/2` | 2 | `0.1.10` | 精简字段 |
 
 当前版本采集器只输出 `PATCHKIT/2`。旧协议回包的读取兼容由插件代码保留，但不再作为当前协议文档的一部分。
 
 ### JSON 文档与样例
 
-[JSON Schema](result.schema.json) 定义了协议头之后的 JSON 对象。下表列出当前样例，`collector_version` 为 `0.1.9`。样例为便于阅读保留了缩进。实际传输时使用单行 JSON，前面加对应的协议头和空格，结尾加 LF。
+[JSON Schema](result.schema.json) 定义了协议头之后的 JSON 对象。下表列出当前样例，`collector_version` 为 `0.1.10`。样例为便于阅读保留了缩进。实际传输时使用单行 JSON，前面加对应的协议头和空格，结尾加 LF。
 
 | 场景 | 样例 |
 | --- | --- |
@@ -185,13 +187,13 @@ musl 全静态构建会将配套采集器的 SHA-256 写入插件。单独编译
 
 ### 精简包记录
 
-`PATCHKIT/2` 只发送 `id`、`installed`、`security` 和 `restart`。插件校验完整的 `name;candidate;arch;repository` 包 ID，拆出名称、候选版本和架构。`security=true` 还原为 `security` 和 `packagekit.info.security`，`false` 还原为 `unknown` 和 `packagekit.info.unmarked`，表示后端没有给出安全标记。已安装版本数组与重启提示按原值保留。
+`PATCHKIT/2` 发送 `id`、`installed`、`security`、`restart` 和 `evidence`。插件校验完整的 `name;candidate;arch;repository` 包 ID，拆出名称、候选版本和架构。`evidence` 记录 PackageKit 对该更新返回的实际 `InfoEnum`：`packagekit.info.security`、`packagekit.info.important`、`packagekit.info.critical`、`packagekit.info.bugfix`、`packagekit.info.enhancement`、`packagekit.info.normal`、`packagekit.info.low` 或 `packagekit.info.unknown`；只有 `security` 令 `security=true` 并归类为 `security`，其余归类为 `unknown` 并保留实际 InfoEnum 作为分类依据。旧紧凑帧缺少 `evidence` 时按 `security` 布尔值还原为 `packagekit.info.security` 或旧值 `packagekit.info.unmarked`。已安装版本数组与重启提示按原值保留。
 
 插件的 JSON 快照和 HTTP 接口仍使用展开后的包字段，`schema` 记录采集器的协议版本。历史快照按展开格式校验，读取时不套用传输大小上限。管理接口前缀仍为 `/api/patchkit/v1`。
 
 ### 回包上限
 
-插件在创建批次时保存 `policy.maxOutputKiB`，默认 4096，范围 64–8192。新批次使用统一路径 `/opt/komari/patchkit-agent`。手动自检在此之前还会执行权限检测，扫描会先检测待重启服务。
+插件在创建批次时保存 `policy.maxOutputKiB`，默认 4096，范围 64–8192。新批次使用统一路径 `/opt/komari/patchkit-agent`。自检（包括扫描失败后的自动诊断自检）在此之前还会执行权限检测，扫描会先检测待重启服务。
 
 ```sh
 PATCHKIT_MAX_OUTPUT_KIB=4096 /opt/komari/patchkit-agent doctor
@@ -206,7 +208,7 @@ Komari Agent 1.7.0 默认对任务结果的 JSON-RPC 请求使用 gzip。PatchKi
 
 ### 查询与校验
 
-`doctor` 查询系统 D-Bus 上的 PackageKit 服务属性，并以当前身份执行 `GetUpdates`。`packagekit_version` 记录服务版本，静态链接的客户端版本不参与该字段。`scan` 按完整包 ID 去重，同一 ID 的任一条记录带有 `PK_INFO_ENUM_SECURITY` 时保留安全标记。已安装版本按包名和架构匹配，重启建议按完整 ID 匹配。
+`doctor` 查询系统 D-Bus 上的 PackageKit 服务属性，并以当前身份执行 `GetUpdates`。`packagekit_version` 记录服务版本，静态链接的客户端版本不参与该字段。`scan` 按完整包 ID 去重，同一 ID 的任一条记录带有 `PK_INFO_ENUM_SECURITY` 时保留安全标记；每条候选记录同时保留实际 `InfoEnum` 作为分类依据。已安装版本按包名和架构匹配，重启建议按完整 ID 匹配。
 
 全静态采集器不依赖节点的动态加载器或 GLib 共享库。`--version` 可直接运行。`doctor` 和 `scan` 仍需访问系统 D-Bus 与 PackageKit 服务。连接总线失败通常返回 `BUS_UNAVAILABLE`，无法读取 PackageKit 服务属性通常返回 `SERVICE_UNAVAILABLE`。授权失败和超时分别返回 `NOT_AUTHORIZED` 和 `TIMEOUT`。插件保留已知错误码，实际显示的文案由前端映射。
 

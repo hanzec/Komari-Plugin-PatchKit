@@ -3,7 +3,8 @@
 // PATCHKIT/1 and PATCHKIT/2. Never expose raw output or error.message to the UI.
 const {
   MIN_OUTPUT_KIB, MAX_OUTPUT_KIB, DEFAULT_OUTPUT_KIB,
-  BACKENDS, RESTART_HINTS, ERROR_CODES, COLLECTOR_VERSIONS, REMOTE_DISABLED_TEXT,
+  BACKENDS, RESTART_HINTS, CLASSIFICATION_EVIDENCE, ERROR_CODES, COLLECTOR_VERSIONS,
+  REMOTE_DISABLED_TEXT,
 } = require('./catalog')
 const BASE = ['schema', 'collector_version', 'action', 'status', 'backend', 'collected_at', 'error']
 
@@ -29,7 +30,7 @@ function atom(value) {
 }
 
 function validatePackage(pkg, seen, schema, compact) {
-  if (compact) fields(pkg, ['id', 'installed', 'security', 'restart'])
+  if (compact) fields(pkg, ['id', 'installed', 'security', 'restart'], 'evidence')
   else fields(pkg, ['id', 'name', 'arch', 'candidate', 'installed', 'classification', 'evidence'], 'restart')
   // Bound the split even if an invalid ID consists entirely of separators.
   check(typeof pkg.id === 'string' && pkg.id.length <= 4 * 512 + 3)
@@ -43,6 +44,13 @@ function validatePackage(pkg, seen, schema, compact) {
   check((schema === 1 && pkg.restart === undefined) || RESTART_HINTS.includes(pkg.restart))
   if (compact) {
     check(typeof pkg.security === 'boolean')
+    // Old compact frames omitted evidence; restore the legacy default. New
+    // frames must report an actual InfoEnum that agrees with the boolean.
+    const hasEvidence = pkg.evidence !== undefined
+    if (hasEvidence) {
+      check(CLASSIFICATION_EVIDENCE.includes(pkg.evidence))
+      check(pkg.security === (pkg.evidence === 'packagekit.info.security'))
+    }
     return {
       id: pkg.id,
       name: parts[0],
@@ -50,14 +58,17 @@ function validatePackage(pkg, seen, schema, compact) {
       installed: pkg.installed,
       candidate: parts[1],
       classification: pkg.security ? 'security' : 'unknown',
-      evidence: pkg.security ? 'packagekit.info.security' : 'packagekit.info.unmarked',
+      evidence: hasEvidence
+        ? pkg.evidence
+        : pkg.security ? 'packagekit.info.security' : 'packagekit.info.unmarked',
       restart: pkg.restart,
     }
   }
   check(parts[0] === pkg.name && parts[1] === pkg.candidate && parts[2] === pkg.arch)
+  check(CLASSIFICATION_EVIDENCE.includes(pkg.evidence))
   check(
     (pkg.classification === 'security' && pkg.evidence === 'packagekit.info.security') ||
-      (pkg.classification === 'unknown' && pkg.evidence === 'packagekit.info.unmarked')
+      (pkg.classification === 'unknown' && pkg.evidence !== 'packagekit.info.security')
   )
   return pkg
 }

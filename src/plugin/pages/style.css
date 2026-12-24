@@ -953,6 +953,12 @@ dialog::backdrop {
   font-size: 12px;
 }
 .nodeSummary .notice { margin: 0 }
+.nodeWorkerActions {
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: -2px 0 2px;
+}
+.nodeWorkerActions button { gap: 6px }
 .restartServices {
   padding: 0 12px;
   border: 1px solid var(--line);
@@ -1537,6 +1543,8 @@ dialog::backdrop {
   button, select, input[type=search], .packageInput { min-height: 42px }
   input[type=search], .packageInput { font-size: 16px }
   .drawerFoot button { flex: 1 }
+  .nodeWorkerActions { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px }
+  .nodeWorkerActions button { justify-content: center; padding-inline: 4px }
 }
 
 @media (max-width: 620px) {

@@ -46,6 +46,10 @@ function commandFor(run, e) {
 }
 
 const HOUR = 3600000
+// Fixed valid UUID used as the actor for automatically enrolled schedules.
+// Explicit schedule enable/disable calls reassign ownership to the admin.
+const AUTO_ACTOR = '00000000-0000-4000-8000-000000000000'
+const AUTO_RECONCILE_MS = 30000
 const POLL = [2000, 5000, 10000, 15000]
 const iso = (t) => (t == null ? null : new Date(t).toISOString())
 const active = (e) => ['pending', 'sending', 'waiting'].includes(e.status)
@@ -69,7 +73,7 @@ function policy(config) {
     return fallback
   }
   return {
-    autoUpgradeWorker: config.autoUpgradeWorker === true,
+    autoUpgradeWorker: config.autoUpgradeWorker === undefined ? true : config.autoUpgradeWorker === true,
     intervalHours: bounded('intervalHours', 6, 1, 168),
     jitterMinutes: bounded('jitterMinutes', 15, 0, 60),
     concurrency: bounded('concurrency', 5, 1, 5),
@@ -150,6 +154,8 @@ function engine(server, root, clock) {
   const late = new Set()
   let sequence = 0
   let schedule = db.schedules()
+  let autoDisabled = new Set(db.scheduleDisabled())
+  let lastAutoCheck = 0
   let stopped = false
   let ticking = false
   let cleanupAt = 0
@@ -326,8 +332,11 @@ function engine(server, root, clock) {
         fail(400, 'INVALID_REQUEST')
       if (!settings.workerDownloadPrefix) fail(503, 'DEPLOY_INVALID_PREFIX')
       if (!settings.workerUpgradeAvailable) fail(503, 'DEPLOY_UNAVAILABLE')
-    } else if (action !== 'scan' && !(source === 'manual' && ['doctor', 'version', 'permissions'].includes(action)))
-      fail(400, 'INVALID_REQUEST')
+    } else if (action === 'doctor') {
+      if (!['manual', 'auto'].includes(source)) fail(400, 'INVALID_REQUEST')
+    } else if (action === 'version' || action === 'permissions') {
+      if (source !== 'manual') fail(400, 'INVALID_REQUEST')
+    } else if (action !== 'scan') fail(400, 'INVALID_REQUEST')
     const created = now()
     // IDs sort by server submission, even when several requests share a millisecond.
     const id = String(Math.max(created * 1000, sequence + 1)).padStart(16, '0')
@@ -368,8 +377,6 @@ function engine(server, root, clock) {
       // Older pending or in-flight tasks keep their original command shape.
       if (action === 'doctor') run.checkPermissions = true
       if (action === 'scan') run.checkServices = true
-      if (source === 'schedule' && settings.policy.autoUpgradeWorker && settings.workerUpgradeAvailable)
-        run.autoUpgradeDigest = deployment.digest
     }
     db.save(run)
     index(run)
@@ -383,18 +390,48 @@ function engine(server, root, clock) {
     if (stopped) fail(503, 'RPC_UNAVAILABLE')
     const updated = Object.assign({}, schedule)
     for (const id of ids) {
-      if (!enabled) delete updated[id]
-      else if (!updated[id]) updated[id] = nextScan(actor, settings.policy)
+      if (!enabled) {
+        delete updated[id]
+        autoDisabled.add(id)
+      } else {
+        autoDisabled.delete(id)
+        if (!updated[id]) updated[id] = nextScan(actor, settings.policy)
+        else updated[id] = Object.assign({}, updated[id], { actor })
+      }
     }
     db.saveSchedules(updated)
+    db.saveScheduleDisabled([...autoDisabled])
     schedule = updated
     db.audit(enabled ? 'schedule_enabled' : 'schedule_disabled', { actor, nodes: ids })
   }
 
+  // Scheduled scanning is on by default: once a node has a confirmed Worker
+  // version it joins the schedule automatically unless an administrator
+  // explicitly disabled that node. Explicit opt-out survives reloads.
+  function autoSchedule(id) {
+    if (!settings || schedule[id] || autoDisabled.has(id) || worker(id).version === null) return false
+    schedule[id] = nextScan(AUTO_ACTOR, settings.policy)
+    db.saveSchedules(schedule)
+    return true
+  }
+
   async function scheduleDue() {
-    if (!Object.keys(schedule).some((id) => schedule[id].next <= now())) return
+    const dueNow = Object.keys(schedule).some((id) => schedule[id].next <= now())
+    if (!dueNow && now() - lastAutoCheck < AUTO_RECONCILE_MS) return
     const nodes = await inventory(server, true)
     if (stopped) return
+    lastAutoCheck = now()
+    let autoChanged = false
+    for (const id of nodes.keys()) {
+      if (autoSchedule(id)) autoChanged = true
+    }
+    for (const id of [...autoDisabled]) {
+      if (!nodes.has(id)) {
+        autoDisabled.delete(id)
+        autoChanged = true
+      }
+    }
+    if (autoChanged) db.saveScheduleDisabled([...autoDisabled])
     const due = Object.keys(schedule)
       .filter((id) => schedule[id].next <= now())
       .slice(0, 100)
@@ -414,12 +451,48 @@ function engine(server, root, clock) {
     for (const [actor, ids] of groupByActor(pending)) enqueue(ids, 'scan', actor, 'schedule', nodes)
   }
 
-  function autoEligible(id, actor) {
+  // When the latest scan for a node failed, run one doctor to collect the
+  // cause. A doctor newer than that scan (manual or automatic) suppresses the
+  // retry, so one failed scan produces at most one diagnostic run.
+  const scanDiagnosisSkipped = new Set([
+    'REMOTE_DISABLED', 'START_FAILED', 'WORKER_MISMATCH', 'WORKER_UNKNOWN', 'WORKER_CHANGED',
+    'TASK_MISMATCH', 'DUPLICATE_RESULT', 'DISPATCH_UNKNOWN', 'OUTPUT_TOO_LARGE',
+    'SCHEDULE_DISABLED', 'TIMEOUT', 'SERVER_TIMEOUT', 'UNKNOWN', 'OFFLINE', 'BUSY',
+  ])
+  function pendingDiagnoses() {
+    const result = []
+    for (const [id, list] of history) {
+      const scan = list.find((p) => p.run.action === 'scan')
+      if (!scan || scan.e.status !== 'failed' || !scan.e.error || scanDiagnosisSkipped.has(scan.e.error)) continue
+      const doctor = list.find((p) => p.run.action === 'doctor')
+      if (doctor && doctor.run.id > scan.run.id) continue
+      result.push({ id, actor: scan.run.actor })
+    }
+    return result
+  }
+
+  async function autoDiagnose() {
+    const candidates = pendingDiagnoses()
+    if (!candidates.length) return
+    let nodes
+    try {
+      nodes = await inventory(server, true)
+    } catch (_) {
+      return
+    }
+    if (stopped) return
+    const eligible = candidates.filter(({ id }) => nodes.get(id)?.online === true && !locks.has(id))
+    if (!eligible.length) return
+    for (const [actor, ids] of groupByActor(eligible)) enqueue(ids, 'doctor', actor, 'auto', nodes)
+  }
+
+  function autoEligible(id, actor, reported) {
     if (!settings.policy.autoUpgradeWorker || !settings.workerUpgradeAvailable) return false
     const scheduled = schedule[id]
     if (!scheduled || scheduled.actor !== actor) return false
     const state = worker(id)
-    return state.blocked !== deployment.version && workerStatus(state.version) === 'outdated'
+    const version = reported === undefined ? state.version : reported
+    return state.blocked !== deployment.version && workerStatus(version) === 'outdated'
   }
 
   async function scheduleUpgrades(completed) {
@@ -651,13 +724,15 @@ function engine(server, root, clock) {
           if (run.action === 'maintenance' && e.status === 'waiting' && !stopped)
             await sampleMaintenance(run, e, online)
           if (run.action === 'scan' && run.source === 'schedule' && e.status === 'success' &&
-            run.autoUpgradeDigest === deployment.digest && autoEligible(e.uuid, run.actor)) completed.push(pair)
+            e.worker_version && e.worker_version !== deployment.version &&
+            autoEligible(e.uuid, run.actor, e.worker_version)) completed.push(pair)
         } catch (err) {
           // Keep polling other nodes when one record or RPC fails.
           console.error('PatchKit: 节点任务状态刷新失败')
         }
       }
       await scheduleUpgrades(completed)
+      await autoDiagnose()
       await scheduleDue()
       const all = Array.from(locks.values())
       const room = settings.policy.concurrency - all.filter((x) => x.e.status !== 'pending').length
@@ -688,6 +763,7 @@ function engine(server, root, clock) {
 
   function describe(node) {
     const id = node.uuid
+    autoSchedule(id)
     const data = snapshots(id)
     const current = worker(id)
     const list = history.get(id) || []

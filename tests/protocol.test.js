@@ -26,14 +26,39 @@ function reject(value, code = 'INVALID_RESULT', exitCode = 0, action = 'scan', m
   assert.throws(() => parse(output, exitCode, action, maxOutputKiB), { message: code })
 }
 
+function evidenceOf(pkg) {
+  return pkg.evidence === undefined
+    ? (pkg.security ? 'packagekit.info.security' : 'packagekit.info.unmarked')
+    : pkg.evidence
+}
+
+// Expanded v2 rows carry the actual InfoEnum reported by the compact frame;
+// legacy fixtures may still use unmarked for an unknown update.
+function expansion(compact, expanded) {
+  return {
+    ...expanded,
+    schema: 2,
+    collector_version: compact.collector_version,
+    packages: expanded.packages.map((pkg) => {
+      const compactRow = compact.packages.find((item) => item.id === pkg.id)
+      return { ...pkg, evidence: evidenceOf(compactRow) }
+    }),
+  }
+}
+
 test('catalog is the single runtime source for protocol and deployment constants', () => {
   assert.deepEqual(catalog.COLLECTOR_VERSIONS[1], ['0.1.0', '0.1.1', '0.1.2'])
   assert.deepEqual(catalog.COLLECTOR_VERSIONS[2], [
-    '0.1.2', '0.1.3', '0.1.4', '0.1.5', '0.1.6', '0.1.7', '0.1.8', '0.1.9',
+    '0.1.2', '0.1.3', '0.1.4', '0.1.5', '0.1.6', '0.1.7', '0.1.8', '0.1.9', '0.1.10',
   ])
   assert.deepEqual(catalog.BACKENDS, ['apt', 'aptcc', 'dnf', 'dnf5'])
   assert.deepEqual(catalog.RESTART_HINTS, [
     null, 'none', 'application', 'session', 'system', 'security-session', 'security-system',
+  ])
+  assert.deepEqual(catalog.CLASSIFICATION_EVIDENCE, [
+    'packagekit.info.security', 'packagekit.info.important', 'packagekit.info.critical',
+    'packagekit.info.bugfix', 'packagekit.info.enhancement', 'packagekit.info.normal',
+    'packagekit.info.low', 'packagekit.info.unknown', 'packagekit.info.unmarked',
   ])
   assert.deepEqual(catalog.DEPLOYMENT_STEPS, [
     'PLATFORM', 'DIRECTORY', 'LOCK', 'CURRENT', 'HELPER_DOWNLOAD', 'HELPER_CHECKSUM',
@@ -67,8 +92,8 @@ test('catalog is the single runtime source for protocol and deployment constants
   assert.equal(worker.MAX_LOG_LINES, catalog.MAX_LOG_LINES)
   assert.equal(worker.MAX_LOG_LINE, catalog.MAX_LOG_LINE)
   assert.ok(Object.isFrozen(catalog))
-  for (const key of ['COLLECTOR_VERSIONS', 'BACKENDS', 'RESTART_HINTS', 'ERROR_CODES',
-    'DEPLOYMENT_STEPS', 'ACTIVE_DEPLOYMENT_STEPS'])
+  for (const key of ['COLLECTOR_VERSIONS', 'BACKENDS', 'RESTART_HINTS', 'CLASSIFICATION_EVIDENCE',
+    'ERROR_CODES', 'DEPLOYMENT_STEPS', 'ACTIVE_DEPLOYMENT_STEPS'])
     assert.ok(Object.isFrozen(catalog[key]), key)
   for (const versions of Object.values(catalog.COLLECTOR_VERSIONS)) assert.ok(Object.isFrozen(versions))
 })
@@ -154,6 +179,10 @@ test('reject inconsistent totals, classification evidence, duplicate or unsafe p
     { classification: 'security' },
     { classification: 'normal' },
     { evidence: 'packagekit.info.security' },
+    { evidence: 'packagekit.info.bogus' },
+    { evidence: 'InfoEnum.bugfix' },
+    { evidence: null },
+    { evidence: 1 },
     { restart: 'maybe' },
     { private_note: 'private' },
   ]) {
@@ -192,12 +221,13 @@ test('reject self-reported authority, unverified reboot hints and impossible dat
 
 test('PATCHKIT/2 expands APT and DNF records and keeps the original schema', () => {
   for (const [compact, expanded] of [[aptV2, apt], [dnfV2, dnf]]) {
+    const expected = expansion(compact, expanded)
     const wire = 'warning\r\n' + frame(compact, 2).trimEnd() + '\r\nstderr\n'
     const result = parse(wire, 0, 'scan')
-    assert.deepEqual(result, { ...expanded, schema: 2 })
+    assert.deepEqual(result, expected)
     const partial = { ...compact, truncated: true, packages: compact.packages.slice(1) }
     assert.deepEqual(parse(frame(partial, 2), 0, 'scan'), {
-      ...partial, packages: expanded.packages.slice(1),
+      ...expected, truncated: true, packages: expected.packages.slice(1),
     })
   }
   const empty = { ...aptV2, counts: { updates: 0, security_marked: 0, unclassified: 0 }, packages: [] }
@@ -209,6 +239,53 @@ test('PATCHKIT/2 expands APT and DNF records and keeps the original schema', () 
   reject(frame({ ...errorV2, error: { code: 'private', message: 'hidden' } }, 2), 'INVALID_RESULT', 1)
 })
 
+test('PATCHKIT/2 evidence drives classification and legacy compact frames default safely', () => {
+  const row = dnfV2.packages[0]
+  for (const evidence of catalog.CLASSIFICATION_EVIDENCE) {
+    const security = evidence === 'packagekit.info.security'
+    const compact = {
+      ...dnfV2,
+      counts: { updates: 1, security_marked: security ? 1 : 0, unclassified: security ? 0 : 1 },
+      packages: [{ ...row, security, evidence }],
+    }
+    const parsed = parse(frame(compact, 2), 0, 'scan')
+    assert.equal(parsed.packages[0].classification, security ? 'security' : 'unknown')
+    assert.equal(parsed.packages[0].evidence, evidence)
+  }
+  const legacyDnf = { ...dnfV2, packages: dnfV2.packages.map(({ evidence, ...rest }) => rest) }
+  assert.deepEqual(parse(frame(legacyDnf, 2), 0, 'scan').packages.map((pkg) => pkg.evidence),
+    ['packagekit.info.unmarked'])
+  const legacyApt = { ...aptV2, packages: aptV2.packages.map(({ evidence, ...rest }) => rest) }
+  assert.deepEqual(parse(frame(legacyApt, 2), 0, 'scan').packages.map((pkg) => pkg.evidence),
+    ['packagekit.info.security', 'packagekit.info.unmarked'])
+  for (const [security, evidence] of [
+    [true, 'packagekit.info.bugfix'], [true, 'packagekit.info.unmarked'], [false, 'packagekit.info.security'],
+  ]) {
+    reject(frame({
+      ...dnfV2,
+      counts: { updates: 1, security_marked: security ? 1 : 0, unclassified: security ? 0 : 1 },
+      packages: [{ ...row, security, evidence }],
+    }, 2))
+  }
+  for (const evidence of [undefined, null, 1, 'packagekit.info.bogus', 'InfoEnum.bugfix']) {
+    if (evidence === undefined) continue
+    reject(frame({ ...dnfV2, packages: [{ ...row, evidence }] }, 2))
+  }
+})
+
+test('expanded v1 evidence accepts actual InfoEnum values and enforces classification', () => {
+  const row = dnf.packages[0]
+  for (const evidence of catalog.CLASSIFICATION_EVIDENCE.filter((item) => item !== 'packagekit.info.security')) {
+    const value = { ...dnf, packages: [{ ...row, evidence }] }
+    assert.deepEqual(parse(frame(value), 0, 'scan'), value)
+    assert.equal(validateSnapshot(value, 'scan'), value)
+  }
+  for (const evidence of ['packagekit.info.security', 'packagekit.info.bogus', 'InfoEnum.bugfix', null])
+    reject({ ...dnf, packages: [{ ...row, evidence }] })
+  reject({ ...apt, packages: [{ ...apt.packages[0], evidence: 'packagekit.info.unmarked' }] })
+  reject({ ...apt, packages: [{ ...apt.packages[0], evidence: 'packagekit.info.bugfix' }] })
+})
+
 test('wire marker, schema and collector version must agree', () => {
   reject(frame(aptV2), 'UNSUPPORTED_PROTOCOL')
   reject(frame(apt, 2), 'UNSUPPORTED_PROTOCOL')
@@ -218,20 +295,20 @@ test('wire marker, schema and collector version must agree', () => {
   reject(frame(aptV2, 2) + 'PATCHKIT/3 {}', 'DUPLICATE_RESULT')
   for (const collector_version of catalog.COLLECTOR_VERSIONS[2]) {
     assert.deepEqual(parse(frame({ ...aptV2, collector_version }, 2), 0, 'scan'), {
-      ...apt, schema: 2, collector_version,
+      ...expansion(aptV2, apt), collector_version,
     })
     assert.deepEqual(parse(frame({ ...doctorV2, collector_version }, 2), 0, 'doctor'), {
       ...doctorV2, collector_version,
     })
     reject(frame({ ...errorV2, collector_version }, 2), 'BUS_UNAVAILABLE', 1)
   }
-  for (const collector_version of ['0.1.0', '0.1.1', '0.1.10', '0.1.2\n', ['0.1.2']]) {
+  for (const collector_version of ['0.1.0', '0.1.1', '0.1.11', '0.1.2\n', ['0.1.2']]) {
     for (const item of [aptV2, doctorV2, errorV2]) {
       reject(frame({ ...item, collector_version }, 2), 'UNSUPPORTED_PROTOCOL',
         item.status === 'error' ? 1 : 0, item.action)
     }
   }
-  reject(frame({ ...aptV2, schema: 1 }))
+  reject(frame({ ...aptV2, collector_version: '0.1.2', schema: 1 }))
   reject(frame({ ...apt, schema: 2 }, 2))
 })
 
@@ -240,7 +317,10 @@ test('compact records allow only the four required fields and valid package iden
   const badRow = (pkg) => reject(frame({ ...dnfV2, packages: [pkg] }, 2))
   for (const field of ['id', 'installed', 'security', 'restart']) badRow({ ...row, [field]: undefined })
   for (const change of [
-    { name: 'kernel-core' }, { classification: 'unknown' }, { evidence: 'packagekit.info.unmarked' },
+    { name: 'kernel-core' }, { classification: 'unknown' },
+    { evidence: 'packagekit.info.security' }, { evidence: 'packagekit.info.bogus' },
+    { evidence: 'InfoEnum.bugfix' }, { evidence: null }, { evidence: 1 },
+    { evidence: 'packagekit.info.unmarked', security: true },
     { security: 0 }, { security: 'false' }, { security: null }, { security: true },
     { restart: false }, { restart: 'unsupported' }, { installed: null }, { installed: '1' },
     { installed: ['1', '1'] }, { installed: ['1', 2] }, { installed: ['1\n'] },
@@ -289,13 +369,22 @@ test('snapshots validate expanded successful payloads without interpreting them 
   for (const valid of [apt, doctor, full, doctorV2]) {
     assert.equal(validateSnapshot(valid, valid.action), valid)
   }
+  const withActualEvidence = {
+    ...full,
+    packages: [{ ...full.packages[1], evidence: 'packagekit.info.bugfix' }, full.packages[0]],
+  }
+  assert.equal(validateSnapshot(withActualEvidence, 'scan'), withActualEvidence)
+  for (const evidence of ['packagekit.info.security', 'packagekit.info.bogus', 'InfoEnum.bugfix'])
+    assert.throws(() => validateSnapshot({
+      ...full, packages: [{ ...full.packages[1], evidence }, full.packages[0]],
+    }, 'scan'))
   const first = full.packages[0]
   for (const invalid of [
     null, [], error, errorV2, aptV2, { ...full, collector_version: '0.1.1' }, { ...apt, collector_version: '0.1.3' },
     { ...full, schema: 3 }, { ...full, collected_at: 'today' }, { ...full, task_id: 'forged' },
     { ...full, packages: [first, first] }, { ...full, counts: dnfV2.counts },
     ...[{ restart: undefined }, { arch: 'other' }, { candidate: 'forged' }, { security: true },
-        { evidence: 'packagekit.info.unmarked' }].map((change) => ({
+        { evidence: 'packagekit.info.unmarked' }, { evidence: 'packagekit.info.bogus' }].map((change) => ({
       ...full, packages: [{ ...first, ...change }, full.packages[1]],
     })),
   ]) assert.throws(() => validateSnapshot(invalid, 'scan'))
