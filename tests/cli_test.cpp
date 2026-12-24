@@ -68,7 +68,22 @@ protected:
         g_autofree gchar* err = nullptr;
         g_autoptr(GError) error = nullptr;
         gint status = 0;
-        ASSERT_TRUE(g_spawn_sync(nullptr, const_cast<gchar**>(command.data()), nullptr,
+        g_auto(GStrv) env = nullptr;
+        if (std::string_view(mode).rfind("unprivileged", 0) == 0) {
+            // Under coverage builds the child drops to nobody before exit and
+            // cannot write .gcda files into the root-owned build tree. Redirect
+            // them to a writable directory so profiling diagnostics do not leak
+            // into stderr and trip the no-log assertions.
+            (void)::mkdir("/tmp/patchkit-gcov", 0777);
+            (void)::chmod("/tmp/patchkit-gcov", 0777);
+            gchar** base = g_get_environ();
+            env = g_environ_setenv(base, "GCOV_PREFIX", "/tmp/patchkit-gcov", TRUE);
+            g_strfreev(base);
+            gchar** next = g_environ_setenv(env, "GCOV_PREFIX_STRIP", "64", TRUE);
+            g_strfreev(env);
+            env = next;
+        }
+        ASSERT_TRUE(g_spawn_sync(nullptr, const_cast<gchar**>(command.data()), env,
                                  G_SPAWN_DEFAULT, nullptr, nullptr, &out, &err, &status, &error))
             << (error ? error->message : "spawn failed");
         output = out;
