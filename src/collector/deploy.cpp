@@ -1,104 +1,45 @@
 #include "deploy.hpp"
 #include "embedded_hooks.hpp"
 
-#include <algorithm>
 #include <cerrno>
-#include <charconv>
-#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <limits>
-#include <poll.h>
 #include <pwd.h>
-#include <signal.h>
 #include <string>
 #include <string_view>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
-#include <thread>
 #include <unistd.h>
-#include <utility>
-#include <vector>
 
 namespace patchkit {
 namespace {
 
 constexpr const char* agent_binary = "/opt/komari/patchkit-agent";
-constexpr const char* base_dir = "/opt/komari/patchkit";
-constexpr const char* run_dir = "/opt/komari/patchkit/run";
+constexpr const char* apt_helper = "/opt/komari/patchkit/apt-maintenance";
+constexpr const char* dnf_helper = "/opt/komari/patchkit/dnf-maintenance";
 constexpr const char* sudoers_dir = "/etc/sudoers.d";
 
-struct CommandResult {
-    int status = 127;
-    bool timed_out = false;
-    std::string out, err;
-};
+enum class DirKind { RootParent, AgentParent, HookDir };
 
-std::string basename_of(std::string_view path) {
-    const auto slash = path.find_last_of('/');
-    return std::string(slash == std::string_view::npos ? path : path.substr(slash + 1));
+std::string join_error(const std::string& prefix, const std::string& path, const std::string& detail) {
+    return prefix + path + detail;
 }
 
-std::string strip_trailing_newlines(std::string value) {
-    while (!value.empty() && value.back() == '\n') value.pop_back();
-    return value;
-}
-
-std::string clean_text(std::string_view text, std::size_t limit = 240) {
-    std::string result;
-    result.reserve(std::min(text.size(), limit));
-    for (unsigned char c : text) {
-        if (result.size() >= limit) break;
-        if (c == '\r' || c == '\n' || c == '\t') c = ' ';
-        if (c < 0x20 || c > 0x7e) continue;
-        result.push_back(static_cast<char>(c));
-    }
-    while (!result.empty() && result.back() == ' ') result.pop_back();
-    return result;
-}
-
-bool is_executable(const std::string& path) {
+bool is_executable(const char* path) {
     struct stat info {};
-    if (stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode)) return false;
-    return (info.st_mode & 0111) != 0 && access(path.c_str(), X_OK) == 0;
-}
-
-bool manager_available(const std::string& manager) {
-    if (manager == "apt") return is_executable("/usr/bin/apt-get") || is_executable("/usr/bin/apt");
-    if (manager == "dnf") return is_executable("/usr/bin/dnf5") || is_executable("/usr/bin/dnf");
-    return false;
-}
-
-std::vector<std::string> available_managers() {
-    std::vector<std::string> managers;
-    if (manager_available("apt")) managers.push_back("apt");
-    if (manager_available("dnf")) managers.push_back("dnf");
-    return managers;
-}
-
-std::string helper_path(const std::string& manager) {
-    return std::string(base_dir) + "/" + manager + "-maintenance";
-}
-
-std::string sudoers_path(const std::string& username, const std::string& manager) {
-    return std::string(sudoers_dir) + "/komari-patchkit-" + username + "-" + manager;
-}
-
-const char* hook_source(const std::string& manager) {
-    if (manager == "apt") return embedded::apt_hook;
-    if (manager == "dnf") return embedded::dnf_hook;
-    return nullptr;
+    return stat(path, &info) == 0 && S_ISREG(info.st_mode) && access(path, X_OK) == 0;
 }
 
 bool write_all(int fd, std::string_view data) {
     std::size_t offset = 0;
     while (offset < data.size()) {
         const ssize_t written = write(fd, data.data() + offset, data.size() - offset);
-        if (written < 0) {
-            if (errno == EINTR) continue;
+        if (written <= 0) {
+            if (written < 0 && errno == EINTR) continue;
             return false;
         }
         offset += static_cast<std::size_t>(written);
@@ -106,25 +47,22 @@ bool write_all(int fd, std::string_view data) {
     return true;
 }
 
-CommandResult run_command(const std::string& path, const std::vector<std::string>& arguments, int timeout_ms) {
-    CommandResult result;
-    int output_pipe[2] = {-1, -1};
-    int error_pipe[2] = {-1, -1};
-    if (pipe(output_pipe) != 0 || pipe(error_pipe) != 0) {
-        result.err = std::strerror(errno);
-        for (int fd : {output_pipe[0], output_pipe[1], error_pipe[0], error_pipe[1]}) {
-            if (fd >= 0) close(fd);
-        }
-        return result;
+// Runs visudo with stdout/stderr captured in a temporary file. The file is
+// removed before returning; the caller only receives a bounded status text.
+bool run_visudo(const char* visudo, const std::string& file, std::string& detail) {
+    char capture[] = "/tmp/patchkit-visudo.XXXXXX";
+    const int capture_fd = mkstemp(capture);
+    if (capture_fd < 0) {
+        detail = "cannot create visudo capture";
+        return false;
     }
-    for (int fd : {output_pipe[0], output_pipe[1], error_pipe[0], error_pipe[1]}) {
-        fcntl(fd, F_SETFD, FD_CLOEXEC);
-    }
+    fchmod(capture_fd, 0600);
     const pid_t pid = fork();
     if (pid < 0) {
-        result.err = std::strerror(errno);
-        for (int fd : {output_pipe[0], output_pipe[1], error_pipe[0], error_pipe[1]}) close(fd);
-        return result;
+        detail = "cannot start visudo";
+        close(capture_fd);
+        unlink(capture);
+        return false;
     }
     if (pid == 0) {
         const int devnull = open("/dev/null", O_RDONLY);
@@ -132,280 +70,144 @@ CommandResult run_command(const std::string& path, const std::vector<std::string
             dup2(devnull, STDIN_FILENO);
             if (devnull > STDIN_FILENO) close(devnull);
         }
-        dup2(output_pipe[1], STDOUT_FILENO);
-        dup2(error_pipe[1], STDERR_FILENO);
-        close(output_pipe[0]);
-        close(output_pipe[1]);
-        close(error_pipe[0]);
-        close(error_pipe[1]);
-        std::vector<std::string> values;
-        values.push_back(path);
-        values.insert(values.end(), arguments.begin(), arguments.end());
-        std::vector<char*> argv;
-        for (auto& value : values) argv.push_back(const_cast<char*>(value.c_str()));
-        argv.push_back(nullptr);
+        dup2(capture_fd, STDOUT_FILENO);
+        dup2(capture_fd, STDERR_FILENO);
+        close(capture_fd);
+        char* args[] = {const_cast<char*>(visudo), const_cast<char*>("-cf"),
+                        const_cast<char*>(file.c_str()), nullptr};
         char path_env[] = "PATH=/usr/sbin:/usr/bin:/sbin:/bin";
         char locale_env[] = "LC_ALL=C";
-        char* envp[] = {path_env, locale_env, nullptr};
-        execve(path.c_str(), argv.data(), envp);
-        const std::string message = path + ": " + std::strerror(errno) + "\n";
-        (void)!write(STDERR_FILENO, message.data(), message.size());
+        char* env[] = {path_env, locale_env, nullptr};
+        execve(visudo, args, env);
+        const char message[] = "cannot execute visudo\n";
+        (void)!write(STDERR_FILENO, message, sizeof message - 1);
         _exit(127);
     }
-    close(output_pipe[1]);
-    close(error_pipe[1]);
-    fcntl(output_pipe[0], F_SETFL, O_NONBLOCK);
-    fcntl(error_pipe[0], F_SETFL, O_NONBLOCK);
-    bool out_open = true, err_open = true;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
-    constexpr std::size_t max_capture = 65536;
-    const auto read_ready = [&](int fd, std::string& target, bool& open_flag) {
-        char buffer[4096];
-        while (true) {
-            const ssize_t count = read(fd, buffer, sizeof buffer);
-            if (count > 0) {
-                if (target.size() < max_capture) {
-                    target.append(buffer, std::min(static_cast<std::size_t>(count), max_capture - target.size()));
-                }
-                continue;
-            }
-            if (count == 0) {
-                open_flag = false;
-                close(fd);
-                return;
-            }
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) return;
-            open_flag = false;
-            close(fd);
-            return;
-        }
-    };
-    while (out_open || err_open) {
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) {
-            result.timed_out = true;
-            break;
-        }
-        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-        struct pollfd fds[2];
-        int count = 0;
-        int out_index = -1, err_index = -1;
-        if (out_open) {
-            fds[count] = {output_pipe[0], POLLIN, 0};
-            out_index = count++;
-        }
-        if (err_open) {
-            fds[count] = {error_pipe[0], POLLIN, 0};
-            err_index = count++;
-        }
-        const int ready = poll(fds, count, static_cast<int>(std::min<long long>(remaining, 100)));
-        if (ready < 0) {
-            if (errno == EINTR) continue;
-            result.timed_out = true;
-            break;
-        }
-        if (out_index >= 0 && (fds[out_index].revents & (POLLIN | POLLHUP | POLLERR))) {
-            read_ready(output_pipe[0], result.out, out_open);
-        }
-        if (err_index >= 0 && (fds[err_index].revents & (POLLIN | POLLHUP | POLLERR))) {
-            read_ready(error_pipe[0], result.err, err_open);
-        }
-    }
-    if (out_open) close(output_pipe[0]);
-    if (err_open) close(error_pipe[0]);
+    close(capture_fd);
     int status = 0;
-    if (result.timed_out) {
-        kill(pid, SIGKILL);
-        while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-        result.status = 124;
-        return result;
-    }
-    while (true) {
-        const pid_t waited = waitpid(pid, &status, WNOHANG);
-        if (waited == pid) break;
-        if (waited < 0 && errno != EINTR) {
-            result.status = 127;
-            return result;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) {
+            unlink(capture);
+            detail = "cannot wait for visudo";
+            return false;
         }
-        if (std::chrono::steady_clock::now() >= deadline) {
-            kill(pid, SIGKILL);
-            while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
-            result.timed_out = true;
-            result.status = 124;
-            return result;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-    if (WIFEXITED(status)) result.status = WEXITSTATUS(status);
-    else if (WIFSIGNALED(status)) result.status = 128 + WTERMSIG(status);
-    else result.status = 127;
-    return result;
+    const int read_fd = open(capture, O_RDONLY);
+    if (read_fd >= 0) {
+        char buffer[512];
+        ssize_t count = 0;
+        while (detail.size() < 1200 && (count = read(read_fd, buffer, sizeof buffer)) > 0) {
+            detail.append(buffer, static_cast<std::size_t>(count));
+        }
+        close(read_fd);
+    }
+    unlink(capture);
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return true;
+    detail += " (exit " + std::to_string(WIFEXITED(status) ? WEXITSTATUS(status) : -1) + ")";
+    return false;
 }
 
-bool write_atomic(const std::string& directory, const std::string& target, std::string_view content, mode_t mode,
-                  std::string& error) {
-    std::string pattern = directory + "/." + basename_of(target) + ".XXXXXX";
-    std::vector<char> buffer(pattern.begin(), pattern.end());
-    buffer.push_back('\0');
-    const int fd = mkstemp(buffer.data());
+// Atomically installs one root-owned file. When visudo is non-empty, the
+// temporary file is validated first and only then renamed into place.
+bool install_file(const std::string& target, std::string_view content, mode_t mode, const char* visudo,
+                  const char* label, std::string& error) {
+    const auto slash = target.find_last_of('/');
+    const std::string directory = target.substr(0, slash);
+    const std::string base = target.substr(slash + 1);
+    std::string temp = directory + "/." + base + ".XXXXXX";
+    const int fd = mkstemp(temp.data());
     if (fd < 0) {
-        error = "cannot create temporary file in " + directory + ": " + std::strerror(errno);
+        error = "cannot create temporary file";
         return false;
     }
-    const std::string temp(buffer.data());
-    const auto cleanup = [&](const std::string& message) {
+    const auto discard = [&](const std::string& message) {
         close(fd);
         unlink(temp.c_str());
         error = message;
         return false;
     };
-    if (!write_all(fd, content)) return cleanup("cannot write " + temp + ": " + std::strerror(errno));
-    if (fchmod(fd, mode) != 0) return cleanup("cannot set permissions on " + temp + ": " + std::strerror(errno));
-    if (fchown(fd, 0, 0) != 0) return cleanup("cannot set owner on " + temp + ": " + std::strerror(errno));
-    if (close(fd) != 0) {
-        const int failure = errno;
-        unlink(temp.c_str());
-        error = "cannot close " + temp + ": " + std::strerror(failure);
-        return false;
+    if (!write_all(fd, content)) {
+        return discard("cannot write temporary file");
+    }
+    if (fchmod(fd, mode) != 0) {
+        return discard("cannot set temporary file permissions");
+    }
+    if (fchown(fd, 0, 0) != 0) {
+        return discard("cannot set temporary file owner");
+    }
+    close(fd);
+    if (visudo) {
+        std::string detail;
+        if (!run_visudo(visudo, temp, detail)) {
+            unlink(temp.c_str());
+            error = std::string("visudo rejected sudoers for ") + label + ": " + sanitize_text(detail);
+            return false;
+        }
     }
     if (rename(temp.c_str(), target.c_str()) != 0) {
         const int failure = errno;
         unlink(temp.c_str());
-        error = "cannot install " + target + ": " + std::strerror(failure);
+        error = join_error("cannot install ", target, ": " + std::string(std::strerror(failure)));
         return false;
     }
     return true;
 }
 
-bool ensure_opt_parent(const std::string& path, std::string& error) {
+bool ensure_directory(const char* path, DirKind kind, uid_t agent_uid, std::string& error) {
     struct stat info {};
-    if (lstat(path.c_str(), &info) == 0) {
+    if (lstat(path, &info) == 0) {
         if (S_ISLNK(info.st_mode)) {
-            error = "symlink not allowed: " + path;
+            error = std::string("symlink not allowed: ") + path;
             return false;
         }
         if (!S_ISDIR(info.st_mode)) {
-            error = "not a directory: " + path;
+            error = std::string("not a directory: ") + path;
             return false;
         }
-        if (info.st_uid != 0) {
-            error = "directory is not owned by root: " + path;
-            return false;
-        }
-        if ((info.st_mode & 022) != 0) {
-            error = "directory is group or other writable: " + path;
-            return false;
-        }
-        return true;
-    }
-    if (errno != ENOENT) {
-        error = "cannot stat " + path + ": " + std::strerror(errno);
-        return false;
-    }
-    if (mkdir(path.c_str(), 0755) != 0) {
-        error = "cannot create " + path + ": " + std::strerror(errno);
-        return false;
-    }
-    if (chmod(path.c_str(), 0755) != 0) {
-        error = "cannot set permissions on " + path + ": " + std::strerror(errno);
-        return false;
-    }
-    return true;
-}
-
-// /opt/komari may belong to root or to the target Agent account. Existing
-// directories are never chowned or chmodded; missing ones are created 0755.
-bool ensure_komari_parent(const std::string& path, uid_t agent_uid, std::string& error) {
-    struct stat info {};
-    if (lstat(path.c_str(), &info) == 0) {
-        if (S_ISLNK(info.st_mode)) {
-            error = "symlink not allowed: " + path;
-            return false;
-        }
-        if (!S_ISDIR(info.st_mode)) {
-            error = "not a directory: " + path;
-            return false;
-        }
-        if (info.st_uid != 0 && info.st_uid != agent_uid) {
-            error = "directory is not owned by root or the Agent account: " + path;
-            return false;
-        }
-        if ((info.st_mode & 022) != 0) {
-            error = "directory is group or other writable: " + path;
-            return false;
-        }
-        return true;
-    }
-    if (errno != ENOENT) {
-        error = "cannot stat " + path + ": " + std::strerror(errno);
-        return false;
-    }
-    if (mkdir(path.c_str(), 0755) != 0) {
-        error = "cannot create " + path + ": " + std::strerror(errno);
-        return false;
-    }
-    if (chmod(path.c_str(), 0755) != 0) {
-        error = "cannot set permissions on " + path + ": " + std::strerror(errno);
-        return false;
-    }
-    return true;
-}
-
-bool ensure_hook_dir(const std::string& path, std::string& error) {
-    struct stat info {};
-    if (lstat(path.c_str(), &info) == 0) {
-        if (S_ISLNK(info.st_mode)) {
-            error = "symlink not allowed: " + path;
-            return false;
-        }
-        if (!S_ISDIR(info.st_mode)) {
-            error = "not a directory: " + path;
-            return false;
-        }
-        if (info.st_uid != 0 || info.st_gid != 0) {
-            if (chown(path.c_str(), 0, 0) != 0) {
-                error = "cannot set root ownership on " + path + ": " + std::strerror(errno);
+        if (kind == DirKind::HookDir) {
+            if (chown(path, 0, 0) != 0) {
+                error = "cannot secure hook directory ownership";
                 return false;
             }
+            if (chmod(path, 0755) != 0) {
+                error = "cannot secure hook directory permissions";
+                return false;
+            }
+            return true;
         }
-        if (chmod(path.c_str(), 0755) != 0) {
-            error = "cannot set permissions on " + path + ": " + std::strerror(errno);
+        const bool owner_ok = info.st_uid == 0 || (kind == DirKind::AgentParent && info.st_uid == agent_uid);
+        if (!owner_ok) {
+            error = std::string("directory is not owned by root or the Agent account: ") + path;
+            return false;
+        }
+        if ((info.st_mode & 022) != 0) {
+            error = std::string("directory is group or other writable: ") + path;
             return false;
         }
         return true;
     }
-    if (errno != ENOENT) {
-        error = "cannot stat " + path + ": " + std::strerror(errno);
+    if (mkdir(path, 0755) != 0) {
+        error = "cannot create deployment directory";
         return false;
     }
-    if (mkdir(path.c_str(), 0755) != 0) {
-        error = "cannot create " + path + ": " + std::strerror(errno);
-        return false;
-    }
-    if (chown(path.c_str(), 0, 0) != 0) {
-        error = "cannot set root ownership on " + path + ": " + std::strerror(errno);
-        return false;
-    }
-    if (chmod(path.c_str(), 0755) != 0) {
-        error = "cannot set permissions on " + path + ": " + std::strerror(errno);
+    if (chmod(path, 0755) != 0) {
+        error = "cannot secure deployment directory permissions";
         return false;
     }
     return true;
 }
 
 bool ensure_root_layout(uid_t agent_uid, std::string& error) {
-    if (!ensure_opt_parent("/opt", error)) return false;
-    if (!ensure_komari_parent("/opt/komari", agent_uid, error)) return false;
-    if (!ensure_hook_dir(base_dir, error)) return false;
-    if (!ensure_hook_dir(run_dir, error)) return false;
-    return true;
+    if (!ensure_directory("/opt", DirKind::RootParent, agent_uid, error)) return false;
+    if (!ensure_directory("/opt/komari", DirKind::AgentParent, agent_uid, error)) return false;
+    if (!ensure_directory("/opt/komari/patchkit", DirKind::HookDir, agent_uid, error)) return false;
+    return ensure_directory("/opt/komari/patchkit/run", DirKind::HookDir, agent_uid, error);
 }
 
-std::string find_visudo() {
+const char* find_visudo() {
     if (is_executable("/usr/sbin/visudo")) return "/usr/sbin/visudo";
     if (is_executable("/usr/bin/visudo")) return "/usr/bin/visudo";
-    return {};
+    return nullptr;
 }
 
 bool validate_sudoers_dir(std::string& error) {
@@ -423,7 +225,7 @@ bool validate_sudoers_dir(std::string& error) {
         return false;
     }
     if (info.st_uid != 0) {
-        error = std::string("/etc/sudoers.d is not owned by root");
+        error = "/etc/sudoers.d is not owned by root";
         return false;
     }
     if ((info.st_mode & 022) != 0) {
@@ -433,71 +235,13 @@ bool validate_sudoers_dir(std::string& error) {
     return true;
 }
 
-bool valid_username(const std::string& username) {
-    if (username.empty() || username.size() > 64 || username.front() == '-') return false;
-    for (char c : username) {
-        const bool allowed = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-                             c == '_' || c == '.' || c == '-';
-        if (!allowed) return false;
-    }
-    return true;
-}
-
-std::string sudoers_content(const std::string& username, const std::string& manager) {
+std::string sudoers_content(const std::string& username, Manager manager) {
     const std::string helper = helper_path(manager);
     std::string content;
     for (const char* action : {"update", "upgrade", "upgrade-package"}) {
         content += username + " ALL=(root) NOPASSWD: NOSETENV: " + helper + " " + action + "\n";
     }
     return content;
-}
-
-bool write_sudoers(const std::string& username, const std::string& manager, const std::string& visudo,
-                   std::string& error) {
-    const std::string target = sudoers_path(username, manager);
-    const std::string content = sudoers_content(username, manager);
-    std::string pattern = std::string(sudoers_dir) + "/.komari-patchkit-" + username + "-" + manager + ".XXXXXX";
-    std::vector<char> buffer(pattern.begin(), pattern.end());
-    buffer.push_back('\0');
-    const int fd = mkstemp(buffer.data());
-    if (fd < 0) {
-        error = "cannot create temporary sudoers file: " + std::string(std::strerror(errno));
-        return false;
-    }
-    const std::string temp(buffer.data());
-    const auto cleanup = [&](const std::string& message) {
-        close(fd);
-        unlink(temp.c_str());
-        error = message;
-        return false;
-    };
-    if (!write_all(fd, content)) return cleanup("cannot write temporary sudoers file: " + std::string(std::strerror(errno)));
-    if (fchmod(fd, 0440) != 0) return cleanup("cannot set permissions on temporary sudoers file: " + std::string(std::strerror(errno)));
-    if (fchown(fd, 0, 0) != 0) return cleanup("cannot set owner on temporary sudoers file: " + std::string(std::strerror(errno)));
-    if (close(fd) != 0) {
-        const int failure = errno;
-        unlink(temp.c_str());
-        error = "cannot close temporary sudoers file: " + std::string(std::strerror(failure));
-        return false;
-    }
-    const CommandResult checked = run_command(visudo, {"-cf", temp}, 10000);
-    if (checked.timed_out || checked.status != 0) {
-        std::string detail = strip_trailing_newlines(checked.err + " " + checked.out);
-        detail = clean_text(detail);
-        unlink(temp.c_str());
-        error = "visudo rejected sudoers for " + manager;
-        if (checked.timed_out) error += " (timed out)";
-        else error += " (exit " + std::to_string(checked.status) + ")";
-        if (!detail.empty()) error += ": " + detail;
-        return false;
-    }
-    if (rename(temp.c_str(), target.c_str()) != 0) {
-        const int failure = errno;
-        unlink(temp.c_str());
-        error = "cannot install " + target + ": " + std::strerror(failure);
-        return false;
-    }
-    return true;
 }
 
 struct DeployOptions {
@@ -509,42 +253,42 @@ struct DeployOptions {
 
 bool parse_deploy_options(int argc, char** argv, DeployOptions& options, std::string& error) {
     for (int i = 2; i < argc; ++i) {
-        const std::string_view argument(argv[i]);
-        if (argument == "--uid" || argument.rfind("--uid=", 0) == 0) {
+        const char* argument = argv[i];
+        if (std::strcmp(argument, "--uid") == 0 || std::strncmp(argument, "--uid=", 6) == 0) {
             if (options.uid_set) {
                 error = "--uid may only be specified once";
                 return false;
             }
-            std::string value;
-            if (argument == "--uid") {
+            const char* value = argument + 6;
+            if (argument[5] != '=') {
                 if (i + 1 >= argc) {
                     error = "missing value for --uid";
                     return false;
                 }
                 value = argv[++i];
-            } else {
-                value = std::string(argument.substr(6));
             }
-            if (value.empty()) {
+            if (!*value) {
                 error = "invalid --uid value";
                 return false;
             }
             unsigned long long parsed = 0;
-            const auto end = value.data() + value.size();
-            const auto result = std::from_chars(value.data(), end, parsed);
-            if (result.ec != std::errc{} || result.ptr != end ||
-                parsed > static_cast<unsigned long long>(std::numeric_limits<uid_t>::max())) {
-                error = "invalid --uid value";
-                return false;
+            for (const char* cursor = value; *cursor; ++cursor) {
+                const unsigned digit = static_cast<unsigned>(*cursor - '0');
+                if (*cursor < '0' || *cursor > '9' ||
+                    parsed > (std::numeric_limits<uid_t>::max() - digit) / 10) {
+                    error = "invalid --uid value";
+                    return false;
+                }
+                parsed = parsed * 10 + digit;
             }
             options.uid = static_cast<uid_t>(parsed);
             options.uid_set = true;
-        } else if (argument == "apt") {
+        } else if (std::strcmp(argument, "apt") == 0) {
             options.apt = true;
-        } else if (argument == "dnf" || argument == "dnf5") {
+        } else if (std::strcmp(argument, "dnf") == 0 || std::strcmp(argument, "dnf5") == 0) {
             options.dnf = true;
         } else {
-            error = "unknown deploy argument: " + clean_text(argument, 80);
+            error = "unknown deploy argument: " + sanitize_text(argument, 80);
             return false;
         }
     }
@@ -558,43 +302,75 @@ bool resolve_target_uid(const DeployOptions& options, uid_t& uid, std::string& e
     }
     struct stat info {};
     if (stat(agent_binary, &info) != 0) {
-        error = std::string("cannot stat ") + agent_binary + ": " + std::strerror(errno);
+        error = join_error("cannot stat ", agent_binary, ": " + std::string(std::strerror(errno)));
         return false;
     }
     uid = info.st_uid;
     return true;
 }
 
-bool resolve_username(uid_t uid, std::string& username, std::string& error) {
+bool resolve_account(uid_t uid, std::string& username, std::string& error) {
     const struct passwd* entry = getpwuid(uid);
-    if (!entry || !entry->pw_name || !*entry->pw_name) {
-        error = "cannot resolve uid " + std::to_string(uid) + " to a user account";
+    if (!entry || !entry->pw_name || !valid_account_name(entry->pw_name)) {
+        error = "cannot resolve uid " + std::to_string(uid) + " to a safe user account";
         return false;
     }
     username = entry->pw_name;
-    if (!valid_username(username)) {
-        error = "refusing unsafe account name for uid " + std::to_string(uid);
-        return false;
-    }
     return true;
 }
 
 } // namespace
 
-std::string detect_manager() {
-    const auto managers = available_managers();
-    return managers.empty() ? std::string{} : managers.front();
+const char* manager_name(Manager manager) {
+    return manager == Manager::Apt ? "apt" : "dnf";
 }
 
-bool ensure_root_hooks(const std::string& manager, std::string& error) {
-    if (geteuid() != 0) {
-        error = "root privileges are required to install maintenance hooks";
-        return false;
+const char* helper_path(Manager manager) {
+    return manager == Manager::Apt ? apt_helper : dnf_helper;
+}
+
+bool manager_available(Manager manager) {
+    if (manager == Manager::Apt) return is_executable("/usr/bin/apt-get") || is_executable("/usr/bin/apt");
+    return is_executable("/usr/bin/dnf5") || is_executable("/usr/bin/dnf");
+}
+
+bool detect_manager(Manager& manager) {
+    if (manager_available(Manager::Apt)) {
+        manager = Manager::Apt;
+        return true;
     }
-    if (manager != "apt" && manager != "dnf") {
-        error = "unknown package manager";
-        return false;
+    if (manager_available(Manager::Dnf)) {
+        manager = Manager::Dnf;
+        return true;
     }
+    return false;
+}
+
+bool valid_account_name(const char* name) {
+    if (!name || !*name || name[0] == '-') return false;
+    const std::size_t length = std::strlen(name);
+    if (length > 64) return false;
+    for (std::size_t i = 0; i < length; ++i) {
+        const char c = name[i];
+        const bool allowed = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                             c == '_' || c == '.' || c == '-';
+        if (!allowed) return false;
+    }
+    return true;
+}
+
+std::string sanitize_text(std::string_view text, std::size_t limit) {
+    std::string result;
+    for (unsigned char c : text) {
+        if (result.size() >= limit) break;
+        if (c == '\r' || c == '\n' || c == '\t') c = ' ';
+        if (c >= 0x20 && c <= 0x7e) result.push_back(static_cast<char>(c));
+    }
+    while (!result.empty() && result.back() == ' ') result.pop_back();
+    return result;
+}
+
+bool ensure_root_hooks(Manager manager, std::string& error) {
     uid_t agent_uid = 0;
     struct stat info {};
     if (stat(agent_binary, &info) == 0) {
@@ -603,12 +379,8 @@ bool ensure_root_hooks(const std::string& manager, std::string& error) {
         agent_uid = info.st_uid;
     }
     if (!ensure_root_layout(agent_uid, error)) return false;
-    const char* source = hook_source(manager);
-    if (!source) {
-        error = "maintenance hook is not embedded in this build";
-        return false;
-    }
-    return write_atomic(base_dir, helper_path(manager), source, 0755, error);
+    const char* hook = manager == Manager::Apt ? embedded::apt_hook : embedded::dnf_hook;
+    return install_file(helper_path(manager), hook, 0755, nullptr, nullptr, error);
 }
 
 int run_deploy(int argc, char** argv) {
@@ -633,22 +405,22 @@ int run_deploy(int argc, char** argv) {
         return 0;
     }
     std::string username;
-    if (!resolve_username(target_uid, username, error)) {
+    if (!resolve_account(target_uid, username, error)) {
         std::fprintf(stderr, "PatchKit: %s\n", error.c_str());
         return 1;
     }
-    std::vector<std::string> managers;
-    if (options.apt) managers.push_back("apt");
-    if (options.dnf) managers.push_back("dnf");
-    if (managers.empty()) {
-        managers = available_managers();
+    bool install_apt = options.apt;
+    bool install_dnf = options.dnf;
+    if (!install_apt && !install_dnf) {
+        install_apt = manager_available(Manager::Apt);
+        install_dnf = manager_available(Manager::Dnf);
     }
-    if (managers.empty()) {
+    if (!install_apt && !install_dnf) {
         std::fputs("PatchKit: no supported package manager found (apt-get, dnf5, dnf)\n", stderr);
         return 1;
     }
-    const std::string visudo = find_visudo();
-    if (visudo.empty()) {
+    const char* visudo = find_visudo();
+    if (!visudo) {
         std::fputs("PatchKit: visudo is not available; cannot validate sudoers rules\n", stderr);
         return 1;
     }
@@ -660,26 +432,31 @@ int run_deploy(int argc, char** argv) {
         std::fprintf(stderr, "PatchKit: %s\n", error.c_str());
         return 1;
     }
-    for (const auto& manager : managers) {
-        const char* source = hook_source(manager);
-        if (!source) {
-            std::fprintf(stderr, "PatchKit: maintenance hook for %s is not embedded in this build\n", manager.c_str());
-            return 1;
-        }
-        if (!write_atomic(base_dir, helper_path(manager), source, 0755, error)) {
+    const Manager managers[2] = {Manager::Apt, Manager::Dnf};
+    const bool selected[2] = {install_apt, install_dnf};
+    for (int i = 0; i < 2; ++i) {
+        if (!selected[i]) continue;
+        const char* hook = i == 0 ? embedded::apt_hook : embedded::dnf_hook;
+        if (!install_file(helper_path(managers[i]), hook, 0755, nullptr, nullptr, error)) {
             std::fprintf(stderr, "PatchKit: %s\n", error.c_str());
             return 1;
         }
     }
-    for (const auto& manager : managers) {
-        if (!write_sudoers(username, manager, visudo, error)) {
+    for (int i = 0; i < 2; ++i) {
+        if (!selected[i]) continue;
+        const std::string target = std::string(sudoers_dir) + "/komari-patchkit-" + username + "-" +
+                                   manager_name(managers[i]);
+        if (!install_file(target, sudoers_content(username, managers[i]), 0440, visudo,
+                          manager_name(managers[i]), error)) {
             std::fprintf(stderr, "PatchKit: %s\n", error.c_str());
             return 1;
         }
     }
-    for (const auto& manager : managers) {
-        std::printf("PatchKit: installed %s maintenance hook: %s (sudoers: %s)\n", manager.c_str(),
-                    helper_path(manager).c_str(), sudoers_path(username, manager).c_str());
+    for (int i = 0; i < 2; ++i) {
+        if (!selected[i]) continue;
+        std::printf("PatchKit: installed %s maintenance hook: %s (sudoers: %s/komari-patchkit-%s-%s)\n",
+                    manager_name(managers[i]), helper_path(managers[i]), sudoers_dir, username.c_str(),
+                    manager_name(managers[i]));
     }
     return 0;
 }

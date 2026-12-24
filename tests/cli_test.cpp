@@ -1,4 +1,5 @@
 #include "cli.hpp"
+#include "deploy.hpp"
 #include "protocol.hpp"
 #include "status.hpp"
 
@@ -9,6 +10,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <csignal>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -118,7 +120,10 @@ protected:
     bool created_apt_ = false;
     bool created_dnf_ = false;
     bool created_visudo_ = false;
-    bool created_sudoers_dir_ = false;
+    bool created_sbin_visudo_ = false;
+    bool created_apt_alt_ = false;
+    bool created_dnf_alt_ = false;
+    bool sudoers_dir_pre_existed_ = false;
     std::vector<std::string> sudoers_before_;
 
     static bool exists(const std::string& path) {
@@ -187,7 +192,6 @@ protected:
     void ensure_sudoers_dir() {
         if (exists("/etc/sudoers.d")) return;
         ASSERT_EQ(::mkdir("/etc/sudoers.d", 0750), 0);
-        created_sudoers_dir_ = true;
     }
 
     void ensure_visudo() {
@@ -195,7 +199,12 @@ protected:
         ASSERT_NO_FATAL_FAILURE(write_file(
             "/usr/bin/visudo",
             "#!/bin/sh\n"
-            "if [ -e /tmp/patchkit-visudo-fail ]; then echo 'fake visudo: rejected' >&2; exit 1; fi\n"
+            "if [ -e /tmp/patchkit-visudo-signal ]; then kill -TERM $$; sleep 1; exit 1; fi\n"
+            "if [ -e /tmp/patchkit-visudo-fail ]; then\n"
+            "  printf 'fake visudo:\\trejected\\001\\177\\303\\266\\r\\n' >&2\n"
+            "  i=0; while [ \"$i\" -lt 1500 ]; do printf x; i=$((i+1)); done\n"
+            "  echo; exit 1\n"
+            "fi\n"
             "[ \"$#\" -eq 2 ] && [ \"$1\" = -cf ] && [ -f \"$2\" ] || { echo 'fake visudo: bad arguments' >&2; exit 2; }\n"
             "grep -q 'ALL=(root) NOPASSWD: NOSETENV: /opt/komari/patchkit/' \"$2\" || { echo 'fake visudo: bad rule' >&2; exit 1; }\n"
             "exit 0\n",
@@ -232,6 +241,7 @@ protected:
             GTEST_SKIP() << "/opt/komari already exists; refusing to modify an existing deployment";
             return;
         }
+        sudoers_dir_pre_existed_ = exists("/etc/sudoers.d");
         sudoers_before_ = entries("/etc/sudoers.d");
         safe_ = true;
     }
@@ -243,8 +253,12 @@ protected:
         if (created_apt_) ::unlink("/usr/bin/apt-get");
         if (created_dnf_) ::unlink("/usr/bin/dnf5");
         if (created_visudo_) ::unlink("/usr/bin/visudo");
+        if (created_sbin_visudo_) ::unlink("/usr/sbin/visudo");
+        if (created_apt_alt_) ::unlink("/usr/bin/apt");
+        if (created_dnf_alt_) ::unlink("/usr/bin/dnf");
         ::unlink("/tmp/patchkit-visudo-fail");
-        if (created_sudoers_dir_) {
+        ::unlink("/tmp/patchkit-visudo-signal");
+        if (!sudoers_dir_pre_existed_) {
             std::filesystem::remove_all("/etc/sudoers.d", error);
         } else {
             for (const auto& name : entries("/etc/sudoers.d")) {
@@ -362,6 +376,25 @@ TEST_F(Cli, VersionSubcommandMatchesVersionFlag) {
     EXPECT_TRUE(logs.empty());
 }
 
+TEST(DeployHelpers, AccountNamesAndSanitizedDiagnostics) {
+    EXPECT_TRUE(patchkit::valid_account_name("nobody"));
+    EXPECT_TRUE(patchkit::valid_account_name("A_b-c.9"));
+    EXPECT_FALSE(patchkit::valid_account_name(nullptr));
+    EXPECT_FALSE(patchkit::valid_account_name(""));
+    EXPECT_FALSE(patchkit::valid_account_name("-root"));
+    EXPECT_FALSE(patchkit::valid_account_name("a b"));
+    EXPECT_FALSE(patchkit::valid_account_name("a:b"));
+    const std::string too_long(65, 'a');
+    EXPECT_FALSE(patchkit::valid_account_name(too_long.c_str()));
+
+    EXPECT_EQ(patchkit::sanitize_text("a\tb\r\nc\x01\x7f\xc3\xb6  "), "a b  c");
+    EXPECT_EQ(patchkit::sanitize_text("abc", 2), "ab");
+    EXPECT_EQ(patchkit::sanitize_text("a   "), "a");
+    EXPECT_EQ(patchkit::sanitize_text("   "), "");
+    const std::string long_text(300, 'x');
+    EXPECT_EQ(patchkit::sanitize_text(long_text).size(), 240u);
+}
+
 TEST_F(Cli, UnexpectedExceptionsAreRedacted) {
     ASSERT_NO_FATAL_FAILURE(invoke("exception", 1, {"scan"}));
     EXPECT_EQ(data.at("error").at("code"), "INTERNAL_ERROR");
@@ -405,6 +438,9 @@ TEST_F(HooksFixture, DeployUidZeroNeedsNoHooks) {
     EXPECT_NE(output.find("no maintenance hooks needed"), std::string::npos) << output;
     EXPECT_TRUE(logs.empty());
     EXPECT_FALSE(exists("/opt/komari"));
+    ASSERT_NO_FATAL_FAILURE(launch("success", EXIT_SUCCESS, {"deploy", "--uid=0"}));
+    EXPECT_NE(output.find("no maintenance hooks needed"), std::string::npos) << output;
+    EXPECT_FALSE(exists("/opt/komari"));
 
     ASSERT_NO_FATAL_FAILURE(ensure_agent_binary(0));
     ASSERT_NO_FATAL_FAILURE(launch("success", EXIT_SUCCESS, {"deploy"}));
@@ -415,13 +451,22 @@ TEST_F(HooksFixture, DeployUidZeroNeedsNoHooks) {
 TEST_F(HooksFixture, DeployRejectsInvalidArgumentsAndUnknownUid) {
     for (const auto& args : std::vector<std::vector<const char*>>{
              {"deploy", "--uid"}, {"deploy", "--uid", "abc"}, {"deploy", "--uid", "1", "--uid", "2"},
-             {"deploy", "--unknown"}, {"deploy", "yum"}, {"deploy", "--uid", "4294967294"}}) {
+             {"deploy", "--uid="}, {"deploy", "--uid=abc"}, {"deploy", "--uid", "4294967296"},
+             {"deploy", "--unknown"}, {"deploy", "yum"}, {"deploy", "--uid", "4294967294"},
+             {"deploy", "--uid", "4294967295"}}) {
         SCOPED_TRACE(args.size() > 2 ? args[2] : "deploy");
         ASSERT_NO_FATAL_FAILURE(launch_command("success", EXIT_FAILURE, args));
         EXPECT_TRUE(output.empty());
         EXPECT_FALSE(logs.empty());
         EXPECT_FALSE(exists("/opt/komari"));
     }
+    const std::string weird = "\t\x01\x7f\r\n\xc3\xb6" + std::string(120, 'x') + "  ";
+    ASSERT_NO_FATAL_FAILURE(launch_command("success", EXIT_FAILURE, {"deploy", weird.c_str()}));
+    EXPECT_TRUE(output.empty());
+    EXPECT_NE(logs.find("unknown deploy argument"), std::string::npos) << logs;
+    EXPECT_EQ(logs.find('\x01'), std::string::npos);
+    EXPECT_EQ(logs.find('\x7f'), std::string::npos);
+    EXPECT_FALSE(exists("/opt/komari"));
 }
 
 TEST_F(HooksFixture, DeployRequiresAgentBinaryWhenUidOmitted) {
@@ -494,10 +539,11 @@ TEST_F(HooksFixture, DeployHonorsUidOverrideAndExplicitManagers) {
     ASSERT_NE(account, nullptr);
     const std::string user = account->pw_name;
     const std::string uid_text = std::to_string(account->pw_uid);
+    const std::string uid_option = "--uid=" + uid_text;
     ASSERT_NO_FATAL_FAILURE(prepare_deploy());
 
     ASSERT_NO_FATAL_FAILURE(
-        launch("success", EXIT_SUCCESS, {"deploy", "--uid", uid_text.c_str(), "apt"}));
+        launch("success", EXIT_SUCCESS, {"deploy", uid_option.c_str(), "apt"}));
     EXPECT_NE(output.find("installed apt maintenance hook"), std::string::npos) << output;
     EXPECT_EQ(output.find("dnf maintenance hook"), std::string::npos) << output;
     EXPECT_TRUE(exists("/opt/komari/patchkit/apt-maintenance"));
@@ -583,6 +629,102 @@ TEST_F(HooksFixture, DeployRejectsSymlinkAndNonDirectoryBase) {
     EXPECT_TRUE(output.empty());
     EXPECT_NE(logs.find("not a directory: /opt/komari/patchkit"), std::string::npos) << logs;
     ASSERT_EQ(::unlink("/opt/komari/patchkit"), 0);
+
+    ASSERT_EQ(::mkdir("/opt/komari/patchkit", 0755), 0);
+    ASSERT_EQ(::symlink("/tmp", "/opt/komari/patchkit/run"), 0);
+    ASSERT_NO_FATAL_FAILURE(launch("success", EXIT_FAILURE, {"deploy", "--uid", uid.c_str(), "apt"}));
+    EXPECT_TRUE(output.empty());
+    EXPECT_NE(logs.find("symlink not allowed: /opt/komari/patchkit/run"), std::string::npos) << logs;
+    ASSERT_EQ(::unlink("/opt/komari/patchkit/run"), 0);
+    ASSERT_EQ(::rmdir("/opt/komari/patchkit"), 0);
+}
+
+TEST_F(HooksFixture, DeployRejectsUnsafeKomariParent) {
+    const struct passwd* account = nobody_account();
+    ASSERT_NE(account, nullptr);
+    const std::string uid = std::to_string(account->pw_uid);
+    ASSERT_NO_FATAL_FAILURE(prepare_deploy());
+
+    ASSERT_EQ(::symlink("/tmp", "/opt/komari"), 0);
+    ASSERT_NO_FATAL_FAILURE(launch("success", EXIT_FAILURE, {"deploy", "--uid", uid.c_str(), "apt"}));
+    EXPECT_TRUE(output.empty());
+    EXPECT_NE(logs.find("symlink not allowed: /opt/komari"), std::string::npos) << logs;
+    ASSERT_EQ(::unlink("/opt/komari"), 0);
+
+    ASSERT_NO_FATAL_FAILURE(write_file("/opt/komari", "not a directory\n", 0644, 0));
+    ASSERT_NO_FATAL_FAILURE(launch("success", EXIT_FAILURE, {"deploy", "--uid", uid.c_str(), "apt"}));
+    EXPECT_NE(logs.find("not a directory: /opt/komari"), std::string::npos) << logs;
+    ASSERT_EQ(::unlink("/opt/komari"), 0);
+
+    ASSERT_EQ(::mkdir("/opt/komari", 0755), 0);
+    ASSERT_EQ(::chown("/opt/komari", 12345, 12345), 0);
+    ASSERT_NO_FATAL_FAILURE(launch("success", EXIT_FAILURE, {"deploy", "--uid", uid.c_str(), "apt"}));
+    EXPECT_NE(logs.find("not owned by root or the Agent account: /opt/komari"), std::string::npos) << logs;
+    ASSERT_EQ(::chmod("/opt/komari", 0775), 0);
+    ASSERT_EQ(::chown("/opt/komari", 0, 0), 0);
+    ASSERT_NO_FATAL_FAILURE(launch("success", EXIT_FAILURE, {"deploy", "--uid", uid.c_str(), "apt"}));
+    EXPECT_NE(logs.find("group or other writable: /opt/komari"), std::string::npos) << logs;
+    ASSERT_EQ(::rmdir("/opt/komari"), 0);
+    EXPECT_FALSE(exists("/opt/komari/patchkit"));
+    EXPECT_FALSE(exists("/etc/sudoers.d/komari-patchkit-" + std::string(account->pw_name) + "-apt"));
+}
+
+TEST_F(HooksFixture, DeployRejectsUnsafeSudoersDirectory) {
+    if (exists("/etc/sudoers.d")) GTEST_SKIP() << "/etc/sudoers.d already exists on this host";
+    const struct passwd* account = nobody_account();
+    ASSERT_NE(account, nullptr);
+    const std::string uid = std::to_string(account->pw_uid);
+    ASSERT_NO_FATAL_FAILURE(ensure_manager("apt"));
+    ASSERT_NO_FATAL_FAILURE(ensure_visudo());
+    const auto check_error = [&](const char* expected) {
+        ASSERT_NO_FATAL_FAILURE(launch("success", EXIT_FAILURE, {"deploy", "--uid", uid.c_str(), "apt"}));
+        EXPECT_TRUE(output.empty());
+        EXPECT_NE(logs.find(expected), std::string::npos) << logs;
+        EXPECT_FALSE(exists("/opt/komari"));
+    };
+
+    ASSERT_EQ(::symlink("/tmp", "/etc/sudoers.d"), 0);
+    check_error("symlink not allowed: /etc/sudoers.d");
+    ASSERT_EQ(::unlink("/etc/sudoers.d"), 0);
+
+    ASSERT_NO_FATAL_FAILURE(write_file("/etc/sudoers.d", "not a directory\n", 0644, 0));
+    check_error("not a directory: /etc/sudoers.d");
+    ASSERT_EQ(::unlink("/etc/sudoers.d"), 0);
+
+    ASSERT_EQ(::mkdir("/etc/sudoers.d", 0755), 0);
+    ASSERT_EQ(::chown("/etc/sudoers.d", account->pw_uid, account->pw_gid), 0);
+    check_error("/etc/sudoers.d is not owned by root");
+    ASSERT_EQ(::chown("/etc/sudoers.d", 0, 0), 0);
+    ASSERT_EQ(::chmod("/etc/sudoers.d", 0777), 0);
+    check_error("/etc/sudoers.d is group or other writable");
+    ASSERT_EQ(::rmdir("/etc/sudoers.d"), 0);
+}
+
+TEST_F(HooksFixture, DeployInstallFailuresCleanTemporaryFiles) {
+    const struct passwd* account = nobody_account();
+    ASSERT_NE(account, nullptr);
+    const std::string user = account->pw_name;
+    const std::string uid = std::to_string(account->pw_uid);
+    const std::string base = "/opt/komari/patchkit";
+    ASSERT_NO_FATAL_FAILURE(prepare_deploy());
+    ASSERT_EQ(::mkdir("/opt/komari", 0755), 0);
+    ASSERT_EQ(::mkdir(base.c_str(), 0755), 0);
+    ASSERT_EQ(::mkdir((base + "/apt-maintenance").c_str(), 0755), 0);
+    ASSERT_NO_FATAL_FAILURE(launch("success", EXIT_FAILURE, {"deploy", "--uid", uid.c_str(), "apt"}));
+    EXPECT_TRUE(output.empty());
+    EXPECT_NE(logs.find("cannot install /opt/komari/patchkit/apt-maintenance"), std::string::npos) << logs;
+    EXPECT_EQ(entries(base), (std::vector<std::string>{"apt-maintenance", "run"}));
+    EXPECT_FALSE(exists("/etc/sudoers.d/komari-patchkit-" + user + "-apt"));
+    ASSERT_EQ(::rmdir((base + "/apt-maintenance").c_str()), 0);
+
+    const std::string sudoers_target = "/etc/sudoers.d/komari-patchkit-" + user + "-apt";
+    ASSERT_EQ(::mkdir(sudoers_target.c_str(), 0755), 0);
+    ASSERT_NO_FATAL_FAILURE(launch("success", EXIT_FAILURE, {"deploy", "--uid", uid.c_str(), "apt"}));
+    EXPECT_TRUE(output.empty());
+    EXPECT_NE(logs.find("cannot install " + sudoers_target), std::string::npos) << logs;
+    expect_no_sudoers_temps();
+    expect_mode_owner("/opt/komari/patchkit/apt-maintenance", 0755, 0);
+    ASSERT_EQ(::rmdir(sudoers_target.c_str()), 0);
 }
 
 TEST_F(HooksFixture, DeployReportsMissingManagers) {
@@ -652,9 +794,87 @@ TEST_F(HooksFixture, DeployVisudoFailureCleansTemporarySudoers) {
                                    {"deploy", "--uid", std::to_string(account->pw_uid).c_str(), "apt"}));
     EXPECT_TRUE(output.empty());
     EXPECT_NE(logs.find("visudo rejected sudoers for apt"), std::string::npos) << logs;
+    EXPECT_EQ(logs.find('\x01'), std::string::npos);
+    EXPECT_EQ(logs.find('\x7f'), std::string::npos);
+    EXPECT_LT(logs.size(), 600u);
     EXPECT_FALSE(exists("/etc/sudoers.d/komari-patchkit-" + std::string(account->pw_name) + "-apt"));
     expect_no_sudoers_temps();
     ASSERT_EQ(::unlink("/tmp/patchkit-visudo-fail"), 0);
+
+    ASSERT_NO_FATAL_FAILURE(write_file("/tmp/patchkit-visudo-signal", "signal\n", 0600, 0));
+    ASSERT_NO_FATAL_FAILURE(launch("success", EXIT_FAILURE,
+                                   {"deploy", "--uid", std::to_string(account->pw_uid).c_str(), "apt"}));
+    EXPECT_TRUE(output.empty());
+    EXPECT_NE(logs.find("visudo rejected sudoers for apt"), std::string::npos) << logs;
+    EXPECT_NE(logs.find("(exit -1)"), std::string::npos) << logs;
+    EXPECT_FALSE(exists("/etc/sudoers.d/komari-patchkit-" + std::string(account->pw_name) + "-apt"));
+    expect_no_sudoers_temps();
+    ASSERT_EQ(::unlink("/tmp/patchkit-visudo-signal"), 0);
+}
+
+TEST_F(HooksFixture, DeployReportsVisudoExecFailure) {
+    if (is_executable_file("/usr/sbin/visudo") || is_executable_file("/usr/bin/visudo")) {
+        GTEST_SKIP() << "requires an environment without visudo";
+    }
+    const struct passwd* account = nobody_account();
+    ASSERT_NE(account, nullptr);
+    ASSERT_NO_FATAL_FAILURE(ensure_manager("apt"));
+    ASSERT_NO_FATAL_FAILURE(ensure_sudoers_dir());
+    ASSERT_NO_FATAL_FAILURE(write_file("/usr/sbin/visudo", "#!/nonexistent/interpreter\nexit 0\n", 0755, 0));
+    created_sbin_visudo_ = true;
+    ASSERT_NO_FATAL_FAILURE(launch("success", EXIT_FAILURE,
+                                   {"deploy", "--uid", std::to_string(account->pw_uid).c_str(), "apt"}));
+    EXPECT_TRUE(output.empty());
+    EXPECT_NE(logs.find("visudo rejected sudoers for apt"), std::string::npos) << logs;
+    EXPECT_NE(logs.find("cannot execute visudo"), std::string::npos) << logs;
+    EXPECT_FALSE(exists("/etc/sudoers.d/komari-patchkit-" + std::string(account->pw_name) + "-apt"));
+    expect_no_sudoers_temps();
+}
+
+TEST_F(HooksFixture, DeployReportsTemporaryFileWriteFailure) {
+    const struct passwd* account = nobody_account();
+    ASSERT_NE(account, nullptr);
+    const std::string user = account->pw_name;
+    const std::string uid = std::to_string(account->pw_uid);
+    ASSERT_NO_FATAL_FAILURE(prepare_deploy());
+
+    ASSERT_NO_FATAL_FAILURE(launch("deploy-fsize-limit", EXIT_FAILURE, {"deploy", "--uid", uid.c_str(), "apt"}));
+    EXPECT_TRUE(output.empty());
+    EXPECT_NE(logs.find("cannot write temporary file"), std::string::npos) << logs;
+    EXPECT_FALSE(exists("/opt/komari/patchkit/apt-maintenance"));
+    EXPECT_FALSE(exists("/etc/sudoers.d/komari-patchkit-" + user + "-apt"));
+    EXPECT_EQ(entries("/opt/komari/patchkit"), (std::vector<std::string>{"run"}));
+}
+
+TEST_F(HooksFixture, DeployDetectsAlternativeManagerPaths) {
+    if (is_executable_file("/usr/bin/apt-get") || is_executable_file("/usr/bin/apt") ||
+        is_executable_file("/usr/bin/dnf5") || is_executable_file("/usr/bin/dnf")) {
+        GTEST_SKIP() << "requires an environment without package manager tools";
+    }
+    const struct passwd* account = nobody_account();
+    ASSERT_NE(account, nullptr);
+    const std::string uid = std::to_string(account->pw_uid);
+    ASSERT_NO_FATAL_FAILURE(ensure_sudoers_dir());
+    ASSERT_NO_FATAL_FAILURE(ensure_visudo());
+    ASSERT_NO_FATAL_FAILURE(write_file("/usr/bin/apt", "#!/bin/sh\nexit 0\n", 0755, 0));
+    created_apt_alt_ = true;
+    ASSERT_NO_FATAL_FAILURE(launch("success", EXIT_SUCCESS, {"deploy", "--uid", uid.c_str()}));
+    EXPECT_TRUE(logs.empty()) << logs;
+    EXPECT_NE(output.find("installed apt maintenance hook"), std::string::npos) << output;
+    EXPECT_EQ(output.find("dnf maintenance hook"), std::string::npos) << output;
+    EXPECT_TRUE(exists("/opt/komari/patchkit/apt-maintenance"));
+    EXPECT_FALSE(exists("/opt/komari/patchkit/dnf-maintenance"));
+    ASSERT_EQ(::unlink("/usr/bin/apt"), 0);
+    created_apt_alt_ = false;
+
+    ASSERT_NO_FATAL_FAILURE(write_file("/usr/bin/dnf", "#!/bin/sh\nexit 0\n", 0755, 0));
+    created_dnf_alt_ = true;
+    ASSERT_NO_FATAL_FAILURE(launch("success", EXIT_SUCCESS, {"deploy", "--uid", uid.c_str()}));
+    EXPECT_TRUE(logs.empty()) << logs;
+    EXPECT_NE(output.find("installed dnf maintenance hook"), std::string::npos) << output;
+    EXPECT_TRUE(exists("/opt/komari/patchkit/dnf-maintenance"));
+    ASSERT_EQ(::unlink("/usr/bin/dnf"), 0);
+    created_dnf_alt_ = false;
 }
 
 TEST_F(HooksFixture, StatusSubcommandReadsFixedRunStatus) {
@@ -796,6 +1016,38 @@ TEST_F(HooksFixture, MaintenanceRootAcceptsAgentOwnedKomariParent) {
     expect_mode_owner("/opt/komari/patchkit", 0755, 0);
     expect_mode_owner("/opt/komari/patchkit/run", 0755, 0);
     expect_mode_owner("/opt/komari/patchkit/apt-maintenance", 0755, 0);
+    EXPECT_EQ(entries("/etc/sudoers.d"), sudoers_before_);
+}
+
+TEST_F(HooksFixture, MaintenanceRootFallsBackToKomariOwnerWhenBinaryIsAbsent) {
+    const struct passwd* account = nobody_account();
+    ASSERT_NE(account, nullptr);
+    ASSERT_NO_FATAL_FAILURE(ensure_manager("apt"));
+    ASSERT_EQ(::mkdir("/opt/komari", 0755), 0);
+    ASSERT_EQ(::chown("/opt/komari", account->pw_uid, account->pw_gid), 0);
+    ASSERT_NO_FATAL_FAILURE(launch("maintenance", EXIT_SUCCESS, {"update"}));
+    EXPECT_TRUE(logs.empty()) << logs;
+    const auto actual = json::parse(output);
+    EXPECT_EQ(actual.at("path"), "/opt/komari/patchkit/apt-maintenance");
+    expect_mode_owner("/opt/komari", 0755, account->pw_uid);
+    expect_mode_owner("/opt/komari/patchkit", 0755, 0);
+    expect_mode_owner("/opt/komari/patchkit/apt-maintenance", 0755, 0);
+}
+
+TEST_F(HooksFixture, MaintenanceRootReportsHookSetupErrors) {
+    ASSERT_NO_FATAL_FAILURE(ensure_manager("apt"));
+    ASSERT_EQ(::symlink("/tmp", "/opt/komari"), 0);
+    ASSERT_NO_FATAL_FAILURE(launch("maintenance", EXIT_FAILURE, {"update"}));
+    EXPECT_TRUE(output.empty());
+    EXPECT_NE(logs.find("symlink not allowed: /opt/komari"), std::string::npos) << logs;
+    ASSERT_EQ(::unlink("/opt/komari"), 0);
+
+    ASSERT_EQ(::mkdir("/opt/komari", 0755), 0);
+    ASSERT_EQ(::symlink("/tmp", "/opt/komari/patchkit"), 0);
+    ASSERT_NO_FATAL_FAILURE(launch("maintenance", EXIT_FAILURE, {"update"}));
+    EXPECT_TRUE(output.empty());
+    EXPECT_NE(logs.find("symlink not allowed: /opt/komari/patchkit"), std::string::npos) << logs;
+    ASSERT_EQ(::unlink("/opt/komari/patchkit"), 0);
     EXPECT_EQ(entries("/etc/sudoers.d"), sudoers_before_);
 }
 
@@ -992,6 +1244,11 @@ int main(int argc, char** argv) {
             // Only one free descriptor, so opening a pair must fail.
             const rlimit limit{4, 4};
             if (setrlimit(RLIMIT_NOFILE, &limit) != 0) return 3;
+        }
+        if (scenario == "deploy-fsize-limit") {
+            std::signal(SIGXFSZ, SIG_IGN);
+            const rlimit limit{100, 100};
+            if (setrlimit(RLIMIT_FSIZE, &limit) != 0) return 3;
         }
         if (unprivileged && geteuid() == 0) {
             if (setgroups(0, nullptr) != 0 || setgid(65534) != 0 || setuid(65534) != 0) return 3;

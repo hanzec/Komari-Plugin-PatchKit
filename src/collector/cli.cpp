@@ -67,8 +67,8 @@ int maintenance(int argc, char** argv) {
         }
         input.append(id).push_back('\n');
     }
-    const std::string manager = patchkit::detect_manager();
-    if (manager.empty()) {
+    patchkit::Manager manager = patchkit::Manager::Apt;
+    if (!patchkit::detect_manager(manager)) {
         std::fputs("PatchKit: no supported package manager found (apt-get, dnf5, dnf)\n", stderr);
         return EXIT_FAILURE;
     }
@@ -86,7 +86,7 @@ int maintenance(int argc, char** argv) {
     char path[] = "PATH=/usr/sbin:/usr/bin:/sbin:/bin";
     char locale[] = "LC_ALL=C";
     char* env[] = {path, locale, nullptr};
-    const std::string helper = "/opt/komari/patchkit/" + manager + "-maintenance";
+    const char* helper = patchkit::helper_path(manager);
     if (geteuid() == 0) {
         // A root Agent can run the embedded helper directly and needs no
         // sudoers rule; make sure the data directory and helper are present.
@@ -95,9 +95,9 @@ int maintenance(int argc, char** argv) {
             std::fprintf(stderr, "PatchKit: %s\n", error.c_str());
             return EXIT_FAILURE;
         }
-        char* args[] = {const_cast<char*>(helper.c_str()), action, nullptr};
-        ::execve(helper.c_str(), args, env);
-        std::fprintf(stderr, "Cannot execute %s for package maintenance.\n", helper.c_str());
+        char* args[] = {const_cast<char*>(helper), action, nullptr};
+        ::execve(helper, args, env);
+        std::fprintf(stderr, "Cannot execute %s for package maintenance.\n", helper);
         return 126;
     }
     char sudo_path[] = "/usr/bin/sudo";
@@ -107,7 +107,7 @@ int maintenance(int argc, char** argv) {
     char root[] = "root";
     char separator[] = "--";
     char* args[] = {sudo_path, non_interactive, ignore_cache, run_as, root, separator,
-                    const_cast<char*>(helper.c_str()), action, nullptr};
+                    const_cast<char*>(helper), action, nullptr};
     ::execve(sudo_path, args, env);
     std::fputs("Cannot execute /usr/bin/sudo for package maintenance.\n", stderr);
     return 126;
