@@ -78,10 +78,7 @@ protected:
             (void)::chmod("/tmp/patchkit-gcov", 0777);
             gchar** base = g_get_environ();
             env = g_environ_setenv(base, "GCOV_PREFIX", "/tmp/patchkit-gcov", TRUE);
-            g_strfreev(base);
-            gchar** next = g_environ_setenv(env, "GCOV_PREFIX_STRIP", "64", TRUE);
-            g_strfreev(env);
-            env = next;
+            env = g_environ_setenv(env, "GCOV_PREFIX_STRIP", "64", TRUE);
         }
         ASSERT_TRUE(g_spawn_sync(nullptr, const_cast<gchar**>(command.data()), env,
                                  G_SPAWN_DEFAULT, nullptr, nullptr, &out, &err, &status, &error))
