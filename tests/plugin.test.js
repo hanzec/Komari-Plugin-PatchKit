@@ -761,7 +761,7 @@ test('Worker version detection is read-only, numeric and independent of PackageK
   }
   for (const [answer, status] of [
     ...outdatedCollectorVersions.map((version) => [version, 'outdated']),
-    [deployment.version, 'current'], ['0.1.13', 'newer'],
+    [deployment.version, 'current'], ['0.1.14', 'newer'],
   ]) {
     const id = await h.start({ nodes: [A], action: 'version' })
     const task = h.tasks.at(-1)
@@ -820,7 +820,7 @@ test('a mixed batch skips unknown, current, newer or busy nodes and never downgr
     await h.request('/nodes')
     assert.deepEqual((await submit()).map(e => e.error), ['WORKER_UNKNOWN', 'WORKER_UNKNOWN'])
     await h.start({ ...body, action: 'version' })
-    h.complete(h.tasks[0], '0.1.13')
+    h.complete(h.tasks[0], '0.1.14')
     await h.tick(2000)
     await h.start({ nodes: [B], action: 'doctor' })
     assert.deepEqual((await submit()).map(e => e.error), ['WORKER_NEWER', 'BUSY'])
@@ -1468,13 +1468,15 @@ test('worker lifecycle actions live in node details instead of the toolbar', () 
   assert.match(index, /id="toolbar" hidden/)
   assert.match(index, /id="scan"/)
   assert.match(index, /id="doctor"/)
-  assert.match(index, /id="schedule"/)
-  assert.doesNotMatch(app, /\$\('version'\)\.onclick|\$\('deploy'\)\.onclick|\$\('upgrade'\)\.onclick|renderWorkerBar/)
+  assert.match(index, /role="switch"[^>]*id="schedule"/)
+  assert.doesNotMatch(app, /\$\('version'\)\.onclick|\$\('deploy'\)\.onclick|\$\('upgrade'\)\.onclick|renderWorkerBar|function showSchedule/)
   const showNode = app.slice(app.indexOf('function showNode('), app.indexOf('\nfunction filter()'))
   assert.match(showNode, /nodeWorkerActions/)
   assert.match(showNode, /submit\('scan', \{ nodes: \[n\.uuid\] \}\)/)
   assert.match(showNode, /submit\('doctor', \{ nodes: \[n\.uuid\] \}\)/)
-  assert.match(showNode, /showSchedule\(\[n\], n\.uuid\)/)
+  assert.match(showNode, /switchControl\(\s*'定时扫描'/)
+  assert.match(showNode, /submit\('schedule', \{ nodes: \[n\.uuid\], enabled: next, keepDrawer: true \}\)/)
+  assert.doesNotMatch(showNode, /最近检测|目标 v/)
   assert.match(showNode, /submit\('version', \{ nodes: \[n\.uuid\] \}\)/)
   assert.match(showNode, /showDeployment\('deploy', \[n\], n\.uuid\)/)
   assert.match(showNode, /showDeployment\('upgrade', \[n\], n\.uuid\)/)

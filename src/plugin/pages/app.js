@@ -263,7 +263,6 @@ const aptNames = {
 }
 const aptStages = { starting: '准备中', downloading: '下载', installing: '安装', configuring: '配置', finished: '已结束' }
 const afterDeploy = '定时扫描默认开启；扫描失败时会自动运行一次节点自检排查原因。'
-const autoUpgradeScope = '定时扫描返回的采集器版本低于当前服务端目标时，会自动升级旧版采集器；自动升级成功后会重新扫描刷新分类依据。'
 const remoteDisabled = (e) => e?.error === 'REMOTE_DISABLED' || e?.permissions?.remote === 'disabled'
 const validAgentUid = uid => Number.isInteger(uid) && uid >= 0 && uid < 4294967295
 const workerPath = '/opt/komari/patchkit-agent'
@@ -371,6 +370,20 @@ function iconButton(label, icon, handler, cls = '', disabled = false) {
   const b = button(label, handler, cls, disabled)
   b.prepend(svgIcon(icon))
   return b
+}
+function switchControl(label, checked, handler, cls = '', disabled = false) {
+  const s = el(
+    'button',
+    ('switchBtn ' + cls).trim(),
+    el('span', 'switchLabel', label),
+    el('span', 'kmSwitch', el('span', 'kmSwitchThumb'))
+  )
+  s.type = 'button'
+  s.setAttribute('role', 'switch')
+  s.setAttribute('aria-checked', checked ? 'true' : 'false')
+  s.disabled = disabled
+  s.onclick = handler
+  return s
 }
 function nodeById(uuid) {
   return inventory.find((node) => node.uuid === uuid)
@@ -510,7 +523,12 @@ function updateSelection() {
     posting ? '正在提交' : count ? '已选 ' + count + ' 个节点' : ''
   )
   $('clear').hidden = posting || !count
-  for (const id of ['scan', 'doctor', 'schedule']) $(id).disabled = !count || posting || !csrf
+  for (const id of ['scan', 'doctor']) $(id).disabled = !count || posting || !csrf
+  const selectedNodes = inventory.filter((n) => selected.has(n.uuid))
+  const allScheduled = selectedNodes.length > 0 && selectedNodes.every((n) => n.scheduled)
+  const someScheduled = selectedNodes.some((n) => n.scheduled) && !allScheduled
+  $('schedule').disabled = !count || posting || !csrf || !policy
+  $('schedule').setAttribute('aria-checked', allScheduled ? 'true' : someScheduled ? 'mixed' : 'false')
   const chosen = visible.filter((n) => selected.has(n.uuid))
   $('all').disabled = !visible.length || posting || !csrf
   const checked = chosen.length
@@ -810,7 +828,7 @@ async function refresh() {
   }
 }
 
-async function submit(action, { nodes = [...selected], enabled, confirmed, maintenance } = {}) {
+async function submit(action, { nodes = [...selected], enabled, confirmed, maintenance, keepDrawer = false } = {}) {
   const deployment = action === 'deploy' || action === 'upgrade'
   if (posting || !nodes.length || (deployment && confirmed !== true)) return
   if (action === 'maintenance' && (nodes.length !== 1 || maintenance?.confirmed !== true)) return
@@ -821,13 +839,15 @@ async function submit(action, { nodes = [...selected], enabled, confirmed, maint
   try {
     if (action === 'schedule') {
       await api('/schedule', { nodes, enabled })
-      $('drawer').close()
+      if (!keepDrawer) $('drawer').close()
       batch = null
-      setProgressBanner(
-        'good',
-        'calendar',
-        '已为 ' + nodes.length + ' 台节点' + (enabled ? '启用' : '停用') + '定时扫描'
-      )
+      if (!keepDrawer) {
+        setProgressBanner(
+          'good',
+          'calendar',
+          '已为 ' + nodes.length + ' 台节点' + (enabled ? '启用' : '停用') + '定时扫描'
+        )
+      }
     } else {
       const { run_id } = action === 'maintenance'
         ? await api('/maintenance', { nodes, maintenance })
@@ -845,11 +865,13 @@ async function submit(action, { nodes = [...selected], enabled, confirmed, maint
         segments: { total: nodes.length },
       })
     }
-    selected.clear()
+    if (!keepDrawer) selected.clear()
     $('results').hidden = true
+    posting = false
     await refresh()
   } catch (err) {
-    $('drawer').close()
+    if (keepDrawer && openedNode) showNode(openedNode, $('body').querySelector('.tabs [aria-selected=true]')?.dataset.view)
+    else $('drawer').close()
     const notice = $('submitError')
     notice.replaceChildren(
       el('span', 'noticeIcon', svgIcon('alert')),
@@ -966,44 +988,6 @@ function showDeployment(action, chosen = inventory.filter((n) => selected.has(n.
     { footer: [cancel, confirm] }
   )
   $('body').scrollTop = 0
-}
-function showSchedule(nodes = inventory.filter((n) => selected.has(n.uuid)), returnNodeUuid = '') {
-  if (!nodes.length || posting || !csrf || !policy) return
-  const token = csrf
-  const list = el('ul', 'schedule')
-  for (const n of nodes) {
-    list.append(
-      el(
-        'li',
-        '',
-        el('div', 'scheduleItemMain', el('bdi', 'name', n.name), meta(n.scheduled ? '下次扫描 ' + date(n.next_at) : '未启用'))
-      )
-    )
-  }
-  const cancelBtn = button('取消', () => {
-    if (returnNodeUuid) reopenNode(returnNodeUuid)
-    else $('drawer').close()
-  })
-  const disableBtn = button('停用', () => save(false), '', nodes.every((n) => !n.scheduled))
-  const enableBtn = button('启用', () => save(true), 'primary', nodes.every((n) => n.scheduled))
-  function save(enabled) {
-    if (token !== csrf)
-      return showSchedule(nodes.map((n) => nodeById(n.uuid)).filter(Boolean), returnNodeUuid)
-    cancelBtn.disabled = true
-    disableBtn.disabled = true
-    enableBtn.disabled = true
-    submit('schedule', { enabled, nodes: nodes.map((n) => n.uuid) })
-  }
-  const delay = policy.jitterMinutes ? '，随机延后 0 至 ' + policy.jitterMinutes + ' 分钟' : ''
-  drawer(
-    '定时扫描',
-    [
-      el('p', 'deployLead', '定时扫描默认对所有机器开启：所有节点（包括已存在的节点）会自动加入，无需手动启用。仅修改以下 ' + nodes.length + ' 台节点。每 ' + policy.intervalHours + ' 小时检查一次' + delay + '。停用后保持关闭，可在此重新启用。'),
-      callout('warn', autoUpgradeScope),
-      list,
-    ],
-    { footer: [cancelBtn, disableBtn, enableBtn] }
-  )
 }
 
 function aptIssue(n, readOnly = false) {
@@ -1436,25 +1420,30 @@ function showNode(n, preferred) {
     installButton,
     upgradeButton
   )
-  const scheduleBtn = iconButton(
-    '定时扫描', 'calendar', () => showSchedule([n], n.uuid), 'link nodeScheduleBtn', locked || !policy
+  const scheduleSwitch = switchControl(
+    '定时扫描',
+    Boolean(n.scheduled),
+    () => {
+      const next = scheduleSwitch.getAttribute('aria-checked') !== 'true'
+      scheduleSwitch.setAttribute('aria-checked', String(next))
+      scheduleSwitch.disabled = true
+      submit('schedule', { nodes: [n.uuid], enabled: next, keepDrawer: true })
+    },
+    'nodeScheduleSwitch',
+    locked || !policy
   )
+  if (policy) {
+    const delay = policy.jitterMinutes ? '（错峰 0–' + policy.jitterMinutes + ' 分钟）' : ''
+    scheduleSwitch.title = '每 ' + policy.intervalHours + ' 小时自动扫描一次' + delay
+  }
   const status = el(
     'div',
     'nodeSummary',
     el(
       'div',
       'line nodeSummaryTop',
-      el('div', 'meta nodeMetaLine', n.uuid + (n.scheduled ? ' · 下次扫描 ' + date(n.next_at) : ' · 未加入定时扫描')),
-      scheduleBtn
-    ),
-    el(
-      'div',
-      'line',
-      el('strong', '', '采集器' + (n.worker?.version ? ' ' + workerVersion(n.worker) : '')),
-      workerBadge(n.worker),
-      meta('目标 v' + workerTargetVersion),
-      ...(n.worker?.checked_at ? [meta('最近检测 ' + date(n.worker.checked_at))] : [])
+      el('div', 'meta nodeMetaLine', n.uuid + (n.scheduled ? ' · 下次扫描 ' + date(n.next_at) : ' · 未启用定时扫描')),
+      scheduleSwitch
     )
   )
   if (!workerUpgradeAvailable && !workerDownloadUrl) {
@@ -1659,7 +1648,13 @@ $('clear').onclick = () => {
 }
 $('scan').onclick = () => submit('scan')
 $('doctor').onclick = () => submit('doctor')
-$('schedule').onclick = () => showSchedule()
+$('schedule').onclick = () => {
+  const targets = inventory.filter((n) => selected.has(n.uuid))
+  if (!targets.length) return
+  const next = !targets.every((n) => n.scheduled)
+  $('schedule').setAttribute('aria-checked', String(next))
+  submit('schedule', { nodes: targets.map((n) => n.uuid), enabled: next })
+}
 $('results').onclick = showBatch
 $('dismiss').onclick = () => {
   batch = null

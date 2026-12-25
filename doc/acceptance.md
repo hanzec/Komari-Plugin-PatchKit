@@ -1,6 +1,6 @@
 # PatchKit 验收记录
 
-当前版本为 v0.1.12。以下为本地与隔离容器验证结果。
+当前版本为 v0.1.13。以下为本地与隔离容器验证结果。
 
 ## 采集器与插件
 
@@ -8,7 +8,7 @@
 - 采集器覆盖率：行 94.9%（765/806）、分支 90.8%（1219/1342）、函数 97.3%（71/73），均通过 90% 门槛。
 - 插件 CTest：通过。带 deployment digest 的 Node 测试：90 项，88 通过、2 项 Linux-only 跳过、0 失败；覆盖全部机器（含已有快照/旧配置）默认定时扫描、旧版 `autoUpgradeWorker=false` 配置被忽略、自动升级后立即重扫刷新分类依据、扫描失败自动诊断一次、分类依据实装与旧紧凑帧兼容、节点详情操作位置、管理后台来源留空回退等。
 - Python 参考实现测试：9 项通过；APT/DNF 维护 hooks 离线测试（`python -B tests/apt_maintenance.py`）全部通过。
-- 全静态产物：`patchkit-linux-amd64 --version` 输出 `0.1.12`；ZIP 内 `lib/deployment.js` 摘要与发布二进制 SHA-256 一致；`dist/SHA256SUMS` 校验通过。
+- 全静态产物：本次未修改 C++ 采集器源码；本地 Docker Alpine 镜像源在拉取 `nodejs` 时中断，待 GitHub Actions `v0.1.13` 流水线完成全静态构建、覆盖率、双发行版集成测试与 `SHA256SUMS` 校验后发布。
 
 ## 双发行版集成测试
 

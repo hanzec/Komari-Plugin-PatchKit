@@ -634,6 +634,81 @@ button.icon:enabled:hover {
   background: var(--gray-a3);
 }
 
+/* Radix Switch (matches Komari SettingCardSwitch / .rt-SwitchRoot) */
+button.switchBtn {
+  border: 0;
+  background: transparent;
+  padding: 4px 6px;
+  min-height: 28px;
+  gap: 8px;
+  border-radius: var(--r-md);
+  color: var(--text-2);
+  font-size: 13px;
+  font-weight: 530;
+}
+button.switchBtn:enabled:hover {
+  background: var(--gray-a3);
+  color: var(--text);
+}
+button.switchBtn:enabled:active {
+  transform: none;
+}
+.switchLabel {
+  user-select: none;
+}
+.kmSwitch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 34px;
+  height: 20px;
+  padding: 2px;
+  border-radius: var(--r-pill);
+  background: var(--gray-a5);
+  box-shadow: inset 0 0 0 1px var(--gray-a5);
+  flex: none;
+  transition:
+    background-color var(--km-dur-fast) var(--km-ease-standard),
+    box-shadow var(--km-dur-fast) var(--km-ease-standard);
+}
+.kmSwitchThumb {
+  display: block;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.25);
+  transform: translateX(0);
+  transition:
+    transform var(--km-dur-base) var(--km-ease-emphasized),
+    width var(--km-dur-instant) var(--km-ease-emphasized),
+    height var(--km-dur-instant) var(--km-ease-emphasized),
+    border-radius var(--km-dur-instant) var(--km-ease-standard);
+}
+button.switchBtn[aria-checked="true"] .kmSwitch {
+  background: var(--accent-9);
+  box-shadow: none;
+}
+button.switchBtn[aria-checked="true"] .kmSwitchThumb {
+  transform: translateX(14px);
+}
+button.switchBtn[aria-checked="mixed"] .kmSwitch {
+  background: var(--accent-a6);
+  box-shadow: none;
+}
+button.switchBtn[aria-checked="mixed"] .kmSwitchThumb {
+  width: 12px;
+  height: 3.5px;
+  border-radius: var(--r-pill);
+  transform: translateX(9px);
+}
+button.switchBtn:enabled:active:not([aria-checked="mixed"]) .kmSwitchThumb {
+  width: 18px;
+}
+button.switchBtn[aria-checked="true"]:enabled:active .kmSwitchThumb {
+  transform: translateX(12px);
+}
+
 select {
   -webkit-appearance: none;
   appearance: none;
@@ -1304,10 +1379,8 @@ dialog::backdrop {
   font-family: "Cascadia Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 12px;
 }
-.nodeScheduleBtn {
-  min-height: 24px;
-  padding: 2px 8px;
-  font-size: 12px;
+.nodeScheduleSwitch {
+  margin: -2px -4px -2px auto;
 }
 .nodeSummary .notice { margin: 0 }
 .nodeWorkerActions {

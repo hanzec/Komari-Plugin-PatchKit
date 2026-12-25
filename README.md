@@ -2,11 +2,11 @@
 
 Komari 管理员可用原版 Agent 安装和升级 PatchKit 采集器（Worker），盘点 Linux 节点的软件包更新，查看安全标记、重启提示、历史快照和失败原因。自检和扫描不会主动刷新仓库或安装系统补丁。管理员可单独确认 Debian / Ubuntu 的 APT 或 Rocky / RHEL 等系统的 DNF/DNF5 软件包维护。
 
-## v0.1.12 修复默认定时扫描与自动升级
+## v0.1.13 精简节点详情与定时扫描滑块开关
 
-[下载 v0.1.12](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.12) · [发布说明](doc/RELEASE.md) · [节点部署与排障](doc/deployment.md)
+[下载 v0.1.13](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.13) · [发布说明](doc/RELEASE.md) · [节点部署与排障](doc/deployment.md)
 
-本版修复自动升级与分类依据未生效的问题：**所有机器（包括升级前已存在的节点）默认加入定时扫描**，无需先确认采集器版本或手动启用；**自动升级始终生效**，旧版保存的自动升级关闭配置不再阻止升级；自动升级成功后会立即自动重新扫描，让新采集器上报 PackageKit 实际 InfoEnum 刷新「分类依据」。旧采集器尚未上报时，该列显示「旧采集器未上报（需重新扫描）」，不再误显示为「后端未标记」。
+本版基于 `v0.1.12` 进一步精简管理页交互：移除节点详情摘要栏中重复显示的采集器版本信息行，并将「定时扫描」改为原地生效的滑块开关（详情抽屉内单节点切换、批量操作栏支持全开/半选/全关），不再打开独立的定时扫描确认页面。默认对所有机器开启定时扫描、自动升级始终生效及自动升级后立即重扫刷新分类依据等能力保持不变。
 
 补丁管理页在任务运行期间每 2 秒、空闲时每 5 秒自动刷新状态，窗口恢复时立即刷新。安装或升级失败时保留真实错误原因和部署日志，不再误报采集器需要重新安装。
 
@@ -32,11 +32,11 @@ Komari 管理员可用原版 Agent 安装和升级 PatchKit 采集器（Worker�
 
 **在页面确认或在终端执行升级命令后，包管理器不再提示确认**，可能影响运行中的服务。维护操作只调用对应发行版的包管理器；请先阅读[软件包维护说明](doc/deployment.md#软件包维护apt--dnf)。
 
-## 安装 v0.1.12
+## 安装 v0.1.13
 
 **先更新服务端插件，再更新采集器。** 插件可检测采集器版本、运行自检和只读扫描。软件包维护需要采集器与插件版本一致。Linux x86-64 采集器静态链接 musl 和 PackageKit 客户端。查询更新仍需系统 D-Bus、PackageKit 服务和发行版后端。
 
-1. 下载 [komari-plugin-patchkit.zip](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.12/komari-plugin-patchkit.zip) 和 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.12/SHA256SUMS)，核对插件的 SHA-256。已有部署请先暂停定时扫描并备份插件数据和旧采集器。
+1. 下载 [komari-plugin-patchkit.zip](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.13/komari-plugin-patchkit.zip) 和 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.13/SHA256SUMS)，核对插件的 SHA-256。已有部署请先暂停定时扫描并备份插件数据和旧采集器。
 2. 在 Komari 后台「插件管理」上传插件 ZIP，审阅权限后启用。节点需允许远程任务，提供 `curl`、GNU `coreutils` 和 `mktemp`，并能访问 GitHub Releases 或[自定义 HTTPS 镜像](doc/deployment.md#配置下载镜像)。离线节点可[手动部署](doc/deployment.md#手动部署)。
 3. 进入 **插件设置 → Komari PatchKit → 打开补丁管理**。点开新节点行，在详情中的采集器操作里点 **安装采集器**。采集器下载到 `/opt/komari/patchkit-agent`（与 Komari Agent 的可执行文件同目录）。版本低于目标时，在对应节点详情中点 **升级采集器**。
 4. 确认目标节点和下载源。安装成功后节点会自动加入默认定时扫描；需要立即盘点时可点 **检查更新**（也可手动点节点自检）。点节点行查看软件包、[待重启服务](doc/deployment.md#查看待重启服务)和任务历史；上次扫描失败时会自动运行一次节点自检查找原因。需要主动刷新索引或升级软件包时，再按[软件包维护](doc/deployment.md#软件包维护apt--dnf)的提示让 root 执行 `deploy` 安装 hooks。
@@ -78,7 +78,7 @@ Komari 管理员可用原版 Agent 安装和升级 PatchKit 采集器（Worker�
 | 任务历史 / 操作审计 | 30 / 90 天 | 分别为 1–365 天，任务历史含升级记录 |
 | 管理后台来源 | 空 | 填写完整来源，例如 `https://monitor.example.com`，不带路径或末尾斜杠；留空时自动使用浏览器提交的站点 URL（Origin）校验 |
 
-在 **插件设置 → Komari PatchKit → 采集器安装与升级** 修改下载前缀后点「保存并重载」。默认前缀为 `https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download`。使用[自定义镜像](doc/deployment.md#配置下载镜像)时，请在前缀下的 `v0.1.12/` 目录提供 `patchkit-linux-amd64`。
+在 **插件设置 → Komari PatchKit → 采集器安装与升级** 修改下载前缀后点「保存并重载」。默认前缀为 `https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download`。使用[自定义镜像](doc/deployment.md#配置下载镜像)时，请在前缀下的 `v0.1.13/` 目录提供 `patchkit-linux-amd64`。
 
 数值应填整数，越界时记录告警并采用默认值。调整间隔或错峰时间会为已启用定时扫描的节点重新计时。配置保存由 Komari 负责，重载后旧页面如提示 CSRF 校验失败，请刷新列表。插件使用同源请求，提交必须携带有效的浏览器 Origin、用户令牌和 JSON 请求体。Komari 1.7.0 插件请求对象不提供 Host；管理后台来源留空时自动使用浏览器提交的 Origin 作为站点 URL 校验（不再要求 `Sec-Fetch-Site: same-origin`，但该头存在时仍拒绝非 same-origin，Referer 存在时必须与 Origin 同源）。显式填写来源后按该来源严格匹配。反向代理应保留浏览器提交的 Origin、Referer 和 Fetch Metadata。
 
