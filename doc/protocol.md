@@ -1,6 +1,6 @@
 # PatchKit v1 内部接口
 
-本文描述 v0.1.11。此版本由插件通过 Agent 短命令把采集器下载到 `/opt/komari/patchkit-agent`，维护 hooks 和运行数据位于 `/opt/komari/patchkit/`；支持 APT 与 DNF 软件包维护。部署失败时回包附带的有界日志保存为条目 `deployment_log`。
+本文描述 v0.1.12。此版本由插件通过 Agent 短命令把采集器下载到 `/opt/komari/patchkit-agent`，维护 hooks 和运行数据位于 `/opt/komari/patchkit/`；支持 APT 与 DNF 软件包维护。部署失败时回包附带的有界日志保存为条目 `deployment_log`。
 
 同源前缀为 `/api/patchkit/v1`。所有请求都要求 Komari 用户会话、admin 角色、用户 UUID 和实时节点范围。1.7.0 用户管理员拥有全局节点权限。访客返回 401，非管理员、Agent、API Key 或越界访问返回 403。服务端仅从当前清单投影 UUID、名称、分组及在线状态，已被移除的节点不会出现在接口中。
 
@@ -17,7 +17,7 @@
 | GET | `/runs/:id` | 返回 `run_id`、范围内的 `entries`，含动作、来源、任务 ID、时间、状态、错误码及失败部署的 `deployment_log` |
 | POST | `/maintenance` | 单节点操作，见[软件包维护任务进度查询](#软件包维护任务进度查询)。HTTP 202 返回 `run_id` |
 | GET | `/nodes/:uuid/logs` | 必填 `run_id`，返回 `{run_id,events,truncated}`，仅支持该节点的维护批次 |
-| POST | `/schedule` | `{"nodes":["<uuid>"],"enabled":true}` 启用，false 停用，返回 `{"ok":true}`，只影响指定节点。定时扫描默认开启；已确认采集器版本的节点自动加入，`enabled:false` 作为显式停用持久保存 |
+| POST | `/schedule` | `{"nodes":["<uuid>"],"enabled":true}` 启用，false 停用，返回 `{"ok":true}`，只影响指定节点。定时扫描默认对所有节点（包括升级前已存在的节点）开启并自动加入，`enabled:false` 作为显式停用持久保存 |
 
 POST 必须使用 `application/json`，头 `X-PatchKit-CSRF` 使用当前用户从 /nodes 获得的令牌。令牌有效期一小时，重载后失效。校验浏览器 Origin 和 Fetch Metadata，核对可用的 Referer；管理后台来源留空时自动以请求 Origin 作为站点 URL（显式配置后严格匹配该来源），存在 `Sec-Fetch-Site` 时仍要求 `same-origin`。每次接收 1–100 个不重复的规范小写 UUID（维护接口限 1 个），宿主限制请求体 8192 字节。错误以 `{"error":"CODE"}` 返回，宿主提前拒绝的请求可能使用其他格式。没有 plans、apply 等路由。
 
@@ -145,13 +145,13 @@ musl 全静态构建会将配套采集器的 SHA-256 写入插件。单独编译
 
 ## 版本检测与升级
 
-`workerTargetVersion` 取自当前插件配套的采集器版本。`workerUpgradeAvailable` 表示插件有配套构建摘要和有效下载前缀，无法保证镜像已上线。节点的 `worker` 包含最近确认的 `version`、检测时间 `checked_at`、相对目标的 `status` 及当前目标的自动升级暂停标记 `auto_blocked`。版本和时间允许为 `null`。版本按三段十进制数比较，状态为 `unknown`、`outdated`、`current` 或 `newer`。成功的定时扫描会把回包中的 `collector_version` 写入该次任务的 `worker_version` 和节点的 `worker.version`，作为当前采集器版本。
+`workerTargetVersion` 取自当前插件配套的采集器版本。`workerUpgradeAvailable` 表示插件有配套构建摘要和有效下载前缀，无法保证镜像已上线。节点的 `worker` 包含最近确认的 `version`、检测时间 `checked_at`、相对目标的 `status` 及当前目标的自动升级暂停标记 `auto_blocked`。版本和时间允许为 `null`。版本按三段十进制数比较，状态为 `unknown`、`outdated`、`current` 或 `newer`。成功的定时扫描会把回包中的 `collector_version` 写入该次任务的 `worker_version` 和节点的 `worker.version`，作为当前采集器版本。自动升级成功后会自动提交一次只读 `scan`（`source="auto"`），用新采集器刷新节点版本、快照和分类依据。
 
 - `version` 按上述路径规则选择采集器并执行 `--version`（采集器也提供 `version` 子命令并输出同一版本行），只接受退出码 0 和一行规范版本号。成功的扫描、自检、安装、升级也会更新版本记录。新插件首次读取旧数据时参考最近的成功查询。刷新列表不下发远程命令。
 - `upgrade` 只处理低于目标的已知版本。未知、已匹配、高于目标的节点分别跳过并记录 `WORKER_UNKNOWN`、`WORKER_CURRENT`、`WORKER_NEWER`。Agent 在下载前和替换前两次核对原版本，检测到变化时返回 `WORKER_CHANGED`。服务端不会向用户输入的版本发起下载。
 - 升级使用同一条短命令：已在目标版本则直接返回 `PATCHKIT-UPGRADE/1 OK <sha256> <UID>` 跳过下载，否则下载、校验、核对版本后原子替换 `/opt/komari/patchkit-agent`。不自动运行 `doctor`、不创建备份、不回滚；环境、摘要或版本检查失败返回 `PATCHKIT-UPGRADE/1 <错误码> <UID> <步骤>` 且不改动原二进制。
 - 任务和历史中的 `worker_from`、`worker_target`、`worker_version` 分别记录原版本、计划目标和此次操作确认的实际版本，无法确认时为 `null`。升级不生成查询快照，也不自动运行 `doctor`；升级后继续按默认定时扫描调度，只有上次扫描失败时才自动运行一次节点自检查找原因，也可手动运行自检。
-- `policy.autoUpgradeWorker` 默认开启（配置缺省时为 true，仅显式 false 关闭）。成功的定时扫描返回 `collector_version`，服务端以该次扫描回包的实际版本为准（而不是只依赖节点上次检测的版本）；若该版本与当前服务端目标版本不同且低于目标、节点在线、仍在定时列表中且未暂停自动升级，服务端自动创建一个 `source="schedule"` 的 `upgrade` 批次。返回当前版本不触发，高于目标不降级。关闭开关或停用节点定时扫描或暂停自动升级会跳过尚未下发的自动升级，已派发的远程任务继续核对结果。
+- 自动升级始终生效，没有开关；旧配置中保存的 `autoUpgradeWorker=false` 会被忽略，也不再出现在 `policy` 中。成功的定时扫描返回 `collector_version`，服务端以该次扫描回包的实际版本为准（而不是只依赖节点上次检测的版本）；若该版本与当前服务端目标版本不同且低于目标、节点在线、仍在定时列表中且未暂停自动升级，服务端自动创建一个 `source="schedule"` 的 `upgrade` 批次。返回当前版本不触发，高于目标不降级。停用节点定时扫描或暂停自动升级会跳过尚未下发的自动升级，已派发的远程任务继续核对结果。自动升级成功后自动创建一次 `source="auto"` 的只读 `scan` 刷新快照与分类依据；`scan` 失败时仍按自动诊断规则运行一次 `doctor`。
 - `nodes/<uuid>/worker.json` 单独保存最近版本状态及暂停目标。升级失败、超时或下发状态不明后，同一目标不会自动重试；可在节点详情中手动升级。后续手动升级成功或检测确认已达到或超过目标时解除暂停。版本记录独立于历史保留期。
 
 ## 任务与持久化
@@ -160,21 +160,21 @@ musl 全静态构建会将配套采集器的 SHA-256 写入插件。单独编译
 
 批次 ID 和扫描快照 ID 是服务端生成的 16 位十进制字符串。节点内按服务端提交顺序比较新旧。状态从 pending 进入 sending、waiting，最终状态为 success、failed、skipped、unknown 或 timeout。每次下发前保存 sending。有任务 ID 的等待项重载后继续轮询，发送中失去 ID 标为 unknown，不自动重发。数据文件以 `{version:1,data:...}` 封装，在单实例事件循环上同步写入同目录临时文件再重命名。读取损坏文件时保留带 `.corrupt-时间戳` 的副本并输出插件日志。
 
-`source` 为 `manual`（管理员发起）、`schedule`（定时扫描/自动升级）或 `auto`（扫描失败后的自动诊断自检）。当某节点最新一次扫描为 `failed` 且错误属于可诊断范围时，服务端自动创建一个 `doctor` 批次（`source="auto"`，actor 沿用失败扫描的 actor），每个失败扫描最多一次；已有更新时间更晚的 `doctor` 批次（手动或自动）后不再触发，自动自检失败不会再次自检。`START_FAILED`、`REMOTE_DISABLED`、`TIMEOUT`、`TASK_MISMATCH`、`OUTPUT_TOO_LARGE`、`DUPLICATE_RESULT`、`DISPATCH_UNKNOWN`、`WORKER_*`、`SCHEDULE_DISABLED` 等失败不触发；节点离线时在恢复在线后再创建一次。成功扫描、安装和升级不触发额外自检。
+`source` 为 `manual`（管理员发起）、`schedule`（定时扫描/自动升级）或 `auto`（自动升级后的刷新扫描、扫描失败后的自动诊断自检）。当某节点最新一次扫描为 `failed` 且错误属于可诊断范围时，服务端自动创建一个 `doctor` 批次（`source="auto"`，actor 沿用失败扫描的 actor），每个失败扫描最多一次；已有更新时间更晚的 `doctor` 批次（手动或自动）后不再触发，自动自检失败不会再次自检。`START_FAILED`、`REMOTE_DISABLED`、`TIMEOUT`、`TASK_MISMATCH`、`OUTPUT_TOO_LARGE`、`DUPLICATE_RESULT`、`DISPATCH_UNKNOWN`、`WORKER_*`、`SCHEDULE_DISABLED` 等失败不触发；节点离线时在恢复在线后再创建一次。成功扫描和手动安装/升级不触发额外自检。
 
 ## 采集器协议
 
-采集器执行 `doctor` 或 `scan` 时，在标准输出写入协议头、一个空格、单行 UTF-8 JSON 和一个 LF，成功退出 0，失败退出非零值。协议头的版本号必须与 JSON 的 `schema` 相同。v0.1.11 插件接受以下组合。
+采集器执行 `doctor` 或 `scan` 时，在标准输出写入协议头、一个空格、单行 UTF-8 JSON 和一个 LF，成功退出 0，失败退出非零值。协议头的版本号必须与 JSON 的 `schema` 相同。v0.1.12 插件接受以下组合。
 
 | 协议头 | `schema` | `collector_version` | 包记录 |
 | --- | ---: | --- | --- |
-| `PATCHKIT/2` | 2 | `0.1.11` | 精简字段 |
+| `PATCHKIT/2` | 2 | `0.1.12` | 精简字段 |
 
 当前版本采集器只输出 `PATCHKIT/2`。旧协议回包的读取兼容由插件代码保留，但不再作为当前协议文档的一部分。
 
 ### JSON 文档与样例
 
-[JSON Schema](result.schema.json) 定义了协议头之后的 JSON 对象。下表列出当前样例，`collector_version` 为 `0.1.11`。样例为便于阅读保留了缩进。实际传输时使用单行 JSON，前面加对应的协议头和空格，结尾加 LF。
+[JSON Schema](result.schema.json) 定义了协议头之后的 JSON 对象。下表列出当前样例，`collector_version` 为 `0.1.12`。样例为便于阅读保留了缩进。实际传输时使用单行 JSON，前面加对应的协议头和空格，结尾加 LF。
 
 | 场景 | 样例 |
 | --- | --- |

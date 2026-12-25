@@ -87,7 +87,7 @@ test('JSON Schema rejects mixed package formats, unknown versions and unexpected
     ...catalog.COLLECTOR_VERSIONS[1]
       .filter((version) => !catalog.COLLECTOR_VERSIONS[2].includes(version))
       .map((collector_version) => ({ ...compact, collector_version })),
-    { ...compact, collector_version: '0.1.12' },
+    { ...compact, collector_version: '0.1.13' },
     { ...compact, schema: 3 },
     { ...compact, packages: legacy.packages },
     { ...legacy, packages: compact.packages },

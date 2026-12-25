@@ -751,7 +751,7 @@ test('Worker version detection is read-only, numeric and independent of PackageK
   const data = await h.request('/nodes')
   assert.equal(data.workerTargetVersion, require(path.join(plugin, 'komari-plugin.json')).version)
   assert.equal(data.workerUpgradeAvailable, !!deployment.digest)
-  assert.equal(data.policy.autoUpgradeWorker, true)
+  assert.equal('autoUpgradeWorker' in data.policy, false)
   assert.equal(data.nodes[0].worker.status, 'unknown')
   assert.equal(workerStatus('1.2.9', '1.2.10'), 'outdated')
   assert.equal(workerStatus('1.10.1', '1.9.9'), 'newer')
@@ -761,7 +761,7 @@ test('Worker version detection is read-only, numeric and independent of PackageK
   }
   for (const [answer, status] of [
     ...outdatedCollectorVersions.map((version) => [version, 'outdated']),
-    [deployment.version, 'current'], ['0.1.12', 'newer'],
+    [deployment.version, 'current'], ['0.1.13', 'newer'],
   ]) {
     const id = await h.start({ nodes: [A], action: 'version' })
     const task = h.tasks.at(-1)
@@ -800,10 +800,7 @@ test('upgrade requires admin confirmation and cannot be smuggled into a scan or 
     assert.equal((await request({ ...upgrade, ...extra })).status, 400)
   }
   assert.equal((await h.request('/scans', { ...body, action: 'upgrade' })).status, 400)
-  h.config.autoUpgradeWorker = false
-  h.reload()
-  await h.request('/nodes')
-  assert.throws(() => h.svc.enqueue([A], 'upgrade', USER, 'schedule', new Map()), /INVALID_REQUEST/)
+  assert.throws(() => h.svc.enqueue([A], 'upgrade', USER, 'auto', new Map()), /INVALID_REQUEST/)
   if (!deployment.digest) assert.equal((await request(upgrade)).error, 'DEPLOY_UNAVAILABLE')
   h.config.workerDownloadPrefix = 'http://mirror.example.org'
   h.reload()
@@ -823,7 +820,7 @@ test('a mixed batch skips unknown, current, newer or busy nodes and never downgr
     await h.request('/nodes')
     assert.deepEqual((await submit()).map(e => e.error), ['WORKER_UNKNOWN', 'WORKER_UNKNOWN'])
     await h.start({ ...body, action: 'version' })
-    h.complete(h.tasks[0], '0.1.12')
+    h.complete(h.tasks[0], '0.1.13')
     await h.tick(2000)
     await h.start({ nodes: [B], action: 'doctor' })
     assert.deepEqual((await submit()).map(e => e.error), ['WORKER_NEWER', 'BUSY'])
@@ -900,54 +897,53 @@ test('an ambiguous or failed upgrade never implies an installed target', { skip:
 
 const hour = 3600000
 async function scheduleWorker(h, ids = [A]) {
-  Object.assign(h.config, { intervalHours: 1, jitterMinutes: 0, autoUpgradeWorker: true })
+  Object.assign(h.config, { intervalHours: 1, jitterMinutes: 0 })
   await h.request('/nodes')
+  const others = Object.keys(h.nodes).filter((id) => !ids.includes(id))
+  if (others.length) await h.request('/schedule', { nodes: others, enabled: false })
   await h.request('/schedule', { nodes: ids, enabled: true })
   await h.tick(hour)
 }
 
-test('scheduled scans are enabled by default once a Worker version is confirmed', async (t) => {
+test('scheduled scans are enabled by default for all machines, including existing ones', async (t) => {
   const h = harness(t)
   Object.assign(h.config, { intervalHours: 1, jitterMinutes: 0 })
-  await h.start({ ...body, action: 'version' })
-  assert.equal(h.tasks.length, 1)
-  // Unknown Worker versions are not scheduled and never produce failed scans.
-  assert.equal((await h.request('/nodes')).nodes.find((n) => n.uuid === A).scheduled, false)
-  h.complete(h.tasks[0], deployment.version + '\n')
-  await h.tick(2000)
-  let node = (await h.request('/nodes')).nodes.find((n) => n.uuid === A)
-  assert.equal(node.scheduled, true)
-  assert.equal(node.next_at, '2026-01-01T01:00:02.000Z')
-  assert.equal(h.tasks.length, 1)
+  const data = await h.request('/nodes')
+  assert.equal(data.nodes.length, 2)
+  for (const node of data.nodes) {
+    assert.equal(node.scheduled, true)
+    assert.equal(node.next_at, '2026-01-01T01:00:00.000Z')
+  }
+  assert.equal(h.tasks.length, 0)
   // No manual /schedule call: the next interval dispatches the scan itself.
   await h.tick(hour)
+  assert.equal(h.tasks.length, 1)
+  await h.tick(1000)
   assert.equal(h.tasks.length, 2)
-  assert.equal(h.tasks[1].clients[0], A)
-  assert.match(h.tasks[1].command, / scan$/)
-  assert.equal(h.svc.history(A)[0].source, 'schedule')
-  node = (await h.request('/nodes')).nodes.find((n) => n.uuid === A)
-  assert.equal(node.scheduled, true)
+  assert.deepEqual(h.tasks.map((task) => task.clients[0]).sort(), [A, B].sort())
+  for (const task of h.tasks) assert.match(task.command, / scan$/)
+  for (const id of [A, B]) assert.equal(h.svc.history(id)[0].source, 'schedule')
 })
 
 test('disabled default schedules persist across reloads and can be re-enabled', async (t) => {
   const h = harness(t)
   Object.assign(h.config, { intervalHours: 1, jitterMinutes: 0 })
-  await h.start({ ...body, action: 'version' })
-  h.complete(h.tasks[0], deployment.version + '\n')
-  await h.tick(2000)
-  assert.equal((await h.request('/nodes')).nodes.find((n) => n.uuid === A).scheduled, true)
-  await h.request('/schedule', { nodes: [A], enabled: false })
+  let nodes = (await h.request('/nodes')).nodes
+  assert.equal(nodes.every((n) => n.scheduled), true)
+  await h.request('/schedule', { nodes: [A, B], enabled: false })
   assert.equal((await h.request('/nodes')).nodes.find((n) => n.uuid === A).scheduled, false)
   h.reload()
   await h.tick(hour)
-  assert.equal(h.tasks.length, 1)
+  assert.equal(h.tasks.length, 0)
   assert.equal((await h.request('/nodes')).nodes.find((n) => n.uuid === A).scheduled, false)
   await h.request('/schedule', { nodes: [A], enabled: true })
   h.reload()
-  const node = (await h.request('/nodes')).nodes.find((n) => n.uuid === A)
-  assert.equal(node.scheduled, true)
+  nodes = (await h.request('/nodes')).nodes
+  assert.equal(nodes.find((n) => n.uuid === A).scheduled, true)
+  assert.equal(nodes.find((n) => n.uuid === B).scheduled, false)
   await h.tick(hour)
-  assert.equal(h.tasks.length, 2)
+  assert.equal(h.tasks.length, 1)
+  assert.equal(h.tasks[0].clients[0], A)
   assert.equal(h.svc.history(A)[0].source, 'schedule')
 })
 
@@ -1013,6 +1009,7 @@ test('scheduled scans record the collector_version they return as the current Wo
   const h = harness(t)
   Object.assign(h.config, { intervalHours: 1, jitterMinutes: 0 })
   await h.request('/nodes')
+  await h.request('/schedule', { nodes: [B], enabled: false })
   await h.request('/schedule', { nodes: [A], enabled: true })
   await h.tick(hour)
   assert.equal(h.tasks[0].command, expectedCommand('scan'))
@@ -1028,8 +1025,9 @@ test('scheduled scans auto-upgrade outdated versions by default and skip current
   { skip: !deployment.digest }, async (t) => {
     const h = harness(t)
     Object.assign(h.config, { intervalHours: 1, jitterMinutes: 0 })
-    assert.equal((await h.request('/nodes')).policy.autoUpgradeWorker, true)
-    await h.request('/schedule', { nodes: [A], enabled: true })
+    const data = await h.request('/nodes')
+    assert.equal('autoUpgradeWorker' in data.policy, false)
+    await h.request('/schedule', { nodes: [B], enabled: false })
     await h.tick(hour)
     assert.equal(h.tasks[0].command, expectedCommand('scan'))
     h.complete(h.tasks[0], oldScan)
@@ -1045,29 +1043,68 @@ test('scheduled scans auto-upgrade outdated versions by default and skip current
     h.complete(h.tasks[1], upgradeOK)
     await h.tick(2000)
     assert.equal(h.svc.describe(h.nodes[A]).worker.version, deployment.version)
-    // A later scheduled scan reporting the target version must not upgrade.
-    await h.tick(hour)
+    // A successful upgrade refreshes the snapshot with the new Worker so the
+    // package evidence is no longer the legacy unmarked value.
+    assert.equal(h.tasks.length, 3)
     assert.equal(h.tasks[2].command, expectedCommand('scan'))
+    assert.equal(h.svc.history(A)[0].source, 'auto')
     h.complete(h.tasks[2], currentScan)
     await h.tick(2000)
-    assert.equal(h.tasks.length, 3)
-    latest = h.svc.history(A)[0]
-    assert.equal(latest.action, 'scan')
-    assert.equal(latest.worker_version, deployment.version)
+    assert.equal(h.svc.history(A)[0].action, 'scan')
+    assert.equal(h.svc.history(A)[0].worker_version, deployment.version)
+    assert.deepEqual(h.svc.packages(A).payload.packages.map((p) => p.evidence), [
+      'packagekit.info.security', 'packagekit.info.normal',
+    ])
+    // A later scheduled scan reporting the target version must not upgrade.
+    await h.tick(hour)
+    assert.equal(h.tasks.length, 4)
+    assert.equal(h.tasks[3].command, expectedCommand('scan'))
+    h.complete(h.tasks[3], currentScan)
+    await h.tick(2000)
+    assert.equal(h.tasks.length, 4)
+    assert.equal(h.svc.history(A)[0].action, 'scan')
+    assert.equal(h.svc.history(A)[0].source, 'schedule')
   })
 
-test('automatic upgrades can be disabled without affecting version reporting',
+test('legacy saved autoUpgradeWorker=false is ignored and scheduled scans still auto-upgrade',
   { skip: !deployment.digest }, async (t) => {
     const h = harness(t)
     Object.assign(h.config, { intervalHours: 1, jitterMinutes: 0, autoUpgradeWorker: false })
-    assert.equal((await h.request('/nodes')).policy.autoUpgradeWorker, false)
-    await h.request('/schedule', { nodes: [A], enabled: true })
+    const data = await h.request('/nodes')
+    assert.equal('autoUpgradeWorker' in data.policy, false)
+    await h.request('/schedule', { nodes: [B], enabled: false })
     await h.tick(hour)
     h.complete(h.tasks[0], oldScan)
     await h.tick(2000)
-    assert.equal(h.tasks.length, 1)
+    assert.equal(h.tasks.length, 2)
+    assert.equal(h.tasks[1].command, workerCommand(defaultPrefix, '0.1.1'))
     assert.equal(h.svc.describe(h.nodes[A]).worker.version, '0.1.1')
-    assert.equal(h.svc.history(A)[0].action, 'scan')
+    assert.equal(h.svc.history(A)[0].action, 'upgrade')
+  })
+
+test('existing nodes with legacy snapshots auto-schedule and auto-upgrade after reload',
+  { skip: !deployment.digest }, async (t) => {
+    const h = harness(t)
+    Object.assign(h.config, { intervalHours: 1, jitterMinutes: 0 })
+    const scan = await h.start()
+    h.complete(h.tasks[0], oldScan)
+    await h.tick(2000)
+    // Simulate data migrated from an older plugin without a worker record.
+    fs.rmSync(path.join(h.root, 'nodes', A, 'worker.json'))
+    h.reload()
+    const data = await h.request('/nodes')
+    const node = data.nodes.find((n) => n.uuid === A)
+    assert.equal(node.scheduled, true)
+    assert.equal(node.worker.version, '0.1.1')
+    await h.request('/schedule', { nodes: [B], enabled: false })
+    await h.tick(hour)
+    const scheduled = h.tasks.at(-1)
+    assert.equal(scheduled.command, expectedCommand('scan'))
+    h.complete(scheduled, oldScan)
+    await h.tick(2000)
+    assert.equal(h.svc.history(A)[0].action, 'upgrade')
+    assert.equal(h.svc.history(A)[0].source, 'schedule')
+    assert.equal(h.svc.packages(A, scan).id, scan)
   })
 
 test('automatic upgrade holds after rollback through reload, history pruning and later scans',
@@ -1105,7 +1142,7 @@ test('automatic upgrade holds after rollback through reload, history pruning and
     assert.doesNotMatch(audit, /https:|PATCHKIT-UPGRADE/)
   })
 
-test('disabling automatic upgrades cancels queued work and leaves the already dispatched upgrade alone',
+test('stopping scheduled scans skips queued auto upgrades but leaves the already dispatched upgrade alone',
   { skip: !deployment.digest }, async (t) => {
     const h = harness(t)
     await scheduleWorker(h, [A, B])
@@ -1116,15 +1153,16 @@ test('disabling automatic upgrades cancels queued work and leaves the already di
     assert.equal(h.tasks.length, 3)
     const run = h.svc.history(A)[0].run_id
     assert.deepEqual(h.svc.run(run).map(e => e.status), ['waiting', 'pending'])
-    h.config.autoUpgradeWorker = false
-    h.reload()
-    await h.tick(121000)
+    await h.request('/schedule', { nodes: [B], enabled: false })
+    await h.tick(1000)
     assert.deepEqual(h.svc.run(run).map(e => e.status), ['waiting', 'skipped'])
-    assert.equal(h.svc.run(run)[1].error, 'AUTO_UPGRADE_DISABLED')
+    assert.equal(h.svc.run(run)[1].error, 'SCHEDULE_DISABLED')
     h.complete(h.tasks[2], upgradeOK)
-    await h.tick(6000)
+    await h.tick(2000)
     assert.equal(h.svc.run(run)[0].status, 'success')
-    assert.equal(h.tasks.length, 3)
+    // The upgraded node is refreshed once by a read-only automatic scan.
+    assert.equal(h.tasks.length, 4)
+    assert.equal(h.tasks[3].command, expectedCommand('scan'))
   })
 
 test('late Worker replies are audit only and an uncertain dispatch is never resubmitted',
@@ -1381,16 +1419,14 @@ test('deployment bootstrap downloads only the worker archive and has no legacy s
 test('manifest and management page expose no legacy authorization flow', () => {
   const manifest = require(path.join(plugin, 'komari-plugin.json'))
   const prefixHelp = manifest.configuration.data.find((item) => item.key === 'workerDownloadPrefix').help
-  const autoHelp = manifest.configuration.data.find((item) => item.key === 'autoUpgradeWorker').help
+  assert.equal(manifest.configuration.data.some((item) => item.key === 'autoUpgradeWorker'), false)
   assert.match(prefixHelp, /patchkit-linux-amd64/)
   assert.doesNotMatch(prefixHelp, /privilege|helper/i)
-  assert.match(autoHelp, /\/opt\/komari\/patchkit-agent/)
-  assert.doesNotMatch(autoHelp, /privilege|目录待授权|回滚/)
   for (const item of manifest.configuration.data) {
     if (typeof item.help === 'string')
       assert.doesNotMatch(item.help, /privilege-helper|Privilege Helper|目录待授权|自动回滚/)
   }
-  assert.doesNotMatch(manifest.description + prefixHelp + autoHelp,
+  assert.doesNotMatch(manifest.description + prefixHelp,
     /privilege-helper|Privilege Helper|目录待授权|自动回滚|检测权限/)
   assert.match(manifest.description, /\/usr\/bin\/sudo \/opt\/komari\/patchkit-agent deploy/)
   assert.match(manifest.description, /APT\/DNF/)
@@ -1419,7 +1455,7 @@ test('package table renders actual PackageKit InfoEnum evidence and guards the s
   assert.equal(basis('packagekit.info.bugfix'), 'PackageKit InfoEnum: bugfix')
   assert.equal(basis('packagekit.info.normal'), 'PackageKit InfoEnum: normal')
   assert.equal(basis('packagekit.info.unknown'), 'PackageKit InfoEnum: unknown')
-  assert.equal(basis('packagekit.info.unmarked'), '后端未标记')
+  assert.equal(basis('packagekit.info.unmarked'), '旧采集器未上报（需重新扫描）')
   assert.equal(basis(undefined), 'PackageKit InfoEnum: unknown')
 })
 
@@ -1791,6 +1827,7 @@ test('manual schedule timing, jitter, locks, expiry and retention preserve last 
   await h.tick(7 * 3600000)
   assert.equal(h.tasks.length, 0)
   await h.request('/nodes')
+  await h.request('/schedule', { nodes: [A], enabled: false })
   await h.request('/schedule', { nodes: [B], enabled: true })
   h.reload()
   await h.tick(6 * 3600000 - 1)

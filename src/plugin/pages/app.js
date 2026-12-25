@@ -168,7 +168,7 @@ const errors = {
   WORKER_CHANGED: '节点上的采集器版本与预期不符或无法读取，请重新检测版本后再操作。',
   UPGRADE_ROLLED_BACK: '旧版本升级任务已回滚到原版本。请先运行「节点自检」排查原因。',
   UPGRADE_ROLLBACK_FAILED: '旧版本升级任务回滚失败或有未处理的备份。请在节点上核对采集器和备份文件 .patchkit.previous。',
-  AUTO_UPGRADE_DISABLED: '已停用自动升级，跳过排队任务。',
+  AUTO_UPGRADE_DISABLED: '自动升级条件已变化，跳过排队任务。',
   START_FAILED: '采集器未能启动。请先勾选节点并点击「安装采集器」，或检查安装路径和执行权限。',
   GI_MISSING: '旧版采集器无法加载 PyGObject，请升级为原生采集器。',
   TYPELIB_MISSING: '旧版采集器缺少 PackageKitGlib 类型库，请升级为原生采集器。',
@@ -263,7 +263,7 @@ const aptNames = {
 }
 const aptStages = { starting: '准备中', downloading: '下载', installing: '安装', configuring: '配置', finished: '已结束' }
 const afterDeploy = '定时扫描默认开启；扫描失败时会自动运行一次节点自检排查原因。'
-const autoUpgradeScope = '定时扫描返回的采集器版本低于当前服务端目标时，会自动升级旧版采集器。'
+const autoUpgradeScope = '定时扫描返回的采集器版本低于当前服务端目标时，会自动升级旧版采集器；自动升级成功后会重新扫描刷新分类依据。'
 const remoteDisabled = (e) => e?.error === 'REMOTE_DISABLED' || e?.permissions?.remote === 'disabled'
 const validAgentUid = uid => Number.isInteger(uid) && uid >= 0 && uid < 4294967295
 const workerPath = '/opt/komari/patchkit-agent'
@@ -970,7 +970,6 @@ function showDeployment(action, chosen = inventory.filter((n) => selected.has(n.
 function showSchedule(nodes = inventory.filter((n) => selected.has(n.uuid)), returnNodeUuid = '') {
   if (!nodes.length || posting || !csrf || !policy) return
   const token = csrf
-  const autoUpgrade = policy.autoUpgradeWorker
   const list = el('ul', 'schedule')
   for (const n of nodes) {
     list.append(
@@ -988,7 +987,7 @@ function showSchedule(nodes = inventory.filter((n) => selected.has(n.uuid)), ret
   const disableBtn = button('停用', () => save(false), '', nodes.every((n) => !n.scheduled))
   const enableBtn = button('启用', () => save(true), 'primary', nodes.every((n) => n.scheduled))
   function save(enabled) {
-    if (token !== csrf || autoUpgrade !== policy.autoUpgradeWorker)
+    if (token !== csrf)
       return showSchedule(nodes.map((n) => nodeById(n.uuid)).filter(Boolean), returnNodeUuid)
     cancelBtn.disabled = true
     disableBtn.disabled = true
@@ -999,8 +998,8 @@ function showSchedule(nodes = inventory.filter((n) => selected.has(n.uuid)), ret
   drawer(
     '定时扫描',
     [
-      el('p', 'deployLead', '定时扫描默认开启：已确认采集器版本的节点会自动加入，无需手动启用。仅修改以下 ' + nodes.length + ' 台节点。每 ' + policy.intervalHours + ' 小时检查一次' + delay + '。停用后保持关闭，可在此重新启用。'),
-      ...(autoUpgrade ? [callout('warn', '已开启采集器自动升级。' + autoUpgradeScope)] : []),
+      el('p', 'deployLead', '定时扫描默认对所有机器开启：所有节点（包括已存在的节点）会自动加入，无需手动启用。仅修改以下 ' + nodes.length + ' 台节点。每 ' + policy.intervalHours + ' 小时检查一次' + delay + '。停用后保持关闭，可在此重新启用。'),
+      callout('warn', autoUpgradeScope),
       list,
     ],
     { footer: [cancelBtn, disableBtn, enableBtn] }
@@ -1345,7 +1344,7 @@ function restartBadge(value) {
   return el('span', entry[0], entry[1])
 }
 function classificationBasis(evidence) {
-  if (evidence === 'packagekit.info.unmarked') return '后端未标记'
+  if (evidence === 'packagekit.info.unmarked') return '旧采集器未上报（需重新扫描）'
   const prefix = 'packagekit.info.'
   const value = typeof evidence === 'string' && evidence.startsWith(prefix)
     ? evidence.slice(prefix.length) : 'unknown'

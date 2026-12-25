@@ -14,7 +14,7 @@
 
 ## 2. 安装采集器
 
-下载 v0.1.11 的 [komari-plugin-patchkit.zip](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.11/komari-plugin-patchkit.zip) 和 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.11/SHA256SUMS)。核对插件的 SHA-256 后，在 Komari 后台「插件管理」上传并启用 ZIP。
+下载 v0.1.12 的 [komari-plugin-patchkit.zip](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.12/komari-plugin-patchkit.zip) 和 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.12/SHA256SUMS)。核对插件的 SHA-256 后，在 Komari 后台「插件管理」上传并启用 ZIP。
 
 节点须允许远程任务，提供 `curl`、GNU `coreutils`、`sha256sum` 和 `mktemp`，并能访问下载地址。运行 Agent 的账号需要对 Agent 所在目录（经典安装为 `/opt/komari`）有写权限，才能更新 `/opt/komari/patchkit-agent`。
 
@@ -31,7 +31,7 @@
 
 默认使用 GitHub Releases。若节点无法访问 GitHub，可按以下步骤配置 HTTPS 镜像。
 
-1. 将 [patchkit-linux-amd64](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.11/patchkit-linux-amd64) 原样放到版本目录，例如 `https://mirror.example.com/patchkit/v0.1.11/`。若自行构建，请使用同一次[完整构建](../README.md#构建插件和采集器)的插件 ZIP 和采集器。不需要额外的脚本文件。
+1. 将 [patchkit-linux-amd64](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.12/patchkit-linux-amd64) 原样放到版本目录，例如 `https://mirror.example.com/patchkit/v0.1.12/`。若自行构建，请使用同一次[完整构建](../README.md#构建插件和采集器)的插件 ZIP 和采集器。不需要额外的脚本文件。
 2. 进入 **插件设置 → Komari PatchKit → 采集器安装与升级**，在 **Worker 二进制下载地址前缀** 中填入 `https://mirror.example.com/patchkit`，点「保存并重载」。
 
 前缀留空恢复默认值 `https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download`。插件去掉末尾斜杠，自动追加 `/v{版本号}/patchkit-linux-amd64`。修改前缀只影响新建批次，已排队和执行中的任务仍使用提交时的地址。
@@ -40,7 +40,7 @@
 
 ### 手动部署
 
-将同版本的 [patchkit-linux-amd64](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.11/patchkit-linux-amd64) 与 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.11/SHA256SUMS) 保存到节点管理员控制的目录并校验：
+将同版本的 [patchkit-linux-amd64](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.12/patchkit-linux-amd64) 与 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.12/SHA256SUMS) 保存到节点管理员控制的目录并校验：
 
 ```sh
 grep '  patchkit-linux-amd64$' SHA256SUMS | sha256sum -c -
@@ -86,9 +86,9 @@ worker=/opt/komari/patchkit-agent
 2. **筛选并升级。** 点顶部「待升级」筛选低版本节点，再逐个点开节点行，在详情中的采集器操作里点「升级采集器」。核对实际目标、版本变化、下载地址和安装位置后点「确认升级」。已匹配、高于目标或版本未知的节点不会升级；安装采集器仅在首次部署或同版本重装时可用。
 3. **核对结果。** 升级同样只下载、校验并原子替换 `/opt/komari/patchkit-agent`；本地已是目标版本时直接跳过。不自动运行 `doctor`、不创建备份、不回滚；升级后下一轮定时扫描会继续检查，只有上次扫描失败时才自动运行一次 `doctor` 排查。点「任务历史 → 只看采集器升级」查看原版本和目标版本。升级不会覆盖原有的自检和扫描快照。
 
-**自动升级默认开启。** 定时扫描成功时，采集器回包中的 `collector_version` 会作为当前采集器版本写入节点状态；若该版本与当前服务端目标版本不同且低于目标，插件会自动为在线节点创建一个 `upgrade` 批次升级到配套版本；返回当前版本不触发，高于目标不会降级。节点需仍在定时扫描列表中且未因上次升级失败而暂停自动重试。可在「插件设置 → Komari PatchKit → 采集器安装与升级」关闭「自动升级采集器」并保存重载；关闭开关或停用节点定时扫描会跳过尚未下发的自动升级，已下发的任务可能继续执行。升级失败、超时或状态不明后可在节点详情中手动重试升级。
+**自动升级始终生效。** 定时扫描成功时，采集器回包中的 `collector_version` 会作为当前采集器版本写入节点状态；若该版本与当前服务端目标版本不同且低于目标，插件会自动为在线节点创建一个 `upgrade` 批次升级到配套版本；返回当前版本不触发，高于目标不会降级。节点需仍在定时扫描列表中且未因上次升级失败而暂停自动重试。旧版插件保存的「自动升级关闭」配置不再生效，也没有关闭开关；停用节点定时扫描会跳过尚未下发的自动升级，已下发的任务可能继续执行。升级失败、超时或状态不明后可在节点详情中手动重试升级。自动升级成功后会立即自动重新扫描一次（来源「自动检查」），使新采集器上报当前版本与 PackageKit InfoEnum 分类依据；手动安装/升级不会自动发起扫描。
 
-**定时扫描默认开启。** 已确认采集器版本（成功检测版本、自检、扫描或部署）的节点会自动加入定时扫描，无需管理员逐个手动启用。首轮等待一个完整扫描间隔并应用随机错峰。管理员可在补丁管理页「定时扫描」中停用所选节点；停用状态会持久保存，重载后不会自动恢复，可再次手动启用。尚未确认采集器版本的节点不会自动加入，完成安装或版本确认后自动加入。
+**定时扫描默认对全部机器开启。** 所有节点（包括升级前已存在的节点，以及尚未确认采集器版本的节点）会自动加入定时扫描，无需管理员逐个手动启用。首轮等待一个完整扫描间隔并应用随机错峰；尚未安装采集器的节点会按时尝试并记录启动失败，安装采集器后即可正常扫描。管理员可在补丁管理页「定时扫描」中停用所选节点；停用状态会持久保存，重载后不会自动恢复，可再次手动启用。
 
 **扫描失败自动诊断。** 最近一次扫描失败且错误可由自检进一步定位时（例如 `BUS_UNAVAILABLE`、`SERVICE_UNAVAILABLE`、`TRANSACTION_FAILED`、`NOT_AUTHORIZED`、权限探测失败或无法解析的回包），插件自动为该节点创建一次 `doctor` 任务收集 PackageKit 服务、系统总线和权限信息，并显示在任务历史中（来源「自动检查」）。同一次失败只运行一次：已有更新的自检（手动或自动）后不再重复触发，自动自检失败不会再次自检；下一次扫描再次失败才会产生新的一次诊断。`START_FAILED`、`REMOTE_DISABLED`、`TIMEOUT`、`TASK_MISMATCH`、`OUTPUT_TOO_LARGE` 等自身已能说明原因的失败不触发自动自检；节点离线时暂不创建，恢复在线后补齐一次。成功扫描、安装和升级都不会额外运行自检。
 

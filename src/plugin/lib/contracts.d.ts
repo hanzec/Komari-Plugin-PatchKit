@@ -29,7 +29,6 @@ export type RunStatus =
   | 'pending' | 'sending' | 'waiting' | 'success' | 'skipped' | 'failed' | 'unknown' | 'timeout'
 
 export interface Policy {
-  autoUpgradeWorker: boolean
   intervalHours: number
   jitterMinutes: number
   concurrency: number

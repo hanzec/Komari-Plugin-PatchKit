@@ -73,7 +73,6 @@ function policy(config) {
     return fallback
   }
   return {
-    autoUpgradeWorker: config.autoUpgradeWorker === undefined ? true : config.autoUpgradeWorker === true,
     intervalHours: bounded('intervalHours', 6, 1, 168),
     jitterMinutes: bounded('jitterMinutes', 15, 0, 60),
     concurrency: bounded('concurrency', 5, 1, 5),
@@ -328,7 +327,7 @@ function engine(server, root, clock) {
     if (action === 'maintenance') {
       if (source !== 'manual' || ids.length !== 1 || !apt.validRequest(maintenance)) fail(400, 'INVALID_REQUEST')
     } else if (writesWorker(action)) {
-      if (source !== 'manual' && !(action === 'upgrade' && source === 'schedule' && settings.policy.autoUpgradeWorker))
+      if (source !== 'manual' && !(action === 'upgrade' && source === 'schedule'))
         fail(400, 'INVALID_REQUEST')
       if (!settings.workerDownloadPrefix) fail(503, 'DEPLOY_INVALID_PREFIX')
       if (!settings.workerUpgradeAvailable) fail(503, 'DEPLOY_UNAVAILABLE')
@@ -405,11 +404,11 @@ function engine(server, root, clock) {
     db.audit(enabled ? 'schedule_enabled' : 'schedule_disabled', { actor, nodes: ids })
   }
 
-  // Scheduled scanning is on by default: once a node has a confirmed Worker
-  // version it joins the schedule automatically unless an administrator
+  // Scheduled scanning is on by default for every node, including existing
+  // nodes without a confirmed Worker version, unless an administrator
   // explicitly disabled that node. Explicit opt-out survives reloads.
   function autoSchedule(id) {
-    if (!settings || schedule[id] || autoDisabled.has(id) || worker(id).version === null) return false
+    if (!settings || schedule[id] || autoDisabled.has(id)) return false
     schedule[id] = nextScan(AUTO_ACTOR, settings.policy)
     db.saveSchedules(schedule)
     return true
@@ -487,7 +486,7 @@ function engine(server, root, clock) {
   }
 
   function autoEligible(id, actor, reported) {
-    if (!settings.policy.autoUpgradeWorker || !settings.workerUpgradeAvailable) return false
+    if (!settings.workerUpgradeAvailable) return false
     const scheduled = schedule[id]
     if (!scheduled || scheduled.actor !== actor) return false
     const state = worker(id)
@@ -506,6 +505,23 @@ function engine(server, root, clock) {
       eligible.push({ id: e.uuid, actor: run.actor })
     }
     for (const [actor, ids] of groupByActor(eligible)) enqueue(ids, 'upgrade', actor, 'schedule', nodes)
+  }
+
+  // A successful unattended upgrade changed the Worker binary. Run one
+  // read-only scan so the node summary, package evidence and snapshot come
+  // from the new binary instead of waiting for the next scheduled interval.
+  async function autoRefreshWorkers(refreshes) {
+    if (!refreshes.length) return
+    let nodes
+    try {
+      nodes = await inventory(server, true)
+    } catch (_) {
+      return
+    }
+    if (stopped) return
+    const eligible = refreshes.filter(({ id }) => nodes.get(id)?.online === true && !locks.has(id))
+    if (!eligible.length) return
+    for (const [actor, ids] of groupByActor(eligible)) enqueue(ids, 'scan', actor, 'auto', nodes)
   }
 
   async function dispatch(run, e, nodes) {
@@ -710,6 +726,7 @@ function engine(server, root, clock) {
         .slice(0, 5))
         await poll(pair, true)
       const completed = []
+      const refreshed = []
       let live
       const online = async (id) => {
         if (!live) live = await inventory(server, true)
@@ -723,6 +740,11 @@ function engine(server, root, clock) {
           const { run, e } = pair
           if (run.action === 'maintenance' && e.status === 'waiting' && !stopped)
             await sampleMaintenance(run, e, online)
+          // Only unattended upgrades need an immediate refresh; manual deploys
+          // and upgrades keep their existing flow so the operator can inspect
+          // the result without an extra task racing the next action.
+          if (run.action === 'upgrade' && run.source === 'schedule' && e.status === 'success')
+            refreshed.push({ id: e.uuid, actor: run.actor })
           if (run.action === 'scan' && run.source === 'schedule' && e.status === 'success' &&
             e.worker_version && e.worker_version !== deployment.version &&
             autoEligible(e.uuid, run.actor, e.worker_version)) completed.push(pair)
@@ -732,6 +754,7 @@ function engine(server, root, clock) {
         }
       }
       await scheduleUpgrades(completed)
+      await autoRefreshWorkers(refreshed)
       await autoDiagnose()
       await scheduleDue()
       const all = Array.from(locks.values())

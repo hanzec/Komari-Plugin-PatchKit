@@ -182,21 +182,19 @@ class Api:
             item.get("key") == "workerDownloadPrefix" and item["type"] == "string"
             and item["default"] == RELEASE_PREFIX for item in form["data"]
         ), "Missing managed worker download prefix or wrong default")
-        check(defaults["autoUpgradeWorker"] is True and self.nodes()["policy"]["autoUpgradeWorker"] is True
-              and any(item.get("key") == "autoUpgradeWorker" and item["type"] == "switch"
-                      and item["default"] is True for item in form["data"]),
-              "Automatic Worker upgrades must be on by default")
+        check("autoUpgradeWorker" not in defaults and all(
+            item.get("key") != "autoUpgradeWorker" for item in form["data"]),
+            "Automatic Worker upgrades must be always on")
         check(defaults["maxOutputKiB"] == 4096 and any(
             item.get("key") == "maxOutputKiB" and item["type"] == "number" and item["default"] == 4096
             for item in form["data"]
         ), "Missing managed collector output limit or wrong default")
         for saved in (dict(defaults, intervalHours=2, jitterMinutes=0, concurrency=1,
-                           maxOutputKiB=64, autoUpgradeWorker=False),
+                           maxOutputKiB=64),
                       dict(defaults, maxOutputKiB=8192),
                       dict(defaults, maxOutputKiB=OUTPUT_KIB)):
             self.request("admin/plugin/configuration", {"short": "patchkit", "data": saved})
             policy = self.nodes()["policy"]
-            check(policy["autoUpgradeWorker"] is saved["autoUpgradeWorker"], "Worker upgrade switch not reloaded")
             check(policy["maxOutputKiB"] == saved["maxOutputKiB"] and all(saved[k] == v for k, v in policy.items()),
                   "Settings not applied after reload")
         try:

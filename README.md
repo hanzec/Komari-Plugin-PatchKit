@@ -2,11 +2,11 @@
 
 Komari 管理员可用原版 Agent 安装和升级 PatchKit 采集器（Worker），盘点 Linux 节点的软件包更新，查看安全标记、重启提示、历史快照和失败原因。自检和扫描不会主动刷新仓库或安装系统补丁。管理员可单独确认 Debian / Ubuntu 的 APT 或 Rocky / RHEL 等系统的 DNF/DNF5 软件包维护。
 
-## v0.1.11 Komari 后台风格对齐与界面精简
+## v0.1.12 修复默认定时扫描与自动升级
 
-[下载 v0.1.11](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.11) · [发布说明](doc/RELEASE.md) · [节点部署与排障](doc/deployment.md)
+[下载 v0.1.12](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/tag/v0.1.12) · [发布说明](doc/RELEASE.md) · [节点部署与排障](doc/deployment.md)
 
-本版将管理页整体对齐 Komari 后台设计体系（Radix Themes Iris / Slate 色阶），同源嵌入时实时同步宿主后台的浅色/深色模式与全部 26 种主题色；移除主列表常驻的采集器版本信息栏，并将批量操作栏改为勾选节点后按需浮现，同时在节点详情抽屉中补齐单节点检查更新、节点自检与定时扫描快捷入口。默认定时扫描、失败后自动诊断、采集器版本回报与自动升级、软件包 InfoEnum 分类依据及来源校验保持不变。
+本版修复自动升级与分类依据未生效的问题：**所有机器（包括升级前已存在的节点）默认加入定时扫描**，无需先确认采集器版本或手动启用；**自动升级始终生效**，旧版保存的自动升级关闭配置不再阻止升级；自动升级成功后会立即自动重新扫描，让新采集器上报 PackageKit 实际 InfoEnum 刷新「分类依据」。旧采集器尚未上报时，该列显示「旧采集器未上报（需重新扫描）」，不再误显示为「后端未标记」。
 
 补丁管理页在任务运行期间每 2 秒、空闲时每 5 秒自动刷新状态，窗口恢复时立即刷新。安装或升级失败时保留真实错误原因和部署日志，不再误报采集器需要重新安装。
 
@@ -32,11 +32,11 @@ Komari 管理员可用原版 Agent 安装和升级 PatchKit 采集器（Worker�
 
 **在页面确认或在终端执行升级命令后，包管理器不再提示确认**，可能影响运行中的服务。维护操作只调用对应发行版的包管理器；请先阅读[软件包维护说明](doc/deployment.md#软件包维护apt--dnf)。
 
-## 安装 v0.1.11
+## 安装 v0.1.12
 
 **先更新服务端插件，再更新采集器。** 插件可检测采集器版本、运行自检和只读扫描。软件包维护需要采集器与插件版本一致。Linux x86-64 采集器静态链接 musl 和 PackageKit 客户端。查询更新仍需系统 D-Bus、PackageKit 服务和发行版后端。
 
-1. 下载 [komari-plugin-patchkit.zip](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.11/komari-plugin-patchkit.zip) 和 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.11/SHA256SUMS)，核对插件的 SHA-256。已有部署请先暂停定时扫描并备份插件数据和旧采集器。
+1. 下载 [komari-plugin-patchkit.zip](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.12/komari-plugin-patchkit.zip) 和 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.12/SHA256SUMS)，核对插件的 SHA-256。已有部署请先暂停定时扫描并备份插件数据和旧采集器。
 2. 在 Komari 后台「插件管理」上传插件 ZIP，审阅权限后启用。节点需允许远程任务，提供 `curl`、GNU `coreutils` 和 `mktemp`，并能访问 GitHub Releases 或[自定义 HTTPS 镜像](doc/deployment.md#配置下载镜像)。离线节点可[手动部署](doc/deployment.md#手动部署)。
 3. 进入 **插件设置 → Komari PatchKit → 打开补丁管理**。点开新节点行，在详情中的采集器操作里点 **安装采集器**。采集器下载到 `/opt/komari/patchkit-agent`（与 Komari Agent 的可执行文件同目录）。版本低于目标时，在对应节点详情中点 **升级采集器**。
 4. 确认目标节点和下载源。安装成功后节点会自动加入默认定时扫描；需要立即盘点时可点 **检查更新**（也可手动点节点自检）。点节点行查看软件包、[待重启服务](doc/deployment.md#查看待重启服务)和任务历史；上次扫描失败时会自动运行一次节点自检查找原因。需要主动刷新索引或升级软件包时，再按[软件包维护](doc/deployment.md#软件包维护apt--dnf)的提示让 root 执行 `deploy` 安装 hooks。
@@ -45,7 +45,7 @@ Komari 管理员可用原版 Agent 安装和升级 PatchKit 采集器（Worker�
 
 目标版本由当前插件构建决定。**检测版本、安装采集器和升级采集器都在点开节点行后的详情中**（勾选多台节点时会浮现批量操作栏用于检查更新、节点自检与定时扫描；单节点详情抽屉内也可直接执行这些操作）。点开节点行，在操作栏中点 **检测版本** 读取 `--version`，无需 PackageKit。可在状态筛选中选择 **采集器待升级** 筛选低于目标的节点，再逐个点开节点行点 **升级采集器**，核对版本、节点和下载地址后点 **确认升级**。仅首次安装或重装同版本时使用 **安装采集器**。
 
-安装和升级都只下载、校验并原子替换 `/opt/komari/patchkit-agent`；如果本地已经是目标版本会直接跳过下载。升级不自动运行 `doctor`，也不创建备份或自动回滚；升级后节点仍按默认定时扫描安排下一次检查，只有上次扫描失败时才会自动运行一次节点自检排查原因。点节点行进入 **任务历史 → 只看采集器升级** 查看版本变化。**自动升级默认开启**：定时扫描成功回包中的 `collector_version` 就是当前采集器版本，若与当前服务端目标版本不同且低于目标、节点在线，将自动升级到配套版本；高于目标不降级，升级失败或状态不明会暂停同版本自动重试，可在节点详情中手动升级。可在插件设置中关闭自动升级。详见[升级](doc/deployment.md#升级)。
+安装和升级都只下载、校验并原子替换 `/opt/komari/patchkit-agent`；如果本地已经是目标版本会直接跳过下载。升级不自动运行 `doctor`，也不创建备份或自动回滚；升级后节点仍按默认定时扫描安排下一次检查，只有上次扫描失败时才会自动运行一次节点自检排查原因。点节点行进入 **任务历史 → 只看采集器升级** 查看版本变化。**自动升级始终生效**：定时扫描成功回包中的 `collector_version` 就是当前采集器版本，若与当前服务端目标版本不同且低于目标、节点在线，将自动升级到配套版本；高于目标不降级，升级失败或状态不明会暂停同版本自动重试，可在节点详情中手动升级。自动升级成功后会立即自动重新扫描一次，刷新采集器版本与软件包「分类依据」；手动安装/升级不自动发起扫描。详见[升级](doc/deployment.md#升级)。
 
 所有账号统一使用 `/opt/komari/patchkit-agent`；二进制归运行 Agent 的账号所有。`/opt/komari/patchkit/` 下的 hooks、状态数据由 root 执行 `deploy` 时创建；
 
@@ -59,11 +59,11 @@ Komari 管理员可用原版 Agent 安装和升级 PatchKit 采集器（Worker�
 
 **为什么安装成功，自检仍报错？** 安装只核对文件和版本。`doctor` 还要发起真实查询。`BUS_UNAVAILABLE` 表示系统总线不可达，`SERVICE_UNAVAILABLE` 表示无法读取 PackageKit 的服务状态。请按[节点排障说明](doc/deployment.md#常见问题)检查节点上的服务和 Agent 权限。重新部署采集器不会补装这些服务。
 
-**安装后会自动扫描吗？** 会。定时扫描默认开启，已确认采集器版本的节点会自动加入，无需手动启用；首轮会等待一个完整间隔并错峰，需要立即盘点时请手动点击「检查更新」。可在「定时扫描」中停用所选节点，停用状态会在重载后保留，也可再次启用；停用后跳过尚未下发的定时任务，正在运行的查询会继续返回结果。
+**安装后会自动扫描吗？** 会。定时扫描默认对**所有机器（包括升级前已存在的节点）**开启，无需先确认采集器版本或手动启用；首轮会等待一个完整间隔并错峰，需要立即盘点时请手动点击「检查更新」。可在「定时扫描」中停用所选节点，停用状态会在重载后保留，也可再次启用；停用后跳过尚未下发的定时任务，正在运行的查询会继续返回结果。
 
 **扫描失败后怎么办？** 不需要手动触发自检，也不需要手动点「检查更新」。上次扫描失败（采集器返回可诊断的错误）时，插件会自动运行一次节点自检 `doctor` 收集具体原因（例如系统 D-Bus、PackageKit 服务或查询权限问题）；同一次失败只运行一次，自动自检本身失败也不会循环重试，成功扫描不会额外执行自检。`START_FAILED`、`REMOTE_DISABLED`、`TIMEOUT`、协议/任务错配或输出超限等已能直接定位的失败不会重复自检；节点离线时会在恢复在线后再补齐这一次诊断。仍可在「节点自检」中手动执行检查。
 
-**采集器会自动升级吗？** 会。自动升级默认开启；定时扫描成功回包中的 `collector_version` 就是当前采集器版本，若与当前服务端目标不同且低于目标、节点在线，插件会自动升级到配套版本。返回当前版本不触发，高于目标不降级，不会首次安装采集器或更新 Komari Agent。升级失败、超时或状态不明后暂停同一目标的自动重试，可在节点详情中点 **升级采集器** 手动重试；也可在插件设置中关闭自动升级。
+**采集器会自动升级吗？** 会。自动升级始终生效，无需开启开关；旧版本保存的自动升级关闭配置会被忽略。定时扫描成功回包中的 `collector_version` 就是当前采集器版本，若与当前服务端目标不同且低于目标、节点在线，插件会自动升级到配套版本。返回当前版本不触发，高于目标不降级，不会首次安装采集器或更新 Komari Agent。升级失败、超时或状态不明后暂停同一目标的自动重试，可在节点详情中点 **升级采集器** 手动重试。自动升级成功后会自动重新扫描一次，刷新分类依据。
 
 ## 原生插件配置
 
@@ -75,18 +75,17 @@ Komari 管理员可用原版 Agent 安装和升级 PatchKit 采集器（Worker�
 | 单节点回包上限 | 4096 KiB（4 MiB） | 64–8192 KiB 的整数，仅对新建自检和扫描任务生效 |
 | 采集过期时间 | 12 小时 | 1–720 小时 |
 | Worker 二进制下载地址前缀 | 本项目 GitHub Releases | HTTPS 目录，留空恢复默认，仅影响新建安装和升级任务 |
-| 自动升级采集器 | 开启 | 定时扫描返回的采集器版本低于当前服务端目标时自动升级；不会首次安装、降级或更新 Komari Agent |
 | 任务历史 / 操作审计 | 30 / 90 天 | 分别为 1–365 天，任务历史含升级记录 |
 | 管理后台来源 | 空 | 填写完整来源，例如 `https://monitor.example.com`，不带路径或末尾斜杠；留空时自动使用浏览器提交的站点 URL（Origin）校验 |
 
-在 **插件设置 → Komari PatchKit → 采集器安装与升级** 修改下载前缀或自动升级开关后点「保存并重载」。默认前缀为 `https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download`。使用[自定义镜像](doc/deployment.md#配置下载镜像)时，请在前缀下的 `v0.1.11/` 目录提供 `patchkit-linux-amd64`。
+在 **插件设置 → Komari PatchKit → 采集器安装与升级** 修改下载前缀后点「保存并重载」。默认前缀为 `https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download`。使用[自定义镜像](doc/deployment.md#配置下载镜像)时，请在前缀下的 `v0.1.12/` 目录提供 `patchkit-linux-amd64`。
 
 数值应填整数，越界时记录告警并采用默认值。调整间隔或错峰时间会为已启用定时扫描的节点重新计时。配置保存由 Komari 负责，重载后旧页面如提示 CSRF 校验失败，请刷新列表。插件使用同源请求，提交必须携带有效的浏览器 Origin、用户令牌和 JSON 请求体。Komari 1.7.0 插件请求对象不提供 Host；管理后台来源留空时自动使用浏览器提交的 Origin 作为站点 URL 校验（不再要求 `Sec-Fetch-Site: same-origin`，但该头存在时仍拒绝非 same-origin，Referer 存在时必须与 Origin 同源）。显式填写来源后按该来源严格匹配。反向代理应保留浏览器提交的 Origin、Referer 和 Fetch Metadata。
 
 ## 如何解读结果
 
 - 成功扫描按完整 PackageKit ID 去重。已安装版本按包名和架构关联，可保留多版本内核。候选版本中的 epoch 和 release 原样保留。
-- **分类依据来自 PackageKit 返回的 `InfoEnum` 实际值**，例如 `security`、`important`、`critical`、`bugfix`、`enhancement`、`normal`、`low`、`unknown`，节点详情「分类依据」列逐包展示 `PackageKit InfoEnum: <值>`。只有 `PK_INFO_ENUM_SECURITY` 计入安全标记；其余分类未知，但会显示实际 InfoEnum 以便判断原因。仓库名带 security 也不能替代该标记。此工具不判断 CVE 或主机安全性。
+- **分类依据来自 PackageKit 返回的 `InfoEnum` 实际值**，例如 `security`、`important`、`critical`、`bugfix`、`enhancement`、`normal`、`low`、`unknown`，节点详情「分类依据」列逐包展示 `PackageKit InfoEnum: <值>`。只有 `PK_INFO_ENUM_SECURITY` 计入安全标记；其余分类未知，但会显示实际 InfoEnum 以便判断原因。仓库名带 security 也不能替代该标记。旧采集器的回包不含 InfoEnum 依据，更新前的旧快照会显示「旧采集器未上报（需重新扫描）」；自动升级成功或手动重新扫描后即显示实际值。此工具不判断 CVE 或主机安全性。
 - 扫描按服务端接收时间判断过期。仓库元数据刷新时间没有可核实的来源时为未知。自检和扫描不主动刷新仓库，后端可能访问网络、更新缓存或获取变更日志。
 - 当前重启标志来自 `/run/reboot-required`。缺少标志时显示未知。包详情的重启建议单独展示。
 - 明细放不下时，采集器保留准确计数和可容纳的完整包记录，标记清单已截断。分页和筛选只覆盖收到的明细。
