@@ -1,6 +1,6 @@
 # PatchKit v1 内部接口
 
-本文描述 v0.1.10。此版本由插件通过 Agent 短命令把采集器下载到 `/opt/komari/patchkit-agent`，维护 hooks 和运行数据位于 `/opt/komari/patchkit/`；支持 APT 与 DNF 软件包维护。部署失败时回包附带的有界日志保存为条目 `deployment_log`。
+本文描述 v0.1.11。此版本由插件通过 Agent 短命令把采集器下载到 `/opt/komari/patchkit-agent`，维护 hooks 和运行数据位于 `/opt/komari/patchkit/`；支持 APT 与 DNF 软件包维护。部署失败时回包附带的有界日志保存为条目 `deployment_log`。
 
 同源前缀为 `/api/patchkit/v1`。所有请求都要求 Komari 用户会话、admin 角色、用户 UUID 和实时节点范围。1.7.0 用户管理员拥有全局节点权限。访客返回 401，非管理员、Agent、API Key 或越界访问返回 403。服务端仅从当前清单投影 UUID、名称、分组及在线状态，已被移除的节点不会出现在接口中。
 
@@ -164,17 +164,17 @@ musl 全静态构建会将配套采集器的 SHA-256 写入插件。单独编译
 
 ## 采集器协议
 
-采集器执行 `doctor` 或 `scan` 时，在标准输出写入协议头、一个空格、单行 UTF-8 JSON 和一个 LF，成功退出 0，失败退出非零值。协议头的版本号必须与 JSON 的 `schema` 相同。v0.1.10 插件接受以下组合。
+采集器执行 `doctor` 或 `scan` 时，在标准输出写入协议头、一个空格、单行 UTF-8 JSON 和一个 LF，成功退出 0，失败退出非零值。协议头的版本号必须与 JSON 的 `schema` 相同。v0.1.11 插件接受以下组合。
 
 | 协议头 | `schema` | `collector_version` | 包记录 |
 | --- | ---: | --- | --- |
-| `PATCHKIT/2` | 2 | `0.1.10` | 精简字段 |
+| `PATCHKIT/2` | 2 | `0.1.11` | 精简字段 |
 
 当前版本采集器只输出 `PATCHKIT/2`。旧协议回包的读取兼容由插件代码保留，但不再作为当前协议文档的一部分。
 
 ### JSON 文档与样例
 
-[JSON Schema](result.schema.json) 定义了协议头之后的 JSON 对象。下表列出当前样例，`collector_version` 为 `0.1.10`。样例为便于阅读保留了缩进。实际传输时使用单行 JSON，前面加对应的协议头和空格，结尾加 LF。
+[JSON Schema](result.schema.json) 定义了协议头之后的 JSON 对象。下表列出当前样例，`collector_version` 为 `0.1.11`。样例为便于阅读保留了缩进。实际传输时使用单行 JSON，前面加对应的协议头和空格，结尾加 LF。
 
 | 场景 | 样例 |
 | --- | --- |

@@ -19,6 +19,113 @@ let batch,
   returnFocus,
   backdropDown = false
 
+const HOST_RADIX_TOKENS = [
+  ...Array.from({ length: 12 }, (_, i) => '--accent-' + (i + 1)),
+  ...Array.from({ length: 12 }, (_, i) => '--accent-a' + (i + 1)),
+  '--accent-contrast',
+  '--accent-surface',
+  '--accent-indicator',
+  ...Array.from({ length: 12 }, (_, i) => '--gray-' + (i + 1)),
+  ...Array.from({ length: 12 }, (_, i) => '--gray-a' + (i + 1)),
+  '--color-panel-solid',
+]
+
+function readStoredAppearance() {
+  try {
+    const raw = localStorage.getItem('appearance')
+    if (!raw) return 'system'
+    const parsed = raw.startsWith('"') ? JSON.parse(raw) : raw
+    return ['light', 'dark', 'system'].includes(parsed) ? parsed : 'system'
+  } catch {
+    return 'system'
+  }
+}
+
+function initHostThemeSync() {
+  const root = document.documentElement
+  const media = typeof window.matchMedia === 'function'
+    ? window.matchMedia('(prefers-color-scheme: dark)')
+    : null
+  let parentDoc = null
+  try {
+    if (window.self !== window.top) {
+      root.classList.add('in-iframe')
+      parentDoc = window.parent?.document || null
+    }
+  } catch {
+    parentDoc = null
+  }
+
+  function applyTheme() {
+    let isDark = Boolean(media?.matches)
+    let themeRoot = null
+    if (parentDoc) {
+      themeRoot = parentDoc.querySelector('.theme-root, .radix-themes')
+      if (parentDoc.documentElement.classList.contains('dark') || themeRoot?.classList.contains('dark')) {
+        isDark = true
+      } else if (
+        themeRoot?.classList.contains('light') ||
+        parentDoc.documentElement.classList.contains('light') ||
+        themeRoot
+      ) {
+        isDark = parentDoc.documentElement.classList.contains('dark')
+      } else {
+        const stored = readStoredAppearance()
+        if (stored === 'dark') isDark = true
+        else if (stored === 'light') isDark = false
+      }
+    } else {
+      const stored = readStoredAppearance()
+      if (stored === 'dark') isDark = true
+      else if (stored === 'light') isDark = false
+    }
+
+    root.dataset.theme = isDark ? 'dark' : 'light'
+    root.style.colorScheme = isDark ? 'dark' : 'light'
+
+    if (themeRoot && parentDoc?.defaultView) {
+      const computed = parentDoc.defaultView.getComputedStyle(themeRoot)
+      for (const prop of HOST_RADIX_TOKENS) {
+        const val = computed.getPropertyValue(prop).trim()
+        if (val) root.style.setProperty(prop, val)
+        else root.style.removeProperty(prop)
+      }
+    }
+  }
+
+  applyTheme()
+  media?.addEventListener?.('change', applyTheme)
+  window.addEventListener('storage', (event) => {
+    if (!event.key || event.key === 'appearance' || event.key === 'color') applyTheme()
+  })
+
+  if (parentDoc && typeof MutationObserver === 'function') {
+    let frame = 0
+    const schedule = () => {
+      cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(applyTheme)
+    }
+    const observer = new MutationObserver(schedule)
+    observer.observe(parentDoc.documentElement, {
+      attributes: true,
+      attributeFilter: ['class', 'style', 'data-theme'],
+    })
+    const hostThemeEl = parentDoc.querySelector('.theme-root, .radix-themes')
+    if (hostThemeEl) {
+      observer.observe(hostThemeEl, {
+        attributes: true,
+        attributeFilter: ['class', 'style', 'data-accent-color', 'data-gray-color'],
+      })
+    }
+    window.addEventListener('pagehide', () => {
+      cancelAnimationFrame(frame)
+      observer.disconnect()
+    }, { once: true })
+  }
+}
+
+initHostThemeSync()
+
 const errors = {
   UNAUTHORIZED: '会话已过期，请重新登录 Komari。',
   FORBIDDEN: '需要管理员会话和相应的节点权限。',
@@ -97,19 +204,36 @@ function explainEntry(e) {
   return (typeof step === 'string' ? '失败步骤「' + step + '」(' + e.deployment_step + ')。' : '') + explain(e.error)
 }
 const rootDeployCommand = '/usr/bin/sudo /opt/komari/patchkit-agent deploy'
+function callout(tone, text, iconName = tone === 'good' ? 'checkCircle' : tone === 'blue' ? 'info' : 'alert') {
+  return el('div', 'notice ' + tone, el('span', 'noticeIcon', svgIcon(iconName)), el('span', '', text))
+}
 function rootDeployGuide(e) {
   if (!['PERMISSION_REQUIRED', 'SUDO_MISSING'].includes(e?.error)) return null
   const missingSudo = e.error === 'SUDO_MISSING'
+  const copyBtn = iconButton('复制命令', 'copy', async () => {
+    try {
+      await navigator.clipboard.writeText(rootDeployCommand)
+      copyBtn.lastChild.textContent = '已复制'
+      setTimeout(() => {
+        if (copyBtn.isConnected) copyBtn.lastChild.textContent = '复制命令'
+      }, 1800)
+    } catch {
+      // Clipboard API may be unavailable in insecure HTTP contexts; command remains selectable.
+    }
+  }, 'soft copyCmdBtn')
   return el('div', 'notice warn rootDeployGuide',
-    el('span', '', missingSudo
-      ? '请先安装 sudo，再由节点管理员以 root 在目标节点执行以下命令安装维护助手与 sudo 规则：'
-      : '请由节点管理员以 root 在目标节点执行以下命令安装维护助手与 sudo 规则，完成后重试：'),
+    el('div', 'rootDeployHead',
+      el('span', '', missingSudo
+        ? '请先安装 sudo，再由节点管理员以 root 在目标节点执行以下命令安装维护助手与 sudo 规则：'
+        : '请由节点管理员以 root 在目标节点执行以下命令安装维护助手与 sudo 规则，完成后重试：'),
+      copyBtn
+    ),
     el('pre', 'rootDeployCommand', el('code', '', rootDeployCommand)))
 }
 function errorBlock(e, panel = false) {
   const tone = remoteDisabled(e) ? 'neutral' : 'bad'
   const notice = panel
-    ? el('div', 'notice ' + tone, el('span', 'noticeIcon', svgIcon('alert')), el('span', '', explainEntry(e)))
+    ? callout(tone, explainEntry(e), 'alert')
     : el('div', 'eventError ' + tone, explainEntry(e))
   return [notice, deploymentLog(e), rootDeployGuide(e)].filter(Boolean)
 }
@@ -170,19 +294,6 @@ function workerBadge(worker) {
   if (worker?.status === 'newer') return el('span', 'miniTag blue', '高于目标')
   return el('span', 'meta', workerVersion(worker))
 }
-function renderWorkerBar() {
-  const count = inventory.filter(filters.outdated).length
-  $('outdated').textContent = '待升级 ' + count
-  $('outdated').disabled = !csrf
-  $('outdated').setAttribute('aria-pressed', $('status').value === 'outdated')
-  $('workerTarget').textContent = '目标版本 ' + (workerTargetVersion ? 'v' + workerTargetVersion : '—')
-  $('autoUpgrade').textContent = policy?.autoUpgradeWorker ? '自动升级已开启' : '自动升级已关闭'
-  const hint = $('workerHint')
-  if (!workerUpgradeAvailable)
-    hint.textContent = workerDownloadUrl ? errors.DEPLOY_UNAVAILABLE : errors.DEPLOY_INVALID_PREFIX
-  else hint.textContent = policy?.autoUpgradeWorker ? autoUpgradeScope : ''
-  hint.hidden = !csrf || !hint.textContent
-}
 
 // Static SVG icon geometry (never interpolate dynamic data into SVG markup).
 const ICONS = {
@@ -198,6 +309,9 @@ const ICONS = {
   version: [['circle', { cx: '10', cy: '10', r: '7' }], ['path', { d: 'm15 15 6 6M7 10l2 2 4-4' }]],
   install: [['path', { d: 'M12 3v12M7 10l5 5 5-5M3 15v4a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-4' }]],
   upgrade: [['path', { d: 'm5 10 7-7 7 7M12 3v13M4 20h16' }]],
+  scan: [['path', { d: 'M3 8V5a2 2 0 0 1 2-2h3M16 3h3a2 2 0 0 1 2 2v3M21 16v3a2 2 0 0 1-2 2h-3M8 21H5a2 2 0 0 1-2-2v-3M2 12h20' }]],
+  doctor: [['path', { d: 'M4 5h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2ZM5 12h3l2-4 4 8 2-4h3' }]],
+  copy: [['rect', { x: '9', y: '9', width: '13', height: '13', rx: '2' }], ['path', { d: 'M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1' }]],
 }
 
 function svgIcon(name, cls = '') {
@@ -328,8 +442,12 @@ function matchingWorker(node, entry) {
     (entry?.status === 'success' && entry.worker_version === workerTargetVersion))
 }
 function pager(container, current, size, total, unit, change) {
-  container.replaceChildren(meta('共 ' + total + ' ' + unit))
   const pages = Math.ceil(total / size)
+  const start = total ? (current - 1) * size + 1 : 0
+  const end = Math.min(current * size, total)
+  container.replaceChildren(
+    meta(pages > 1 ? '显示 ' + start + '–' + end + ' · 共 ' + total + ' ' + unit : '共 ' + total + ' ' + unit)
+  )
   if (pages > 1)
     container.append(
       button('上一页', () => change(current - 1), 'push', current === 1),
@@ -377,9 +495,21 @@ function setProgressBanner(tone, iconName, text, { spin = false, segments = null
 
 function updateSelection() {
   const count = selected.size
-  $('toolbar').classList.toggle('has-selection', count > 0 && !posting)
-  $('selection').textContent = posting ? '正在提交…' : count ? '已选 ' + count + ' 台' : '请先勾选节点'
-  $('clear').hidden = !count || posting
+  const showBar = count > 0 || posting
+  $('toolbar').hidden = !showBar
+  const badgeEl = $('selectionBadge')
+  const sepEl = $('selectionSep')
+  if (badgeEl) {
+    badgeEl.textContent = String(count)
+    badgeEl.hidden = posting || !count
+  }
+  if (sepEl) sepEl.hidden = posting || !count
+  $('selection').textContent = posting ? '正在提交…' : '个节点已选中'
+  $('selectionState')?.setAttribute(
+    'aria-label',
+    posting ? '正在提交' : count ? '已选 ' + count + ' 个节点' : ''
+  )
+  $('clear').hidden = posting || !count
   for (const id of ['scan', 'doctor', 'schedule']) $(id).disabled = !count || posting || !csrf
   const chosen = visible.filter((n) => selected.has(n.uuid))
   $('all').disabled = !visible.length || posting || !csrf
@@ -509,7 +639,6 @@ function renderEmptyState(filtered, failedLoad) {
   empty.replaceChildren(el('span', 'meta', '暂无节点，请先在 Komari 中接入 Agent。'))
 }
 function renderList() {
-  renderWorkerBar()
   const onlineCount = inventory.filter((n) => n.online === true).length
   const secPackages = inventory.reduce((sum, n) => sum + (n.latest?.counts.security_marked || 0), 0)
   for (const btn of document.querySelectorAll('[data-filter]')) {
@@ -740,7 +869,7 @@ async function submit(action, { nodes = [...selected], enabled, confirmed, maint
   }
 }
 
-function drawer(title, children, { subtitle = '', footer = null } = {}) {
+function drawer(title, children, { subtitle = '', footer = null, focusId = '' } = {}) {
   openedNode = null
   refreshLogs = null
   $('title').textContent = title
@@ -758,12 +887,12 @@ function drawer(title, children, { subtitle = '', footer = null } = {}) {
   }
   delete $('body').dataset.run
   if (!$('drawer').open) {
-    returnFocus = document.activeElement?.id
+    returnFocus = focusId || document.activeElement?.id
     $('body').scrollTop = 0
     $('drawer').showModal()
   }
 }
-function showDeployment(action, chosen = inventory.filter((n) => selected.has(n.uuid))) {
+function showDeployment(action, chosen = inventory.filter((n) => selected.has(n.uuid)), returnNodeUuid = '') {
   const upgrading = action === 'upgrade'
   const targets = chosen.filter(upgrading ? filters.outdated : installable)
   if (!targets.length || posting || !csrf || !workerUpgradeAvailable) return
@@ -790,14 +919,17 @@ function showDeployment(action, chosen = inventory.filter((n) => selected.has(n.
       )
     )
   }
-  const cancel = button('取消', () => $('drawer').close())
+  const cancel = button('取消', () => {
+    if (returnNodeUuid) reopenNode(returnNodeUuid)
+    else $('drawer').close()
+  })
   const confirm = button(
     upgrading ? '确认升级' : '确认安装',
     () => {
       if (!workerUpgradeAvailable || url !== workerDownloadUrl || targetVersion !== workerTargetVersion ||
           csrf !== token || !targets.every(unchanged)) {
         drawer(actionNames[action], [
-          el('p', 'notice warn', '节点信息或插件配置已变化。请关闭窗口，重新选择节点并核对下载地址和版本。'),
+          callout('warn', '节点信息或插件配置已变化。请关闭窗口，重新选择节点并核对下载地址和版本。'),
         ], { footer: [button('关闭', () => $('drawer').close())] })
         return
       }
@@ -817,10 +949,8 @@ function showDeployment(action, chosen = inventory.filter((n) => selected.has(n.
       el('p', 'deployLead', '短下载命令会校验文件的 SHA-256 和采集器版本，仅在校验通过后原子替换；下载或校验失败不会改动现有文件。'),
       el('dl', 'deployUsage deployLead',
         el('dt', '', '安装路径'), el('dd', '', el('code', '', workerPath))),
-      el(
-        'div',
-        'notice warn',
-        el('span', 'noticeIcon', svgIcon('alert')),
+      callout(
+        'warn',
         upgrading
           ? '只升级旧版本。升级仅校验并原子替换采集器；升级后自动纳入定时扫描，扫描失败时会自动运行一次节点自检排查原因。'
           : '仅安装采集器；节点已是目标版本时会直接跳过下载。已有旧版本时，请先检测版本并使用「升级采集器」。'
@@ -828,7 +958,7 @@ function showDeployment(action, chosen = inventory.filter((n) => selected.has(n.
       el('p', 'meta deployLead', upgrading
         ? '升级不会修改 Komari Agent 或系统软件包。'
         : '查询更新需要节点提供系统 D-Bus 和 PackageKit 服务。安装后自动加入定时扫描，扫描失败时会自动运行一次节点自检排查原因。'),
-      ...(skipped ? [el('p', 'notice blue', '已排除 ' + skipped + ' 台' +
+      ...(skipped ? [callout('blue', '已排除 ' + skipped + ' 台' +
         (upgrading ? '未标记为待升级的节点。' : '已知版本与目标不同的节点。'))] : []),
       el('h3', 'deployTitle', '目标节点 · ' + targets.length + ' 台'),
       list,
@@ -837,8 +967,8 @@ function showDeployment(action, chosen = inventory.filter((n) => selected.has(n.
   )
   $('body').scrollTop = 0
 }
-function showSchedule() {
-  const nodes = inventory.filter((n) => selected.has(n.uuid))
+function showSchedule(nodes = inventory.filter((n) => selected.has(n.uuid)), returnNodeUuid = '') {
+  if (!nodes.length || posting || !csrf || !policy) return
   const token = csrf
   const autoUpgrade = policy.autoUpgradeWorker
   const list = el('ul', 'schedule')
@@ -851,10 +981,16 @@ function showSchedule() {
       )
     )
   }
+  const cancelBtn = button('取消', () => {
+    if (returnNodeUuid) reopenNode(returnNodeUuid)
+    else $('drawer').close()
+  })
   const disableBtn = button('停用', () => save(false), '', nodes.every((n) => !n.scheduled))
   const enableBtn = button('启用', () => save(true), 'primary', nodes.every((n) => n.scheduled))
   function save(enabled) {
-    if (token !== csrf || autoUpgrade !== policy.autoUpgradeWorker) return showSchedule()
+    if (token !== csrf || autoUpgrade !== policy.autoUpgradeWorker)
+      return showSchedule(nodes.map((n) => nodeById(n.uuid)).filter(Boolean), returnNodeUuid)
+    cancelBtn.disabled = true
     disableBtn.disabled = true
     enableBtn.disabled = true
     submit('schedule', { enabled, nodes: nodes.map((n) => n.uuid) })
@@ -864,10 +1000,10 @@ function showSchedule() {
     '定时扫描',
     [
       el('p', 'deployLead', '定时扫描默认开启：已确认采集器版本的节点会自动加入，无需手动启用。仅修改以下 ' + nodes.length + ' 台节点。每 ' + policy.intervalHours + ' 小时检查一次' + delay + '。停用后保持关闭，可在此重新启用。'),
-      ...(autoUpgrade ? [el('p', 'notice warn', '已开启采集器自动升级。' + autoUpgradeScope)] : []),
+      ...(autoUpgrade ? [callout('warn', '已开启采集器自动升级。' + autoUpgradeScope)] : []),
       list,
     ],
-    { footer: [disableBtn, enableBtn] }
+    { footer: [cancelBtn, disableBtn, enableBtn] }
   )
 }
 
@@ -977,7 +1113,7 @@ function reviewApt(n, operation, packageName) {
     const latest = nodeById(n.uuid)
     if (aptIssue(latest) || latest.name !== n.name || latest.last?.run_id !== n.last?.run_id ||
         !csrf || csrf !== token || target !== workerTargetVersion) {
-      drawer('请重新核对', [el('p', 'notice warn', '节点信息或插件配置已变化。请关闭窗口，重新核对目标和操作。')])
+      drawer('请重新核对', [callout('warn', '节点信息或插件配置已变化。请关闭窗口，重新核对目标和操作。')])
       return
     }
     const maintenance = { operation, confirmed: true }
@@ -988,7 +1124,7 @@ function reviewApt(n, operation, packageName) {
     el('h3', 'deployLead', aptNames[operation]),
     el('div', 'urlBox', el('bdi', 'name', n.name), meta(n.uuid)),
     el('div', 'urlBox', el('code', '', command)),
-    el('div', 'notice warn', svgIcon('alert'), refreshing
+    callout('warn', refreshing
       ? '将连接软件源并刷新此节点的软件包索引，不会升级软件包。'
       : (packageName ? '仅升级指定的已安装软件包。' : '将按当前软件包索引升级所有符合条件的已安装软件包。') +
         '确认后将提交任务，节点执行时不会再次询问。软件包维护脚本可能重启服务或中断连接。'),
@@ -1045,7 +1181,7 @@ function aptPanel(n) {
     el('h3', 'aptHeading', '执行软件包维护'),
     el('div', 'line aptControls', operation, pkg, review),
     failure,
-    el('p', 'notice warn', svgIcon('alert'), '升级会修改系统软件包，可能影响服务。下一步请核对节点和操作。')
+    callout('warn', '升级会修改系统软件包，可能影响服务。下一步请核对节点和操作。')
   )
   return panel
 }
@@ -1254,14 +1390,23 @@ function showNode(n, preferred) {
   const path = '/nodes/' + n.uuid
   const tabs = el('div', 'line tabs')
   tabs.setAttribute('role', 'tablist')
+  tabs.setAttribute('aria-label', '节点详情视图')
   const area = el('div', '')
+  area.id = 'nodeTabPanel'
+  area.setAttribute('role', 'tabpanel')
   const locked = posting || !csrf
+  const scanButton = iconButton(
+    '检查更新', 'scan', () => submit('scan', { nodes: [n.uuid] }), 'primary', locked
+  )
+  const doctorButton = iconButton(
+    '节点自检', 'doctor', () => submit('doctor', { nodes: [n.uuid] }), 'soft graySoft', locked
+  )
   const versionButton = iconButton(
-    '检测版本', 'version', () => submit('version', { nodes: [n.uuid] }), '', locked
+    '检测版本', 'version', () => submit('version', { nodes: [n.uuid] }), 'soft graySoft', locked
   )
   versionButton.title = '读取本节点的采集器版本'
   const installButton = iconButton(
-    '安装采集器', 'install', () => showDeployment('deploy', [n]), 'deployBtn',
+    '安装采集器', 'install', () => showDeployment('deploy', [n], n.uuid), 'deployBtn',
     locked || !workerUpgradeAvailable || !installable(n)
   )
   installButton.title = !workerUpgradeAvailable
@@ -1272,7 +1417,7 @@ function showNode(n, preferred) {
   installButton.setAttribute('aria-haspopup', 'dialog')
   installButton.setAttribute('aria-controls', 'drawer')
   const upgradeButton = iconButton(
-    '升级采集器', 'upgrade', () => showDeployment('upgrade', [n]), 'deployBtn',
+    '升级采集器', 'upgrade', () => showDeployment('upgrade', [n], n.uuid), 'deployBtn',
     locked || !workerUpgradeAvailable || !filters.outdated(n)
   )
   upgradeButton.title = !workerUpgradeAvailable
@@ -1282,11 +1427,28 @@ function showNode(n, preferred) {
       : '仅待升级节点可升级；版本未知时请先检测版本'
   upgradeButton.setAttribute('aria-haspopup', 'dialog')
   upgradeButton.setAttribute('aria-controls', 'drawer')
-  const workerActions = el('div', 'line nodeWorkerActions', versionButton, installButton, upgradeButton)
+  const workerActions = el(
+    'div',
+    'line nodeWorkerActions',
+    scanButton,
+    doctorButton,
+    el('span', 'vSep'),
+    versionButton,
+    installButton,
+    upgradeButton
+  )
+  const scheduleBtn = iconButton(
+    '定时扫描', 'calendar', () => showSchedule([n], n.uuid), 'link nodeScheduleBtn', locked || !policy
+  )
   const status = el(
     'div',
     'nodeSummary',
-    el('div', 'meta nodeMetaLine', n.uuid + (n.scheduled ? ' · 下次扫描 ' + date(n.next_at) : ' · 未加入定时扫描')),
+    el(
+      'div',
+      'line nodeSummaryTop',
+      el('div', 'meta nodeMetaLine', n.uuid + (n.scheduled ? ' · 下次扫描 ' + date(n.next_at) : ' · 未加入定时扫描')),
+      scheduleBtn
+    ),
     el(
       'div',
       'line',
@@ -1296,8 +1458,11 @@ function showNode(n, preferred) {
       ...(n.worker?.checked_at ? [meta('最近检测 ' + date(n.worker.checked_at))] : [])
     )
   )
+  if (!workerUpgradeAvailable && !workerDownloadUrl) {
+    status.append(callout('warn', errors.DEPLOY_INVALID_PREFIX))
+  }
   if (n.worker?.auto_blocked) {
-    status.append(el('p', 'notice warn', '此节点已暂停自动升级。请查看升级记录并重新检测版本，确认仍为旧版后可手动升级。'))
+    status.append(callout('warn', '此节点已暂停自动升级。请查看升级记录并重新检测版本，确认仍为旧版后可手动升级。'))
   }
   if (n.last) {
     status.append(el('div', 'line', badge(n.last), meta(date(n.last.finished_at || n.last.created_at))))
@@ -1307,29 +1472,28 @@ function showNode(n, preferred) {
   }
   status.append(restartServices(n.restart_services))
   if (n.last?.action === 'deploy' && n.last.status === 'success') {
-    status.append(
-      el(
-        'div',
-        'notice good',
-        el('span', 'noticeIcon', svgIcon('checkCircle')),
-        el('span', '', '采集器已安装并自动加入定时扫描；扫描失败时会自动运行一次节点自检排查原因。')
-      )
-    )
+    status.append(callout('good', '采集器已安装并自动加入定时扫描；扫描失败时会自动运行一次节点自检排查原因。'))
   }
   drawer(n.name, [status, workerActions, tabs, area], {
     subtitle: [onlineText(n.online), n.group].filter(Boolean).join(' · '),
+    focusId: 'open-' + n.uuid,
   })
   openedNode = n
   let request = 0
   async function view(tab, load) {
     const id = ++request
-    for (const b of tabs.children) b.setAttribute('aria-selected', b === tab ? 'true' : 'false')
+    for (const b of tabs.children) {
+      const active = b === tab
+      b.setAttribute('aria-selected', active ? 'true' : 'false')
+      b.tabIndex = active ? 0 : -1
+    }
+    area.setAttribute('aria-labelledby', tab.id)
     area.replaceChildren(meta('正在读取…'))
     try {
       const content = await load()
       if (id === request) area.replaceChildren(content)
     } catch (err) {
-      if (id === request) area.replaceChildren(el('div', 'notice bad', el('span', 'noticeIcon', svgIcon('alert')), el('span', '', explain(err.message))))
+      if (id === request) area.replaceChildren(callout('bad', explain(err.message)))
     }
   }
   function packages(snapshot = n.latest?.snapshot_id, p = 1, filter = '') {
@@ -1370,12 +1534,7 @@ function showNode(n, preferred) {
       )
       if (s.truncated) {
         content.append(
-          el(
-            'div',
-            'notice warn',
-            el('span', 'noticeIcon', svgIcon('alert')),
-            el('span', '', '清单达到回包上限，明细已截断。统计包含全部更新，筛选仅覆盖已返回的包。可在插件设置中提高上限后重新扫描。')
-          )
+          callout('warn', '清单达到回包上限，明细已截断。统计包含全部更新，筛选仅覆盖已返回的包。可在插件设置中提高上限后重新扫描。')
         )
       }
       const select = el('select', '')
@@ -1405,11 +1564,29 @@ function showNode(n, preferred) {
   }
   function makeTab(name, text, handler, count = null) {
     const t = button(text, handler)
+    t.id = 'tab-' + name
     t.dataset.view = name
     t.setAttribute('role', 'tab')
     t.setAttribute('aria-selected', 'false')
+    t.setAttribute('aria-controls', 'nodeTabPanel')
+    t.tabIndex = -1
     if (count !== null) t.append(el('span', 'tabCount', count))
     return t
+  }
+  tabs.onkeydown = (event) => {
+    const items = Array.from(tabs.children)
+    const idx = items.indexOf(document.activeElement)
+    if (idx === -1) return
+    let next = -1
+    if (event.key === 'ArrowRight') next = (idx + 1) % items.length
+    else if (event.key === 'ArrowLeft') next = (idx - 1 + items.length) % items.length
+    else if (event.key === 'Home') next = 0
+    else if (event.key === 'End') next = items.length - 1
+    if (next !== -1) {
+      event.preventDefault()
+      items[next].focus()
+      items[next].click()
+    }
   }
   const currentTabCount = n.latest ? n.latest.counts.updates : null
   const packagesTab = makeTab('packages', '软件包', () => packages(), currentTabCount)
@@ -1466,7 +1643,6 @@ function toggleFilter(key) {
   filter()
 }
 for (const btn of document.querySelectorAll('[data-filter]')) btn.onclick = () => toggleFilter(btn.dataset.filter)
-$('outdated').onclick = () => toggleFilter('outdated')
 for (const btn of document.querySelectorAll('.sortBtn'))
   btn.onclick = () => {
     const target = btn.dataset.sort
@@ -1484,7 +1660,7 @@ $('clear').onclick = () => {
 }
 $('scan').onclick = () => submit('scan')
 $('doctor').onclick = () => submit('doctor')
-$('schedule').onclick = showSchedule
+$('schedule').onclick = () => showSchedule()
 $('results').onclick = showBatch
 $('dismiss').onclick = () => {
   batch = null

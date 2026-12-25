@@ -1,6 +1,6 @@
 {
   "schema": 2,
-  "collector_version": "0.1.10",
+  "collector_version": "0.1.11",
   "action": "scan",
   "status": "ok",
   "backend": "apt",

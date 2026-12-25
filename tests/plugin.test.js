@@ -761,7 +761,7 @@ test('Worker version detection is read-only, numeric and independent of PackageK
   }
   for (const [answer, status] of [
     ...outdatedCollectorVersions.map((version) => [version, 'outdated']),
-    [deployment.version, 'current'], ['0.1.11', 'newer'],
+    [deployment.version, 'current'], ['0.1.12', 'newer'],
   ]) {
     const id = await h.start({ nodes: [A], action: 'version' })
     const task = h.tasks.at(-1)
@@ -823,7 +823,7 @@ test('a mixed batch skips unknown, current, newer or busy nodes and never downgr
     await h.request('/nodes')
     assert.deepEqual((await submit()).map(e => e.error), ['WORKER_UNKNOWN', 'WORKER_UNKNOWN'])
     await h.start({ ...body, action: 'version' })
-    h.complete(h.tasks[0], '0.1.11')
+    h.complete(h.tasks[0], '0.1.12')
     await h.tick(2000)
     await h.start({ nodes: [B], action: 'doctor' })
     assert.deepEqual((await submit()).map(e => e.error), ['WORKER_NEWER', 'BUSY'])
@@ -1426,20 +1426,56 @@ test('package table renders actual PackageKit InfoEnum evidence and guards the s
 test('worker lifecycle actions live in node details instead of the toolbar', () => {
   const app = fs.readFileSync(path.join(plugin, 'pages/app.js'), 'utf8')
   const index = fs.readFileSync(path.join(plugin, 'pages/index.html'), 'utf8')
-  for (const id of ['version', 'deploy', 'upgrade'])
+  for (const id of ['version', 'deploy', 'upgrade', 'workerTarget', 'outdated', 'autoUpgrade', 'workerHint'])
     assert.doesNotMatch(index, new RegExp('id="' + id + '"'))
+  assert.doesNotMatch(index, /workerBar/)
+  assert.match(index, /id="toolbar" hidden/)
   assert.match(index, /id="scan"/)
   assert.match(index, /id="doctor"/)
   assert.match(index, /id="schedule"/)
-  assert.doesNotMatch(app, /\$\('version'\)\.onclick|\$\('deploy'\)\.onclick|\$\('upgrade'\)\.onclick/)
+  assert.doesNotMatch(app, /\$\('version'\)\.onclick|\$\('deploy'\)\.onclick|\$\('upgrade'\)\.onclick|renderWorkerBar/)
   const showNode = app.slice(app.indexOf('function showNode('), app.indexOf('\nfunction filter()'))
   assert.match(showNode, /nodeWorkerActions/)
+  assert.match(showNode, /submit\('scan', \{ nodes: \[n\.uuid\] \}\)/)
+  assert.match(showNode, /submit\('doctor', \{ nodes: \[n\.uuid\] \}\)/)
+  assert.match(showNode, /showSchedule\(\[n\], n\.uuid\)/)
   assert.match(showNode, /submit\('version', \{ nodes: \[n\.uuid\] \}\)/)
-  assert.match(showNode, /showDeployment\('deploy', \[n\]\)/)
-  assert.match(showNode, /showDeployment\('upgrade', \[n\]\)/)
+  assert.match(showNode, /showDeployment\('deploy', \[n\], n\.uuid\)/)
+  assert.match(showNode, /showDeployment\('upgrade', \[n\], n\.uuid\)/)
   assert.match(showNode, /drawer\(n\.name, \[status, workerActions, tabs, area\]/)
   assert.match(showNode, /filters\.outdated\(n\)/)
   assert.match(showNode, /!installable\(n\)/)
+})
+
+test('management page syncs Komari Radix theme tokens and preserves accessible controls', () => {
+  const app = fs.readFileSync(path.join(plugin, 'pages/app.js'), 'utf8')
+  const style = fs.readFileSync(path.join(plugin, 'pages/style.css'), 'utf8')
+  const index = fs.readFileSync(path.join(plugin, 'pages/index.html'), 'utf8')
+  assert.match(app, /function initHostThemeSync\(\)/)
+  assert.match(app, /HOST_RADIX_TOKENS/)
+  assert.match(app, /--accent-contrast/)
+  assert.match(app, /--color-panel-solid/)
+  assert.match(app, /role', 'tabpanel'/)
+  assert.match(app, /aria-controls', 'nodeTabPanel'/)
+  assert.match(app, /ArrowRight/)
+  assert.match(app, /focusId: 'open-' \+ n\.uuid/)
+  assert.match(style, /:root\[data-theme="dark"\]/)
+  assert.match(style, /prefers-reduced-motion: reduce/)
+  assert.match(style, /select option/)
+  assert.doesNotMatch(style, /\.toolbar \.actionGroup \{ grid-template-columns: repeat\(4/)
+  assert.match(index, /id="selectionBadge"/)
+
+  const fnMatch = app.match(/function readStoredAppearance\(\) \{[\s\S]*?\n\}/)
+  assert.ok(fnMatch, 'missing readStoredAppearance helper')
+  const runAppearance = (stored) =>
+    require('node:vm').runInNewContext('(' + fnMatch[0] + ')()', {
+      localStorage: { getItem: () => stored },
+    })
+  assert.equal(runAppearance('"dark"'), 'dark')
+  assert.equal(runAppearance('"light"'), 'light')
+  assert.equal(runAppearance('dark'), 'dark')
+  assert.equal(runAppearance('"invalid"'), 'system')
+  assert.equal(runAppearance(null), 'system')
 })
 
 test('legacy setup records stay readable across reload but expose no authorization endpoint',

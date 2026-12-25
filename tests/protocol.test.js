@@ -49,7 +49,7 @@ function expansion(compact, expanded) {
 test('catalog is the single runtime source for protocol and deployment constants', () => {
   assert.deepEqual(catalog.COLLECTOR_VERSIONS[1], ['0.1.0', '0.1.1', '0.1.2'])
   assert.deepEqual(catalog.COLLECTOR_VERSIONS[2], [
-    '0.1.2', '0.1.3', '0.1.4', '0.1.5', '0.1.6', '0.1.7', '0.1.8', '0.1.9', '0.1.10',
+    '0.1.2', '0.1.3', '0.1.4', '0.1.5', '0.1.6', '0.1.7', '0.1.8', '0.1.9', '0.1.10', '0.1.11',
   ])
   assert.deepEqual(catalog.BACKENDS, ['apt', 'aptcc', 'dnf', 'dnf5'])
   assert.deepEqual(catalog.RESTART_HINTS, [
@@ -302,7 +302,7 @@ test('wire marker, schema and collector version must agree', () => {
     })
     reject(frame({ ...errorV2, collector_version }, 2), 'BUS_UNAVAILABLE', 1)
   }
-  for (const collector_version of ['0.1.0', '0.1.1', '0.1.11', '0.1.2\n', ['0.1.2']]) {
+  for (const collector_version of ['0.1.0', '0.1.1', '0.1.12', '0.1.2\n', ['0.1.2']]) {
     for (const item of [aptV2, doctorV2, errorV2]) {
       reject(frame({ ...item, collector_version }, 2), 'UNSUPPORTED_PROTOCOL',
         item.status === 'error' ? 1 : 0, item.action)

@@ -7,7 +7,7 @@
 // PATCHKIT/2 marker and the envelope schema still have to agree.
 const COLLECTOR_VERSIONS = Object.freeze({
   1: Object.freeze(['0.1.0', '0.1.1', '0.1.2']),
-  2: Object.freeze(['0.1.2', '0.1.3', '0.1.4', '0.1.5', '0.1.6', '0.1.7', '0.1.8', '0.1.9', '0.1.10']),
+  2: Object.freeze(['0.1.2', '0.1.3', '0.1.4', '0.1.5', '0.1.6', '0.1.7', '0.1.8', '0.1.9', '0.1.10', '0.1.11']),
 })
 
 // PackageKit backends reported by a successful scan or doctor probe.
