@@ -2,8 +2,13 @@
   "name": "Komari PatchKit",
   "short": "patchkit",
   "icon": "Package",
-  "version": "0.1.13",
-  "description": "通过原版 Agent 管理采集器，使用 PackageKit 只读盘点更新。采集器安装到 /opt/komari/patchkit-agent，以 Agent 当前身份运行；支持定时扫描和历史快照。管理员可确认单节点 APT/DNF 软件包维护、跟踪进度并查看日志；仅在维护操作时检查 sudo 权限，缺少授权时由 root 在节点执行 /usr/bin/sudo /opt/komari/patchkit-agent deploy 安装维护 hooks。",
+  "version": "0.1.14",
+  "author": "hanzec",
+  "url": "https://github.com/hanzec/Komari-Plugin-PatchKit",
+  "description": {
+    "zh_CN": "定时检查 Linux 软件包更新，管理 APT/DNF 升级，查看待重启服务。",
+    "en": "Schedule Linux package update checks, manage APT/DNF upgrades, and see which services need restarting."
+  },
   "komari": ">=1.7.0",
   "entry": "script.js",
   "permissions": {

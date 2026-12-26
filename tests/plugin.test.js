@@ -761,7 +761,7 @@ test('Worker version detection is read-only, numeric and independent of PackageK
   }
   for (const [answer, status] of [
     ...outdatedCollectorVersions.map((version) => [version, 'outdated']),
-    [deployment.version, 'current'], ['0.1.14', 'newer'],
+    [deployment.version, 'current'], ['0.1.15', 'newer'],
   ]) {
     const id = await h.start({ nodes: [A], action: 'version' })
     const task = h.tasks.at(-1)
@@ -820,7 +820,7 @@ test('a mixed batch skips unknown, current, newer or busy nodes and never downgr
     await h.request('/nodes')
     assert.deepEqual((await submit()).map(e => e.error), ['WORKER_UNKNOWN', 'WORKER_UNKNOWN'])
     await h.start({ ...body, action: 'version' })
-    h.complete(h.tasks[0], '0.1.14')
+    h.complete(h.tasks[0], '0.1.15')
     await h.tick(2000)
     await h.start({ nodes: [B], action: 'doctor' })
     assert.deepEqual((await submit()).map(e => e.error), ['WORKER_NEWER', 'BUSY'])
@@ -1416,6 +1416,18 @@ test('deployment bootstrap downloads only the worker archive and has no legacy s
     }
   })
 
+test('plugin listing has bilingual descriptions and project metadata', () => {
+  const { description, author, url } = require(path.join(plugin, 'komari-plugin.json'))
+  assert.equal(author, 'hanzec')
+  assert.equal(url, 'https://github.com/hanzec/Komari-Plugin-PatchKit')
+  assert.match(description.zh_CN, /更新/)
+  assert.match(description.en, /update/i)
+  for (const text of Object.values(description)) {
+    assert.match(text, /APT\/DNF/)
+    assert.doesNotMatch(text, /\/opt\/|sudo|deploy|hooks|部署|授权|自动回滚|检测权限|privilege.helper/i)
+  }
+})
+
 test('manifest and management page expose no legacy authorization flow', () => {
   const manifest = require(path.join(plugin, 'komari-plugin.json'))
   const prefixHelp = manifest.configuration.data.find((item) => item.key === 'workerDownloadPrefix').help
@@ -1426,10 +1438,7 @@ test('manifest and management page expose no legacy authorization flow', () => {
     if (typeof item.help === 'string')
       assert.doesNotMatch(item.help, /privilege-helper|Privilege Helper|目录待授权|自动回滚/)
   }
-  assert.doesNotMatch(manifest.description + prefixHelp,
-    /privilege-helper|Privilege Helper|目录待授权|自动回滚|检测权限/)
-  assert.match(manifest.description, /\/usr\/bin\/sudo \/opt\/komari\/patchkit-agent deploy/)
-  assert.match(manifest.description, /APT\/DNF/)
+  assert.doesNotMatch(prefixHelp, /目录待授权|自动回滚|检测权限/)
   const app = fs.readFileSync(path.join(plugin, 'pages/app.js'), 'utf8')
   assert.doesNotMatch(app, /workerSetup|showWorkerSetup|needsSetup|hasSetupCommand|worker-setup|Privilege Helper|目录待授权/)
   assert.match(app, /\/opt\/komari\/patchkit-agent/)

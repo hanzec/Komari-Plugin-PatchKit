@@ -14,7 +14,7 @@
 
 ## 2. 安装采集器
 
-下载 v0.1.13 的 [komari-plugin-patchkit.zip](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.13/komari-plugin-patchkit.zip) 和 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.13/SHA256SUMS)。核对插件的 SHA-256 后，在 Komari 后台「插件管理」上传并启用 ZIP。
+下载 v0.1.14 的 [komari-plugin-patchkit.zip](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.14/komari-plugin-patchkit.zip) 和 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.14/SHA256SUMS)。核对插件的 SHA-256 后，在 Komari 后台「插件管理」上传并启用 ZIP。
 
 节点须允许远程任务，提供 `curl`、GNU `coreutils`、`sha256sum` 和 `mktemp`，并能访问下载地址。运行 Agent 的账号需要对 Agent 所在目录（经典安装为 `/opt/komari`）有写权限，才能更新 `/opt/komari/patchkit-agent`。
 
@@ -31,7 +31,7 @@
 
 默认使用 GitHub Releases。若节点无法访问 GitHub，可按以下步骤配置 HTTPS 镜像。
 
-1. 将 [patchkit-linux-amd64](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.13/patchkit-linux-amd64) 原样放到版本目录，例如 `https://mirror.example.com/patchkit/v0.1.13/`。若自行构建，请使用同一次[完整构建](../README.md#构建插件和采集器)的插件 ZIP 和采集器。不需要额外的脚本文件。
+1. 将 [patchkit-linux-amd64](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.14/patchkit-linux-amd64) 原样放到版本目录，例如 `https://mirror.example.com/patchkit/v0.1.14/`。若自行构建，请使用同一次[完整构建](../README.md#构建插件和采集器)的插件 ZIP 和采集器。不需要额外的脚本文件。
 2. 进入 **插件设置 → Komari PatchKit → 采集器安装与升级**，在 **Worker 二进制下载地址前缀** 中填入 `https://mirror.example.com/patchkit`，点「保存并重载」。
 
 前缀留空恢复默认值 `https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download`。插件去掉末尾斜杠，自动追加 `/v{版本号}/patchkit-linux-amd64`。修改前缀只影响新建批次，已排队和执行中的任务仍使用提交时的地址。
@@ -40,7 +40,7 @@
 
 ### 手动部署
 
-将同版本的 [patchkit-linux-amd64](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.13/patchkit-linux-amd64) 与 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.13/SHA256SUMS) 保存到节点管理员控制的目录并校验：
+将同版本的 [patchkit-linux-amd64](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.14/patchkit-linux-amd64) 与 [SHA256SUMS](https://github.com/hanzec/Komari-Plugin-PatchKit/releases/download/v0.1.14/SHA256SUMS) 保存到节点管理员控制的目录并校验：
 
 ```sh
 grep '  patchkit-linux-amd64$' SHA256SUMS | sha256sum -c -

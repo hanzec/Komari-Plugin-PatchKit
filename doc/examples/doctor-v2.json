@@ -1,6 +1,6 @@
 {
   "schema": 2,
-  "collector_version": "0.1.13",
+  "collector_version": "0.1.14",
   "action": "doctor",
   "status": "ok",
   "backend": "apt",

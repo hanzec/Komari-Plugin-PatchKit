@@ -1,16 +1,22 @@
 # PatchKit 验收记录
 
-当前版本为 v0.1.13。以下为本地与隔离容器验证结果。
+## v0.1.14 插件信息
 
-## 采集器与插件
+本地 CMake 插件构建和插件 CTest 通过，9 项 Python 兼容性测试通过。解压检查确认 ZIP 根目录的清单与源码一致，版本号、作者、项目地址和中英文简介均符合预期。插件测试覆盖新版采集器回包和旧版兼容性。
+
+完整的静态构建、覆盖率和双发行版联调结果见 [v0.1.14 发布工作流](https://github.com/hanzec/Komari-Plugin-PatchKit/actions/workflows/ci-release.yml?query=branch%3Av0.1.14)。
+
+## v0.1.13 历史记录
+
+### 采集器与插件
 
 - 全静态构建 CTest：91 项通过（含原生协议、后端、命令行、hooks/状态、插件与 CLI 包装测试）；其中原生协议测试 25 项、后端测试 17 项、命令行测试 47 项。
 - 采集器覆盖率：行 94.9%（765/806）、分支 90.8%（1219/1342）、函数 97.3%（71/73），均通过 90% 门槛。
 - 插件 CTest：通过。带 deployment digest 的 Node 测试：90 项，88 通过、2 项 Linux-only 跳过、0 失败；覆盖全部机器（含已有快照/旧配置）默认定时扫描、旧版 `autoUpgradeWorker=false` 配置被忽略、自动升级后立即重扫刷新分类依据、扫描失败自动诊断一次、分类依据实装与旧紧凑帧兼容、节点详情操作位置、管理后台来源留空回退等。
 - Python 参考实现测试：9 项通过；APT/DNF 维护 hooks 离线测试（`python -B tests/apt_maintenance.py`）全部通过。
-- 全静态产物：本次未修改 C++ 采集器源码；本地 Docker Alpine 镜像源在拉取 `nodejs` 时中断，待 GitHub Actions `v0.1.13` 流水线完成全静态构建、覆盖率、双发行版集成测试与 `SHA256SUMS` 校验后发布。
+- 本地 Docker Alpine 镜像源在拉取 `nodejs` 时中断。[v0.1.13 发布工作流](https://github.com/hanzec/Komari-Plugin-PatchKit/actions/runs/51810231161) 已通过。
 
-## 双发行版集成测试
+### 双发行版集成测试
 
 已在本机运行完整 `tests/integration.py`（真实 Komari Server / Agent 1.7.0、Ubuntu 24.04 与 Rocky Linux 9 一次性容器与真实发行版仓库，PASS）：
 
